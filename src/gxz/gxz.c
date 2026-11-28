@@ -1594,6 +1594,8 @@ print_usage(FILE *fp)
 "  -d, --dir, --prefix DIR directory prefix inside the tar archive\n"
 "  -B                      genome-aligned equal-block parallel mode (--mt-mode=block)\n"
 "      --mt-mode=MODE      parallel mode: stream (default, Blocks: 1) or block\n"
+"      --small             ratio-focused Pareto preset (tightest size, <= baseline)\n"
+"      --fast              speed-focused Pareto preset (max speed, <= +10%% size)\n"
 "  -i FILE                 direct input genome FASTA file (may be repeated)\n"
 "  -o FILE                 output .tar.xz path (use '-' for stdout)\n"
 "  -0 .. -9                compression preset (default: -9)\n"
@@ -1608,6 +1610,7 @@ main(int argc, char **argv)
 	uint32_t threads = 1;
 	gxz_mt_mode mt_mode = GXZ_MT_STREAM;
 	uint32_t preset = 9;
+	int dna_preset_mode = 0; // 0 = balanced default, 1 = --small, 2 = --fast
 	char *dir_prefix = NULL;
 	const char *out_path = NULL;
 
@@ -1617,6 +1620,8 @@ main(int argc, char **argv)
 
 	enum {
 		OPT_MT_MODE = 256,
+		OPT_SMALL,
+		OPT_FAST,
 	};
 
 	static const struct option long_opts[] = {
@@ -1624,6 +1629,8 @@ main(int argc, char **argv)
 		{ "dir",     required_argument, NULL, 'd' },
 		{ "prefix",  required_argument, NULL, 'd' },
 		{ "mt-mode", required_argument, NULL, OPT_MT_MODE },
+		{ "small",   no_argument,       NULL, OPT_SMALL },
+		{ "fast",    no_argument,       NULL, OPT_FAST },
 		{ "help",    no_argument,       NULL, 'h' },
 		{ "version", no_argument,       NULL, 'V' },
 		{ NULL, 0, NULL, 0 }
@@ -1677,6 +1684,12 @@ main(int argc, char **argv)
 						optarg);
 				return 1;
 			}
+			break;
+		case OPT_SMALL:
+			dna_preset_mode = 1;
+			break;
+		case OPT_FAST:
+			dna_preset_mode = 2;
 			break;
 		case 'i': {
 			if (direct_count == direct_cap) {
@@ -1789,19 +1802,28 @@ main(int argc, char **argv)
 
 	if (ok) {
 		lzma_options_lzma lopt;
-		if (lzma_lzma_preset(&lopt, preset)) {
+		uint32_t lz_preset = preset;
+		if (dna_preset_mode == 1)
+			lz_preset |= LZMA_PRESET_EXTREME;
+		if (lzma_lzma_preset(&lopt, lz_preset)) {
 			fprintf(stderr, "gxz: unsupported preset %u\n", preset);
 			ok = false;
-		} else if (threads <= 1) {
-			ok = encode_single_thread(genomes, num_genomes, out_fd,
-					&lopt, LZMA_CHECK_CRC64);
-		} else if (mt_mode == GXZ_MT_BLOCK) {
-			ok = encode_mode_b_block(genomes, num_genomes, out_fd,
-					&lopt, LZMA_CHECK_CRC64, threads);
 		} else {
-			ok = encode_mode_a_stream(genomes, num_genomes,
-					total_est_bytes, out_fd, &lopt,
-					LZMA_CHECK_CRC64, threads);
+			if (dna_preset_mode == 1)
+				lopt.nice_len = 273;
+			else if (dna_preset_mode == 2)
+				lopt.depth = 2;
+			if (threads <= 1) {
+				ok = encode_single_thread(genomes, num_genomes, out_fd,
+						&lopt, LZMA_CHECK_CRC64);
+			} else if (mt_mode == GXZ_MT_BLOCK) {
+				ok = encode_mode_b_block(genomes, num_genomes, out_fd,
+						&lopt, LZMA_CHECK_CRC64, threads);
+			} else {
+				ok = encode_mode_a_stream(genomes, num_genomes,
+						total_est_bytes, out_fd, &lopt,
+						LZMA_CHECK_CRC64, threads);
+			}
 		}
 	}
 

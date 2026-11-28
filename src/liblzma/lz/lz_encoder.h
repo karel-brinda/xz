@@ -133,11 +133,13 @@ struct lzma_mf_s {
 
 	/// Domain-specialized DNA match finder state (activated for large-dict BT4)
 	bool use_dna_mf;
+	uint8_t dna_profile; // 0 = balanced, 1 = --small, 2 = --fast
 	uint32_t *dna_h4;
 	uint32_t *dna_h6;
 	uint32_t *dna_h8;
 	uint32_t *dna_h10;
 	void *dna_b32;
+	void *dna_b32_raw;
 	uint32_t dna_b32_count;
 	uint32_t dna_b32_mask;
 	uint32_t last_match_dist;
@@ -363,6 +365,8 @@ extern void lzma_mf_bt4_skip(lzma_mf *dict, uint32_t amount);
 
 extern uint32_t lzma_mf_dna_find(lzma_mf *dict, lzma_match *matches);
 extern void lzma_mf_dna_skip(lzma_mf *dict, uint32_t amount);
+extern uint32_t lzma_mf_dna_small_find(lzma_mf *dict, lzma_match *matches);
+extern void lzma_mf_dna_small_skip(lzma_mf *dict, uint32_t amount);
 
 #define DNA_H4_BITS 13
 #define DNA_H4_SIZE (UINT32_C(1) << DNA_H4_BITS)
@@ -381,5 +385,18 @@ typedef struct {
 	uint16_t tag[DNA_B32_SLOTS];
 	uint16_t head;
 } lzma_dna_b32;
+
+// 64-byte exact cache-line 10-slot bucket (2^23 * 64B = 512 MiB).
+// tag bit 15 = h12>>23 (exact 12-mer discriminator); bits 0..14 = cur[12..19].
+#define DNA_B64_BITS 23U
+#define DNA_B64_COUNT (UINT32_C(1) << DNA_B64_BITS)
+#define DNA_B64_SLOTS 10U
+
+typedef struct {
+	uint32_t pos[DNA_B64_SLOTS];
+	uint16_t tag[DNA_B64_SLOTS];
+	uint16_t head;
+	uint16_t pad;
+} lzma_dna_b64;
 
 #endif

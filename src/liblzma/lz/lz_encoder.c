@@ -285,20 +285,43 @@ lz_encoder_prepare(lzma_mf *mf, const lzma_allocator *allocator,
 	case LZMA_MF_BT4:
 		if (lz_options->dict_size >= (UINT32_C(1) << 22)) {
 			mf->use_dna_mf = true;
-			mf->find = &lzma_mf_dna_find;
-			mf->skip = &lzma_mf_dna_skip;
-			uint32_t b32_bits;
-			if (lz_options->dict_size >= (UINT32_C(1) << 25))
-				b32_bits = DNA_B32_BITS;
-			else if (lz_options->dict_size >= (UINT32_C(1) << 24))
-				b32_bits = 22;
+			uint8_t new_profile;
+			if (lz_options->depth == 512 || lz_options->nice_len >= 128)
+				new_profile = 1; // --small (10-slot 64B cache-line b64)
+			else if (lz_options->depth == 2)
+				new_profile = 2; // --fast (5-slot 32B b32)
 			else
-				b32_bits = 21;
-			const uint32_t new_cnt = UINT32_C(1) << b32_bits;
-			if (mf->dna_b32 != NULL && mf->dna_b32_count != new_cnt) {
-				lzma_free(mf->dna_b32, allocator);
+				new_profile = 0; // balanced default (5-slot 32B b32)
+
+			uint32_t bits;
+			if (new_profile == 1) {
+				mf->find = &lzma_mf_dna_small_find;
+				mf->skip = &lzma_mf_dna_small_skip;
+				if (lz_options->dict_size >= (UINT32_C(1) << 25))
+					bits = DNA_B64_BITS;
+				else if (lz_options->dict_size >= (UINT32_C(1) << 24))
+					bits = 21;
+				else
+					bits = 20;
+			} else {
+				mf->find = &lzma_mf_dna_find;
+				mf->skip = &lzma_mf_dna_skip;
+				if (lz_options->dict_size >= (UINT32_C(1) << 25))
+					bits = DNA_B32_BITS;
+				else if (lz_options->dict_size >= (UINT32_C(1) << 24))
+					bits = 22;
+				else
+					bits = 21;
+			}
+			const uint32_t new_cnt = UINT32_C(1) << bits;
+			if (mf->dna_b32_raw != NULL
+					&& (mf->dna_b32_count != new_cnt
+						|| (mf->dna_profile == 1) != (new_profile == 1))) {
+				lzma_free(mf->dna_b32_raw, allocator);
+				mf->dna_b32_raw = NULL;
 				mf->dna_b32 = NULL;
 			}
+			mf->dna_profile = new_profile;
 			mf->dna_b32_count = new_cnt;
 			mf->dna_b32_mask = new_cnt - 1U;
 		} else {
@@ -374,8 +397,9 @@ lz_encoder_prepare(lzma_mf *mf, const lzma_allocator *allocator,
 		mf->hash_count = 0;
 		mf->sons_count = 0;
 	} else {
-		if (mf->dna_b32 != NULL) {
-			lzma_free(mf->dna_b32, allocator);
+		if (mf->dna_b32_raw != NULL) {
+			lzma_free(mf->dna_b32_raw, allocator);
+			mf->dna_b32_raw = NULL;
 			mf->dna_b32 = NULL;
 			lzma_free(mf->dna_h10, allocator);
 			mf->dna_h10 = NULL;
@@ -459,7 +483,10 @@ lz_encoder_init(lzma_mf *mf, const lzma_allocator *allocator,
 	// allocated by the kernel, so we avoid wasting RAM and improve
 	// initialization speed a lot.
 	if (mf->use_dna_mf) {
-		if (mf->dna_b32 == NULL) {
+		const size_t elem_sz = (mf->dna_profile == 1)
+				? sizeof(lzma_dna_b64) : sizeof(lzma_dna_b32);
+		const size_t tbl_bytes = (size_t)mf->dna_b32_count * elem_sz;
+		if (mf->dna_b32_raw == NULL) {
 			mf->dna_h4 = lzma_alloc_zero(
 					DNA_H4_SIZE * sizeof(uint32_t), allocator);
 			mf->dna_h6 = lzma_alloc_zero(
@@ -468,15 +495,15 @@ lz_encoder_init(lzma_mf *mf, const lzma_allocator *allocator,
 					DNA_H8_SIZE * sizeof(uint32_t), allocator);
 			mf->dna_h10 = lzma_alloc_zero(
 					DNA_H10_SIZE * sizeof(uint32_t), allocator);
-			mf->dna_b32 = lzma_alloc_zero(
-					(size_t)mf->dna_b32_count * sizeof(lzma_dna_b32),
-					allocator);
+			mf->dna_b32_raw = lzma_alloc_zero(
+					tbl_bytes + 64U, allocator);
 
 			if (mf->dna_h4 == NULL || mf->dna_h6 == NULL
 					|| mf->dna_h8 == NULL
 					|| mf->dna_h10 == NULL
-					|| mf->dna_b32 == NULL) {
-				lzma_free(mf->dna_b32, allocator);
+					|| mf->dna_b32_raw == NULL) {
+				lzma_free(mf->dna_b32_raw, allocator);
+				mf->dna_b32_raw = NULL;
 				mf->dna_b32 = NULL;
 				lzma_free(mf->dna_h10, allocator);
 				mf->dna_h10 = NULL;
@@ -488,13 +515,15 @@ lz_encoder_init(lzma_mf *mf, const lzma_allocator *allocator,
 				mf->dna_h4 = NULL;
 				return true;
 			}
+			// 64-byte cache-line align so zero buckets straddle cache lines!
+			mf->dna_b32 = (void *)(((uintptr_t)mf->dna_b32_raw + 63U)
+					& ~(uintptr_t)63U);
 		} else {
 			memzero(mf->dna_h4, DNA_H4_SIZE * sizeof(uint32_t));
 			memzero(mf->dna_h6, DNA_H6_SIZE * sizeof(uint32_t));
 			memzero(mf->dna_h8, DNA_H8_SIZE * sizeof(uint32_t));
 			memzero(mf->dna_h10, DNA_H10_SIZE * sizeof(uint32_t));
-			memzero(mf->dna_b32,
-					(size_t)mf->dna_b32_count * sizeof(lzma_dna_b32));
+			memzero(mf->dna_b32, tbl_bytes);
 		}
 		mf->last_match_dist = UINT32_MAX;
 		mf->dna_last_min_pos = 0;
@@ -555,6 +584,7 @@ lzma_lz_encoder_memusage(const lzma_lz_options *lz_options)
 		.dna_h8 = NULL,
 		.dna_h10 = NULL,
 		.dna_b32 = NULL,
+		.dna_b32_raw = NULL,
 		.dna_b32_count = 0,
 		.dna_b32_mask = 0,
 		.last_match_dist = UINT32_MAX,
@@ -567,9 +597,11 @@ lzma_lz_encoder_memusage(const lzma_lz_options *lz_options)
 
 	// Calculate the memory usage.
 	if (mf.use_dna_mf) {
+		const size_t elem_sz = (mf.dna_profile == 1)
+				? sizeof(lzma_dna_b64) : sizeof(lzma_dna_b32);
 		return (uint64_t)(DNA_H4_SIZE + DNA_H6_SIZE
 				+ DNA_H8_SIZE + DNA_H10_SIZE) * sizeof(uint32_t)
-				+ (uint64_t)mf.dna_b32_count * sizeof(lzma_dna_b32)
+				+ (uint64_t)mf.dna_b32_count * elem_sz
 				+ mf.size + sizeof(lzma_coder);
 	}
 
@@ -585,7 +617,7 @@ lz_encoder_end(void *coder_ptr, const lzma_allocator *allocator)
 
 	lzma_next_end(&coder->next, allocator);
 
-	lzma_free(coder->mf.dna_b32, allocator);
+	lzma_free(coder->mf.dna_b32_raw, allocator);
 	lzma_free(coder->mf.dna_h10, allocator);
 	lzma_free(coder->mf.dna_h8, allocator);
 	lzma_free(coder->mf.dna_h6, allocator);

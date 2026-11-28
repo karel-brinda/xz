@@ -320,8 +320,12 @@ helper1(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 				}
 			}
 
-			if (best_rep_len >= (mf->use_dna_mf ? 16U : nice_len)
-					|| (mf->use_dna_mf && best_rep_idx == 0
+			const uint32_t rep_fast_min = !mf->use_dna_mf ? nice_len
+					: (mf->dna_profile == 1 ? 128U
+						: (mf->dna_profile == 2 ? 12U : 16U));
+			if (best_rep_len >= rep_fast_min
+					|| (mf->use_dna_mf && mf->dna_profile != 1
+						&& best_rep_idx == 0
 						&& best_rep_len >= 8
 						&& best_rep_len + 10 <= max_len
 						&& read64ne(buf_pre + best_rep_len + 1)
@@ -334,8 +338,9 @@ helper1(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 			}
 
 			// Clonal DNA mutation fast paths (ZERO mf_find / ZERO DRAM misses):
-			// Only fires when no rep[0..3] has a >=6 bp match at pos 0.
-			if (mf->use_dna_mf && best_rep_len < 6 && buf_pre[0] != b0[0]
+			// Disabled in --small (dna_profile == 1) for full optimal DP.
+			if (mf->use_dna_mf && mf->dna_profile != 1
+					&& best_rep_len < 6 && buf_pre[0] != b0[0]
 					&& max_len >= 28) {
 				// 1-bp, 2-bp, or 3-bp SNP followed by >=24 bp rep0 continuation
 				if ((read64ne(buf_pre + 1) == read64ne(b0 + 1)
@@ -428,8 +433,11 @@ helper1(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 			rep_max_index = i;
 	}
 
-	const uint32_t rep_accept = mf->use_dna_mf ? 16U : nice_len;
-	const uint32_t match_accept = nice_len;
+	const uint32_t rep_accept = !mf->use_dna_mf ? nice_len
+			: (mf->dna_profile == 1 ? 128U
+				: (mf->dna_profile == 2 ? 12U : 16U));
+	const uint32_t match_accept = (mf->use_dna_mf && mf->dna_profile == 1)
+			? 128U : nice_len;
 
 	if (rep_lens[rep_max_index] >= rep_accept) {
 		*back_res = rep_max_index;
@@ -449,11 +457,16 @@ helper1(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 		return UINT32_MAX;
 	}
 
-	// Medium match (16..63 bp) 1-byte lazy fast accept: breaks long DP cascades
-	// while preserving close reps, closer shorter matches, and full DP for <=15 bp!
-	if (mf->use_dna_mf && len_main >= 16
+	// Medium match 1-byte lazy fast accept (disabled in --small for full DP).
+	// Balanced (profile 0): len >= 16.
+	// --fast (profile 2): len >= 16, or distance-gated len >= 14 (dist < 512 KiB).
+	const bool lazy_ok = mf->use_dna_mf && mf->dna_profile != 1
+			&& matches_count > 0 && buf_avail > 2 && mf_avail(mf) >= 1
 			&& rep_lens[rep_max_index] + 4 < len_main
-			&& buf_avail > 2 && mf_avail(mf) >= 1) {
+			&& (len_main >= 16U
+				|| (mf->dna_profile == 2 && len_main >= 14U
+					&& coder->matches[matches_count - 1].dist < (UINT32_C(1) << 19)));
+	if (lazy_ok) {
 		uint32_t mlen = len_main;
 		uint32_t dist_main = coder->matches[matches_count - 1].dist;
 		if (matches_count > 1 && mlen < nice_len
@@ -657,7 +670,8 @@ helper1(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 static inline uint32_t
 helper2(lzma_lzma1_encoder *coder, uint32_t *reps, const uint8_t *buf,
 		uint32_t len_end, uint32_t position, const uint32_t cur,
-		const uint32_t nice_len, const uint32_t buf_avail_full)
+		const uint32_t nice_len, const uint32_t buf_avail_full,
+		const bool fast_dp)
 {
 	uint32_t matches_count = coder->matches_count;
 	uint32_t new_len = coder->longest_match_length;
@@ -970,8 +984,9 @@ helper2(lzma_lzma1_encoder *coder, uint32_t *reps, const uint8_t *buf,
 				}
 			}
 
-			// Try Match + Literal + Rep0 at cur_mlen (fast 2-byte guard)
+			// Try Match + Literal + Rep0 at cur_mlen (essential for DNA SNPs!)
 			if (cur_mlen >= 6) {
+				(void)fast_dp;
 				const uint8_t *const buf_back = buf - cur_back - 1;
 				uint32_t len_test_2 = cur_mlen + 1;
 				const uint32_t limit = my_min(buf_avail_full,
@@ -1068,7 +1083,10 @@ lzma_lzma_optimum_normal(lzma_lzma1_encoder *restrict coder,
 	uint32_t reps[REPS];
 	memcpy(reps, coder->reps, sizeof(reps));
 
-	const uint32_t break_len = mf->use_dna_mf ? 24U : mf->nice_len;
+	const uint32_t break_len = !mf->use_dna_mf ? mf->nice_len
+			: (mf->dna_profile == 1 ? 128U
+				: (mf->dna_profile == 2 ? 20U : 24U));
+	const bool fast_dp = (mf->use_dna_mf && mf->dna_profile == 2);
 
 	uint32_t cur;
 	for (cur = 1; cur < len_end; ++cur) {
@@ -1082,7 +1100,8 @@ lzma_lzma_optimum_normal(lzma_lzma1_encoder *restrict coder,
 
 		len_end = helper2(coder, reps, mf_ptr(mf) - 1, len_end,
 				position + cur, cur, mf->nice_len,
-				my_min(mf_avail(mf) + 1, OPTS - 1 - cur));
+				my_min(mf_avail(mf) + 1, OPTS - 1 - cur),
+				fast_dp);
 	}
 
 	backward(coder, len_res, back_res, cur);

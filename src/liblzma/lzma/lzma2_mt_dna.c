@@ -715,6 +715,12 @@ lzma_dna_mt_encode_slice(lzma_dna_mt_worker *w,
 	mf.find = &lzma_mf_dna_ring_find;
 	mf.skip = &lzma_mf_dna_ring_skip;
 	mf.use_dna_mf = true;
+	if (opt->depth == 512 || opt->nice_len >= 128)
+		mf.dna_profile = 1;
+	else if (opt->depth == 2)
+		mf.dna_profile = 2;
+	else
+		mf.dna_profile = 0;
 	mf.dna_h4 = w->dna_h4;
 	mf.dna_h6 = w->dna_h6;
 	mf.dna_h8 = w->dna_h8;
