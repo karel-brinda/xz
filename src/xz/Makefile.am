@@ -16,6 +16,8 @@ xz_SOURCES = \
 	main.h \
 	message.c \
 	message.h \
+	mt_bact.c \
+	mt_bact.h \
 	mytime.c \
 	mytime.h \
 	options.c \

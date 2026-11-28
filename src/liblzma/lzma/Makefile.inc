@@ -30,7 +30,8 @@ endif
 if COND_ENCODER_LZMA2
 liblzma_la_SOURCES += \
 	lzma/lzma2_encoder.c \
-	lzma/lzma2_encoder.h
+	lzma/lzma2_encoder.h \
+	lzma/lzma2_mt_dna.c
 endif
 
 if COND_DECODER_LZMA2

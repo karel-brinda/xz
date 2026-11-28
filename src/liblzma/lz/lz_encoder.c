@@ -283,10 +283,24 @@ lz_encoder_prepare(lzma_mf *mf, const lzma_allocator *allocator,
 #endif
 #ifdef HAVE_MF_BT4
 	case LZMA_MF_BT4:
-		if (lz_options->dict_size >= (UINT32_C(1) << 25)) {
+		if (lz_options->dict_size >= (UINT32_C(1) << 22)) {
 			mf->use_dna_mf = true;
 			mf->find = &lzma_mf_dna_find;
 			mf->skip = &lzma_mf_dna_skip;
+			uint32_t b32_bits;
+			if (lz_options->dict_size >= (UINT32_C(1) << 25))
+				b32_bits = DNA_B32_BITS;
+			else if (lz_options->dict_size >= (UINT32_C(1) << 24))
+				b32_bits = 22;
+			else
+				b32_bits = 21;
+			const uint32_t new_cnt = UINT32_C(1) << b32_bits;
+			if (mf->dna_b32 != NULL && mf->dna_b32_count != new_cnt) {
+				lzma_free(mf->dna_b32, allocator);
+				mf->dna_b32 = NULL;
+			}
+			mf->dna_b32_count = new_cnt;
+			mf->dna_b32_mask = new_cnt - 1U;
 		} else {
 			mf->find = &lzma_mf_bt4_find;
 			mf->skip = &lzma_mf_bt4_skip;
@@ -455,7 +469,7 @@ lz_encoder_init(lzma_mf *mf, const lzma_allocator *allocator,
 			mf->dna_h10 = lzma_alloc_zero(
 					DNA_H10_SIZE * sizeof(uint32_t), allocator);
 			mf->dna_b32 = lzma_alloc_zero(
-					(size_t)DNA_B32_COUNT * sizeof(lzma_dna_b32),
+					(size_t)mf->dna_b32_count * sizeof(lzma_dna_b32),
 					allocator);
 
 			if (mf->dna_h4 == NULL || mf->dna_h6 == NULL
@@ -480,7 +494,7 @@ lz_encoder_init(lzma_mf *mf, const lzma_allocator *allocator,
 			memzero(mf->dna_h8, DNA_H8_SIZE * sizeof(uint32_t));
 			memzero(mf->dna_h10, DNA_H10_SIZE * sizeof(uint32_t));
 			memzero(mf->dna_b32,
-					(size_t)DNA_B32_COUNT * sizeof(lzma_dna_b32));
+					(size_t)mf->dna_b32_count * sizeof(lzma_dna_b32));
 		}
 		mf->last_match_dist = UINT32_MAX;
 		mf->dna_last_min_pos = 0;
@@ -541,6 +555,8 @@ lzma_lz_encoder_memusage(const lzma_lz_options *lz_options)
 		.dna_h8 = NULL,
 		.dna_h10 = NULL,
 		.dna_b32 = NULL,
+		.dna_b32_count = 0,
+		.dna_b32_mask = 0,
 		.last_match_dist = UINT32_MAX,
 		.dna_last_min_pos = 0,
 	};
@@ -553,7 +569,7 @@ lzma_lz_encoder_memusage(const lzma_lz_options *lz_options)
 	if (mf.use_dna_mf) {
 		return (uint64_t)(DNA_H4_SIZE + DNA_H6_SIZE
 				+ DNA_H8_SIZE + DNA_H10_SIZE) * sizeof(uint32_t)
-				+ (uint64_t)DNA_B32_COUNT * sizeof(lzma_dna_b32)
+				+ (uint64_t)mf.dna_b32_count * sizeof(lzma_dna_b32)
 				+ mf.size + sizeof(lzma_coder);
 	}
 

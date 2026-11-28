@@ -138,6 +138,8 @@ struct lzma_mf_s {
 	uint32_t *dna_h8;
 	uint32_t *dna_h10;
 	void *dna_b32;
+	uint32_t dna_b32_count;
+	uint32_t dna_b32_mask;
 	uint32_t last_match_dist;
 	uint32_t dna_last_min_pos;
 };

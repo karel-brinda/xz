@@ -30,6 +30,16 @@ enum format_type {
 };
 
 
+enum mt_mode_type {
+	MT_MODE_STREAM,
+	MT_MODE_BLOCK,
+};
+
+
+/// Multi-threaded compression mode (default: continuous-dictionary stream).
+extern enum mt_mode_type opt_mt_mode;
+
+
 /// Array of these hold the entries specified with --block-list.
 typedef struct {
 	/// Uncompressed size of the Block

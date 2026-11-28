@@ -74,6 +74,11 @@
 // on all systems I have tried. The size optimized version is sometimes
 // slightly faster, but sometimes it is a lot slower.
 
+#define FASTPOS_BITS 13
+
+lzma_attr_visibility_hidden
+extern const uint8_t lzma_fastpos[1 << FASTPOS_BITS];
+
 #if defined(HAVE_SMALL) || defined(__x86_64__) || defined(_M_X64) \
 		|| defined(__aarch64__) || defined(_M_ARM64)
 #	define get_dist_slot(dist) \
@@ -88,12 +93,6 @@ get_dist_slot_2(uint32_t dist)
 
 
 #else
-
-#define FASTPOS_BITS 13
-
-lzma_attr_visibility_hidden
-extern const uint8_t lzma_fastpos[1 << FASTPOS_BITS];
-
 
 #define fastpos_shift(extra, n) \
 	((extra) + (n) * (FASTPOS_BITS - 1))

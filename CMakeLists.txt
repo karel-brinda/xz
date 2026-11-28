@@ -1060,6 +1060,7 @@ if(HAVE_ENCODERS)
         target_sources(liblzma PRIVATE
             src/liblzma/lzma/lzma2_encoder.c
             src/liblzma/lzma/lzma2_encoder.h
+            src/liblzma/lzma/lzma2_mt_dna.c
         )
     endif()
 
@@ -2139,6 +2140,8 @@ if(XZ_TOOL_XZ)
         src/xz/main.h
         src/xz/message.c
         src/xz/message.h
+        src/xz/mt_bact.c
+        src/xz/mt_bact.h
         src/xz/mytime.c
         src/xz/mytime.h
         src/xz/options.c
@@ -2348,6 +2351,36 @@ this many MiB of RAM if xz cannot determine the amount at runtime")
         # and translations.
         my_install_man(xz_Documentation src/xz/xz.1 "${XZ_LINKS}")
     endif()
+endif()
+
+
+#############################################################################
+# gxz (bacterial genome-to-.tar.xz archiver)
+#############################################################################
+
+option(XZ_TOOL_GXZ "Build and install the gxz bacterial genome archiver" ON)
+
+if(XZ_TOOL_GXZ AND HAVE_ENCODERS)
+    find_package(ZLIB REQUIRED)
+
+    add_executable(gxz
+        src/gxz/gxz.c
+    )
+
+    target_include_directories(gxz PRIVATE
+        src/common
+        src/liblzma/api
+    )
+
+    target_link_libraries(gxz PRIVATE liblzma ZLIB::ZLIB)
+
+    if(USE_POSIX_THREADS)
+        target_link_libraries(gxz PRIVATE Threads::Threads)
+    endif()
+
+    install(TARGETS gxz
+            RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+                    COMPONENT xz_Runtime)
 endif()
 
 

@@ -11,6 +11,7 @@
 ///////////////////////////////////////////////////////////////////////////////
 
 #include "private.h"
+#include "mt_bact.h"
 #include "tuklib_integer.h"
 
 
@@ -24,6 +25,7 @@ enum coder_init_ret {
 
 enum operation_mode opt_mode = MODE_COMPRESS;
 enum format_type opt_format = FORMAT_AUTO;
+enum mt_mode_type opt_mt_mode = MT_MODE_STREAM;
 bool opt_auto_adjust = true;
 bool opt_single_stream = false;
 uint64_t opt_block_size = 0;
@@ -503,8 +505,20 @@ coder_set_compression_settings(void)
 			mt_options.block_size = block_size;
 			mt_options.check = check;
 
-			memory_usage = get_chains_memusage(encoder_memusages,
-						&mt_options, true);
+			if (opt_mt_mode == MT_MODE_STREAM
+					&& mt_bact_should_use(default_filters,
+						mt_options.threads)) {
+				// Mode A shares a single dictionary & match finder across
+				// all threads, needing only ~16 MiB scratch per thread.
+				memory_usage = get_chains_memusage(
+						encoder_memusages, NULL, true);
+				if (memory_usage != UINT64_MAX)
+					memory_usage += (UINT64_C(16) << 20)
+							* mt_options.threads;
+			} else {
+				memory_usage = get_chains_memusage(
+						encoder_memusages, &mt_options, true);
+			}
 			if (memory_usage != UINT64_MAX)
 				message(V_DEBUG, _("Using up to %" PRIu32
 						" threads."),
@@ -1393,6 +1407,35 @@ coder_run(const char *filename)
 	bool success = false;
 
 	if (opt_mode == MODE_COMPRESS) {
+#if defined(HAVE_ENCODERS) && defined(MYTHREAD_ENABLED)
+		if (hardware_threads_is_mt()
+				&& mt_bact_should_use(chains[0], mt_options.threads)) {
+			if (!user_abort && !io_open_dest(pair)) {
+				mytime_set_start_time();
+				bool fallback_single = false;
+				if (opt_mt_mode == MT_MODE_BLOCK)
+					success = mt_bact_encode_block(pair,
+							chains[0], check,
+							mt_options.threads,
+							&fallback_single);
+				else
+					success = mt_bact_encode_stream(pair,
+							chains[0], check,
+							mt_options.threads,
+							&fallback_single);
+
+				if (fallback_single && !user_abort) {
+					strm.next_in = NULL;
+					strm.avail_in = 0;
+					if (lzma_stream_encoder(&strm, chains[0],
+							check) == LZMA_OK)
+						success = coder_normal(pair);
+				}
+			}
+			io_close(pair, success);
+			return;
+		}
+#endif
 		strm.next_in = NULL;
 		strm.avail_in = 0;
 	} else {

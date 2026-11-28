@@ -140,7 +140,8 @@ normalize(lzma_mf *mf)
 				mf->dna_h10[i] -= subvalue;
 		}
 		lzma_dna_b32 *const b32 = (lzma_dna_b32 *)mf->dna_b32;
-		for (uint32_t i = 0; i < DNA_B32_COUNT; ++i) {
+		const uint32_t b32_cnt = mf->dna_b32_count;
+		for (uint32_t i = 0; i < b32_cnt; ++i) {
 			uint32_t *const p = b32[i].pos;
 			for (uint32_t j = 0; j < DNA_B32_SLOTS; ++j) {
 				if (p[j] <= subvalue)
@@ -848,11 +849,13 @@ lzma_mf_dna_find(lzma_mf *mf, lzma_match *matches)
 	const uint32_t p3 = dna_pack4(cur + 12);
 	const uint32_t p4 = dna_pack4(cur + 16);
 
+	const uint32_t b32_mask = mf->dna_b32_mask;
 	const uint32_t h12 = p0 | (p1 << 8) | (p2 << 16);
+	const uint32_t b32_idx = h12 & b32_mask;
 	const uint16_t tag = (uint16_t)(p3 | (p4 << 8));
 
 	lzma_dna_b32 *const b32 = (lzma_dna_b32 *)mf->dna_b32;
-	lzma_dna_b32 *const b = b32 + h12;
+	lzma_dna_b32 *const b = b32 + b32_idx;
 #if defined(__GNUC__) || defined(__clang__)
 	__builtin_prefetch(b, 1, 1);
 #endif
@@ -989,7 +992,7 @@ insert_and_return:
 	{
 		const uint32_t h12_next = (h12 >> 2)
 				| (((uint32_t)tag & 3U) << 22);
-		__builtin_prefetch(b32 + h12_next, 1, 1);
+		__builtin_prefetch(b32 + (h12_next & b32_mask), 1, 1);
 		__builtin_prefetch(mf->dna_h10 + (h12_next & (DNA_H10_SIZE - 1)), 1, 1);
 	}
 #endif
@@ -1002,6 +1005,7 @@ extern void
 lzma_mf_dna_skip(lzma_mf *mf, uint32_t amount)
 {
 	lzma_dna_b32 *const b32 = (lzma_dna_b32 *)mf->dna_b32;
+	const uint32_t b32_mask = mf->dna_b32_mask;
 	const uint32_t avail = mf_avail(mf);
 	const uint32_t to_norm = UINT32_MAX - (mf->read_pos + mf->offset);
 
@@ -1044,10 +1048,11 @@ lzma_mf_dna_skip(lzma_mf *mf, uint32_t amount)
 					const uint32_t idx = done + k;
 					h10_tbl[h12 & (DNA_H10_SIZE - 1)]
 							= base_pos + idx;
-					batch_h12[k] = h12;
+					const uint32_t bi = h12 & b32_mask;
+					batch_h12[k] = bi;
 					batch_tag[k] = tag;
 #if defined(__GNUC__) || defined(__clang__)
-					__builtin_prefetch(b32 + h12, 1, 0);
+					__builtin_prefetch(b32 + bi, 1, 0);
 #endif
 					const uint32_t next_b
 							= ((uint32_t)base_cur[idx + 20] >> 1) & 3U;
@@ -1079,11 +1084,12 @@ lzma_mf_dna_skip(lzma_mf *mf, uint32_t amount)
 				const uint16_t tag = (uint16_t)(dna_pack4(c + 12)
 						| (dna_pack4(c + 16) << 8));
 				h10_tbl[h12 & (DNA_H10_SIZE - 1)] = base_pos + idx;
-				batch_h12[n] = h12;
+				const uint32_t bi = h12 & b32_mask;
+				batch_h12[n] = bi;
 				batch_tag[n] = tag;
 				batch_pos[n] = base_pos + idx;
 #if defined(__GNUC__) || defined(__clang__)
-				__builtin_prefetch(b32 + h12, 1, 0);
+				__builtin_prefetch(b32 + bi, 1, 0);
 #endif
 				if (++n == 64) {
 					for (uint32_t k = 0; k < 64; ++k) {
@@ -1177,7 +1183,7 @@ lzma_mf_dna_skip(lzma_mf *mf, uint32_t amount)
 		mf->dna_h6[h6] = pos;
 		mf->dna_h8[h8] = pos;
 
-		lzma_dna_b32 *const b = b32 + h12;
+		lzma_dna_b32 *const b = b32 + (h12 & b32_mask);
 		const uint32_t h = b->head;
 		b->pos[h] = pos;
 		b->tag[h] = tag;

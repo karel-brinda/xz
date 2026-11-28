@@ -234,10 +234,11 @@ parse_real(args_info *args, int argc, char **argv)
 		OPT_ROBOT,
 		OPT_FLUSH_TIMEOUT,
 		OPT_IGNORE_CHECK,
+		OPT_MT_MODE,
 	};
 
 	static const char short_opts[]
-			= "cC:defF:hHlkM:qQrS:tT:vVz0123456789";
+			= "BcC:defF:hHlkM:qQrS:tT:vVz0123456789";
 
 	static const struct option long_opts[] = {
 		// Operation mode
@@ -272,6 +273,7 @@ parse_real(args_info *args, int argc, char **argv)
 		{ "memory",       required_argument, NULL,  'M' }, // Old alias
 		{ "no-adjust",    no_argument,       NULL,  OPT_NO_ADJUST },
 		{ "threads",      required_argument, NULL,  'T' },
+		{ "mt-mode",      required_argument, NULL,  OPT_MT_MODE },
 		{ "flush-timeout", required_argument, NULL, OPT_FLUSH_TIMEOUT },
 
 		{ "extreme",      no_argument,       NULL,  'e' },
@@ -603,6 +605,21 @@ parse_real(args_info *args, int argc, char **argv)
 
 		case OPT_IGNORE_CHECK:
 			opt_ignore_check = true;
+			break;
+
+		case 'B':
+			opt_mt_mode = MT_MODE_BLOCK;
+			break;
+
+		case OPT_MT_MODE:
+			if (strcmp(optarg, "stream") == 0)
+				opt_mt_mode = MT_MODE_STREAM;
+			else if (strcmp(optarg, "block") == 0)
+				opt_mt_mode = MT_MODE_BLOCK;
+			else
+				message_fatal(_("%s: Unsupported --mt-mode "
+						"(use 'stream' or 'block')"),
+						tuklib_mask_nonprint(optarg));
 			break;
 
 		case OPT_BLOCK_SIZE:
