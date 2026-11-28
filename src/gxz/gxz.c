@@ -24,6 +24,55 @@
 #include <lzma.h>
 #include <zlib.h>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#	include <immintrin.h>
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+#	include <arm_neon.h>
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#	define GXZ_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#	define GXZ_UNLIKELY(x) (x)
+#endif
+
+static bool g_has_avx2 = false;
+
+static void
+gxz_init_simd(void)
+{
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+	uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+	__asm__ volatile("cpuid"
+			: "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+			: "a"(0), "c"(0));
+	if (eax < 7)
+		return;
+
+	uint32_t eax1 = 0, ebx1 = 0, ecx1 = 0, edx1 = 0;
+	__asm__ volatile("cpuid"
+			: "=a"(eax1), "=b"(ebx1), "=c"(ecx1), "=d"(edx1)
+			: "a"(1), "c"(0));
+	// Check OSXSAVE (bit 27) and AVX (bit 28)
+	if ((ecx1 & ((1u << 27) | (1u << 28))) != ((1u << 27) | (1u << 28)))
+		return;
+
+	uint32_t xcr0_lo = 0, xcr0_hi = 0;
+	__asm__ volatile("xgetbv"
+			: "=a"(xcr0_lo), "=d"(xcr0_hi)
+			: "c"(0));
+	if ((xcr0_lo & 0x6u) != 0x6u)
+		return;
+
+	uint32_t eax7 = 0, ebx7 = 0, ecx7 = 0, edx7 = 0;
+	__asm__ volatile("cpuid"
+			: "=a"(eax7), "=b"(ebx7), "=c"(ecx7), "=d"(edx7)
+			: "a"(7), "c"(0));
+	if (ebx7 & (1u << 5))
+		g_has_avx2 = true;
+#endif
+}
+
 typedef enum {
 	MT_MODE_STREAM = 0,
 	MT_MODE_BLOCK  = 1,
@@ -264,14 +313,18 @@ write_ustar_header_raw(uint8_t hdr[512], const char *name,
 }
 
 static void
-append_ustar_header(byte_buf_t *tar_buf, const char *member_path, uint64_t size)
+prepare_ustar_header_slot(byte_buf_t *tar_buf, const char *member_path,
+		size_t *main_hdr_off_out, size_t *split_slash_out,
+		bool *use_pax_out)
 {
-	uint8_t hdr[512];
 	size_t len = strlen(member_path);
+	*split_slash_out = 0;
+	*use_pax_out = false;
 
 	if (len <= 100) {
-		write_ustar_header_raw(hdr, member_path, NULL, 0, size, '0');
-		buf_append(tar_buf, hdr, 512);
+		*main_hdr_off_out = tar_buf->len;
+		buf_reserve(tar_buf, tar_buf->len + 512);
+		tar_buf->len += 512;
 		return;
 	}
 
@@ -281,11 +334,10 @@ append_ustar_header(byte_buf_t *tar_buf, const char *member_path, uint64_t size)
 			if (member_path[i] == '/') {
 				size_t name_len = len - i - 1;
 				if (name_len >= 1 && name_len <= 100) {
-					write_ustar_header_raw(hdr,
-							member_path + i + 1,
-							member_path, i,
-							size, '0');
-					buf_append(tar_buf, hdr, 512);
+					*split_slash_out = i;
+					*main_hdr_off_out = tar_buf->len;
+					buf_reserve(tar_buf, tar_buf->len + 512);
+					tar_buf->len += 512;
 					return;
 				}
 			}
@@ -293,6 +345,8 @@ append_ustar_header(byte_buf_t *tar_buf, const char *member_path, uint64_t size)
 	}
 
 	// Fallback to PAX extended header only if path exceeds standard ustar limits
+	*use_pax_out = true;
+	uint8_t hdr[512];
 	char pax_rec[4096];
 	size_t body_len = strlen(" path=\n") + len;
 	size_t total_len = body_len + 1;
@@ -316,14 +370,31 @@ append_ustar_header(byte_buf_t *tar_buf, const char *member_path, uint64_t size)
 		buf_append(tar_buf, pad, 512 - rem);
 	}
 
-	const char *trunc_name = member_path + (len - 100);
-	write_ustar_header_raw(hdr, trunc_name, NULL, 0, size, '0');
-	buf_append(tar_buf, hdr, 512);
+	*main_hdr_off_out = tar_buf->len;
+	buf_reserve(tar_buf, tar_buf->len + 512);
+	tar_buf->len += 512;
 }
 
-// Read raw file (plain or .gz) into raw_buf, returning true if input was gzipped.
+static void
+finalize_ustar_header_slot(uint8_t *hdr_dst, const char *member_path,
+		size_t split_slash, bool use_pax, uint64_t size)
+{
+	if (use_pax) {
+		size_t len = strlen(member_path);
+		const char *trunc_name = member_path + (len - 100);
+		write_ustar_header_raw(hdr_dst, trunc_name, NULL, 0, size, '0');
+	} else if (split_slash > 0) {
+		write_ustar_header_raw(hdr_dst, member_path + split_slash + 1,
+				member_path, split_slash, size, '0');
+	} else {
+		write_ustar_header_raw(hdr_dst, member_path, NULL, 0, size, '0');
+	}
+}
+
+// Read raw file (plain or .gz) into raw_buf using a single sequential pass
+// and in-memory zlib inflate (supporting multi-member .gz / bgzip streams).
 static bool
-read_raw_genome_file(const char *path, byte_buf_t *raw_buf)
+read_raw_genome_file(const char *path, byte_buf_t *io_scratch, byte_buf_t *raw_buf)
 {
 	raw_buf->len = 0;
 	bool is_gz_name = has_gz_suffix(path);
@@ -338,92 +409,255 @@ read_raw_genome_file(const char *path, byte_buf_t *raw_buf)
 		die_errno("cannot stat genome file", path);
 	}
 
-	uint8_t magic[2] = {0, 0};
-	ssize_t mread = read(fd, magic, 2);
-	if (mread < 0) {
-		close(fd);
-		die_errno("cannot read genome file", path);
-	}
-	if (lseek(fd, 0, SEEK_SET) < 0) {
-		close(fd);
-		die_errno("cannot seek genome file", path);
-	}
+	size_t fsize = st.st_size > 0 ? (size_t)st.st_size : 0;
+	byte_buf_t *read_dst = is_gz_name ? io_scratch : raw_buf;
+	read_dst->len = 0;
+	buf_reserve(read_dst, fsize + 64);
 
-	bool is_gz = is_gz_name || (mread == 2 && magic[0] == 0x1F && magic[1] == 0x8B);
-
-	if (!is_gz) {
-		size_t fsize = st.st_size > 0 ? (size_t)st.st_size : 0;
-		buf_reserve(raw_buf, fsize + 16);
-		size_t total = 0;
-		while (true) {
-			if (total == raw_buf->cap)
-				buf_reserve(raw_buf, raw_buf->cap + (1u << 20));
-			ssize_t n = read(fd, raw_buf->data + total,
-					raw_buf->cap - total);
-			if (n < 0) {
-				if (errno == EINTR)
-					continue;
-				close(fd);
-				die_errno("read failed", path);
-			}
-			if (n == 0)
-				break;
-			total += (size_t)n;
-		}
-		close(fd);
-		raw_buf->len = total;
-		return false;
-	}
-
-	gzFile gzf = gzdopen(fd, "rb");
-	if (!gzf) {
-		close(fd);
-		die_errno("gzdopen failed", path);
-	}
-#if ZLIB_VERNUM >= 0x1240
-	gzbuffer(gzf, 128 * 1024);
-#endif
-	size_t est = st.st_size > 0 ? (size_t)st.st_size * 4 : (1u << 20);
-	buf_reserve(raw_buf, est);
-
+	size_t total = 0;
 	while (true) {
-		if (raw_buf->cap - raw_buf->len < 65536)
-			buf_reserve(raw_buf, raw_buf->cap + (1u << 20));
-		unsigned int chunk = (unsigned int)(raw_buf->cap - raw_buf->len);
-		if (chunk > (1u << 20))
-			chunk = (1u << 20);
-		int n = gzread(gzf, raw_buf->data + raw_buf->len, chunk);
+		if (total == read_dst->cap)
+			buf_reserve(read_dst, read_dst->cap + (1u << 20));
+		ssize_t n = read(fd, read_dst->data + total,
+				read_dst->cap - total);
 		if (n < 0) {
-			int zerr = 0;
-			const char *zmsg = gzerror(gzf, &zerr);
-			fprintf(stderr, "gxz: error: gzread '%s': %s\n",
-					path, zmsg ? zmsg : "zlib error");
-			gzclose(gzf);
-			exit(EXIT_FAILURE);
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			die_errno("read failed", path);
 		}
 		if (n == 0)
 			break;
-		raw_buf->len += (size_t)n;
+		total += (size_t)n;
 	}
-	if (gzclose(gzf) != Z_OK)
-		die_msg("gzclose failed on gzipped FASTA");
+	close(fd);
+	read_dst->len = total;
+
+	bool has_gz_magic = (total >= 2
+			&& read_dst->data[0] == 0x1F
+			&& read_dst->data[1] == 0x8B);
+
+	if (!has_gz_magic) {
+		if (read_dst != raw_buf && total > 0)
+			buf_append(raw_buf, read_dst->data, total);
+		return is_gz_name;
+	}
+
+	// If input did not have a .gz extension yet starts with gzip magic,
+	// swap or copy compressed bytes into io_scratch before inflating.
+	if (read_dst == raw_buf) {
+		io_scratch->len = 0;
+		buf_append(io_scratch, raw_buf->data, total);
+		raw_buf->len = 0;
+	}
+
+	size_t est = total * 4 + 65536;
+	if (est < (256u << 10))
+		est = 256u << 10;
+	buf_reserve(raw_buf, est);
+
+	z_stream zs;
+	memset(&zs, 0, sizeof(zs));
+	zs.next_in = io_scratch->data;
+	zs.avail_in = 0;
+	if (inflateInit2(&zs, 15 + 32) != Z_OK)
+		die_msg("zlib inflateInit2 failed");
+
+	size_t in_pos = 0;
+	while (true) {
+		if (zs.avail_in == 0 && in_pos < total) {
+			size_t rem_in = total - in_pos;
+			unsigned int chunk_in = rem_in > (1u << 28)
+					? (1u << 28) : (unsigned int)rem_in;
+			zs.next_in = io_scratch->data + in_pos;
+			zs.avail_in = chunk_in;
+			in_pos += chunk_in;
+		}
+		if (raw_buf->cap - raw_buf->len < 65536)
+			buf_reserve(raw_buf, raw_buf->cap + (2u << 20));
+
+		size_t space = raw_buf->cap - raw_buf->len;
+		unsigned int chunk_out = space > (1u << 28)
+				? (1u << 28) : (unsigned int)space;
+		zs.next_out = raw_buf->data + raw_buf->len;
+		zs.avail_out = chunk_out;
+
+		int zret = inflate(&zs, Z_NO_FLUSH);
+		raw_buf->len += (size_t)(chunk_out - zs.avail_out);
+
+		if (zret == Z_STREAM_END) {
+			if (zs.avail_in == 0 && in_pos == total)
+				break;
+			if (inflateReset(&zs) != Z_OK) {
+				inflateEnd(&zs);
+				die_msg("zlib inflateReset failed on multi-member .gz");
+			}
+			continue;
+		}
+		if (zret != Z_OK) {
+			inflateEnd(&zs);
+			fprintf(stderr, "gxz: error: corrupt gzip stream in '%s' (zlib %d)\n",
+					path, zret);
+			exit(EXIT_FAILURE);
+		}
+	}
+
+	inflateEnd(&zs);
 	return is_gz_name;
 }
 
-// Normalize raw FASTA bytes into MiniPhy single-line uppercase FASTA:
+static inline size_t
+copy_upper_seq_scalar(uint8_t *dst, const uint8_t *src, size_t len)
+{
+	size_t out = 0;
+	for (size_t k = 0; k < len; ++k) {
+		uint8_t c = src[k];
+		if (GXZ_UNLIKELY(c == '\r' || c == ' ' || c == '\t'))
+			continue;
+		if ((unsigned)(c - 'a') <= 25u)
+			c = (uint8_t)(c - 32u);
+		dst[out++] = c;
+	}
+	return out;
+}
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+static size_t
+copy_upper_seq_avx2(uint8_t *dst, const uint8_t *src, size_t len)
+{
+	const __m256i v_shift = _mm256_set1_epi8(31);    // 'a'(97) + 31 = 128 (-128 signed)
+	const __m256i v_bound = _mm256_set1_epi8(-102);  // 'z'(122) + 31 = 153 (-103 signed < -102)
+	const __m256i v_case  = _mm256_set1_epi8(0x20);
+	const __m256i v_cr    = _mm256_set1_epi8('\r');
+	const __m256i v_sp    = _mm256_set1_epi8(' ');
+	const __m256i v_tab   = _mm256_set1_epi8('\t');
+
+	size_t out = 0;
+	size_t k = 0;
+	while (k + 32 <= len) {
+		__m256i v = _mm256_loadu_si256((const __m256i *)(src + k));
+		__m256i ws = _mm256_or_si256(
+				_mm256_cmpeq_epi8(v, v_cr),
+				_mm256_or_si256(_mm256_cmpeq_epi8(v, v_sp),
+						_mm256_cmpeq_epi8(v, v_tab)));
+		if (GXZ_UNLIKELY(!_mm256_testz_si256(ws, ws))) {
+			out += copy_upper_seq_scalar(dst + out, src + k, 32);
+			k += 32;
+			continue;
+		}
+		__m256i is_lower = _mm256_cmpgt_epi8(v_bound, _mm256_add_epi8(v, v_shift));
+		__m256i v_up = _mm256_sub_epi8(v, _mm256_and_si256(is_lower, v_case));
+		_mm256_storeu_si256((__m256i *)(dst + out), v_up);
+		out += 32;
+		k += 32;
+	}
+	if (k < len)
+		out += copy_upper_seq_scalar(dst + out, src + k, len - k);
+	return out;
+}
+#endif
+
+#if defined(__SSE2__)
+static size_t
+copy_upper_seq_sse2(uint8_t *dst, const uint8_t *src, size_t len)
+{
+	const __m128i v_shift = _mm_set1_epi8(31);
+	const __m128i v_bound = _mm_set1_epi8(-102);
+	const __m128i v_case  = _mm_set1_epi8(0x20);
+	const __m128i v_cr    = _mm_set1_epi8('\r');
+	const __m128i v_sp    = _mm_set1_epi8(' ');
+	const __m128i v_tab   = _mm_set1_epi8('\t');
+
+	size_t out = 0;
+	size_t k = 0;
+	while (k + 16 <= len) {
+		__m128i v = _mm_loadu_si128((const __m128i *)(src + k));
+		__m128i ws = _mm_or_si128(
+				_mm_cmpeq_epi8(v, v_cr),
+				_mm_or_si128(_mm_cmpeq_epi8(v, v_sp),
+						_mm_cmpeq_epi8(v, v_tab)));
+		if (GXZ_UNLIKELY(_mm_movemask_epi8(ws) != 0)) {
+			out += copy_upper_seq_scalar(dst + out, src + k, 16);
+			k += 16;
+			continue;
+		}
+		__m128i is_lower = _mm_cmpgt_epi8(v_bound, _mm_add_epi8(v, v_shift));
+		__m128i v_up = _mm_sub_epi8(v, _mm_and_si128(is_lower, v_case));
+		_mm_storeu_si128((__m128i *)(dst + out), v_up);
+		out += 16;
+		k += 16;
+	}
+	if (k < len)
+		out += copy_upper_seq_scalar(dst + out, src + k, len - k);
+	return out;
+}
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+static size_t
+copy_upper_seq_neon(uint8_t *dst, const uint8_t *src, size_t len)
+{
+	const uint8x16_t v_a    = vdupq_n_u8('a');
+	const uint8x16_t v_span = vdupq_n_u8(25);
+	const uint8x16_t v_case = vdupq_n_u8(0x20);
+	const uint8x16_t v_cr   = vdupq_n_u8('\r');
+	const uint8x16_t v_sp   = vdupq_n_u8(' ');
+	const uint8x16_t v_tab  = vdupq_n_u8('\t');
+
+	size_t out = 0;
+	size_t k = 0;
+	while (k + 16 <= len) {
+		uint8x16_t v = vld1q_u8(src + k);
+		uint8x16_t ws = vorrq_u8(vceqq_u8(v, v_cr),
+				vorrq_u8(vceqq_u8(v, v_sp), vceqq_u8(v, v_tab)));
+		uint64x2_t ws64 = vreinterpretq_u64_u8(ws);
+		if (GXZ_UNLIKELY((vgetq_lane_u64(ws64, 0) | vgetq_lane_u64(ws64, 1)) != 0)) {
+			out += copy_upper_seq_scalar(dst + out, src + k, 16);
+			k += 16;
+			continue;
+		}
+		uint8x16_t is_lower = vcleq_u8(vsubq_u8(v, v_a), v_span);
+		uint8x16_t v_up = vsubq_u8(v, vandq_u8(is_lower, v_case));
+		vst1q_u8(dst + out, v_up);
+		out += 16;
+		k += 16;
+	}
+	if (k < len)
+		out += copy_upper_seq_scalar(dst + out, src + k, len - k);
+	return out;
+}
+#endif
+
+static inline size_t
+copy_upper_seq_simd(uint8_t *dst, const uint8_t *src, size_t len)
+{
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+	if (g_has_avx2)
+		return copy_upper_seq_avx2(dst, src, len);
+#endif
+#if defined(__SSE2__)
+	return copy_upper_seq_sse2(dst, src, len);
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+	return copy_upper_seq_neon(dst, src, len);
+#else
+	return copy_upper_seq_scalar(dst, src, len);
+#endif
+}
+
+// Normalize raw FASTA bytes directly into out_buf starting at out_buf->len:
 //   - Verbatim '>' header lines (exact case preserved, strip trailing '\r')
 //   - Single-line uppercased sequence lines (strip '\r', '\n', ' ', '\t';
 //     uppercase 'a'..'z' -> 'A'..'Z'; preserve all non-whitespace IUPAC/ASCII)
-static void
-normalize_fasta(const uint8_t *src, size_t src_len, byte_buf_t *norm_buf)
+// Returns the exact number of normalized payload bytes appended.
+static size_t
+normalize_fasta_append(const uint8_t *src, size_t src_len, byte_buf_t *out_buf)
 {
-	norm_buf->len = 0;
+	const size_t start_off = out_buf->len;
 	if (src_len == 0)
-		return;
+		return 0;
 
-	buf_reserve(norm_buf, src_len + 64);
-	uint8_t *dst = norm_buf->data;
-	size_t out = 0;
+	buf_reserve(out_buf, start_off + src_len + 512 + 64);
+	uint8_t *dst = out_buf->data;
+	size_t out = start_off;
 	size_t i = 0;
 
 	// Skip any leading blank lines before the first FASTA record
@@ -443,7 +677,6 @@ normalize_fasta(const uint8_t *src, size_t src_len, byte_buf_t *norm_buf)
 				break;
 
 			if (src[i] == '>') {
-				// Ensure capacity for closing '\n' + header line + '\n'
 				const uint8_t *nl = memchr(src + i, '\n', src_len - i);
 				size_t line_end = nl ? (size_t)(nl - src) : src_len;
 				size_t hdr_end = line_end;
@@ -451,10 +684,10 @@ normalize_fasta(const uint8_t *src, size_t src_len, byte_buf_t *norm_buf)
 					--hdr_end;
 				size_t hdr_len = hdr_end - i;
 
-				if (out + hdr_len + 4 > norm_buf->cap) {
-					norm_buf->len = out;
-					buf_reserve(norm_buf, out + hdr_len + 4096);
-					dst = norm_buf->data;
+				if (GXZ_UNLIKELY(out + hdr_len + 4 > out_buf->cap)) {
+					out_buf->len = out;
+					buf_reserve(out_buf, out + hdr_len + 4096);
+					dst = out_buf->data;
 				}
 				if (in_record)
 					dst[out++] = '\n';
@@ -475,25 +708,23 @@ normalize_fasta(const uint8_t *src, size_t src_len, byte_buf_t *norm_buf)
 			at_line_start = false;
 		}
 
-		// Process sequence line up to '\n' or EOF
+		// Process sequence line up to '\n' or EOF via SIMD uppercasing
 		const uint8_t *nl = memchr(src + i, '\n', src_len - i);
 		size_t line_end = nl ? (size_t)(nl - src) : src_len;
 		size_t seg_len = line_end - i;
 
-		if (out + seg_len + 4 > norm_buf->cap) {
-			norm_buf->len = out;
-			buf_reserve(norm_buf, out + seg_len + 4096);
-			dst = norm_buf->data;
+		if (GXZ_UNLIKELY(out + seg_len + 4 > out_buf->cap)) {
+			out_buf->len = out;
+			buf_reserve(out_buf, out + seg_len + 4096);
+			dst = out_buf->data;
 		}
 
-		for (size_t k = i; k < line_end; ++k) {
-			uint8_t c = src[k];
-			if (c == '\r' || c == ' ' || c == '\t')
-				continue;
-			if ((unsigned)(c - 'a') <= 25u)
-				c = (uint8_t)(c - 32u);
-			dst[out++] = c;
-		}
+		// Strip common trailing '\r' on CRLF lines before invoking SIMD fast path
+		size_t clean_len = seg_len;
+		if (clean_len > 0 && src[i + clean_len - 1] == '\r')
+			--clean_len;
+
+		out += copy_upper_seq_simd(dst + out, src + i, clean_len);
 
 		if (nl) {
 			i = line_end + 1;
@@ -504,36 +735,47 @@ normalize_fasta(const uint8_t *src, size_t src_len, byte_buf_t *norm_buf)
 	}
 
 	if (in_record) {
-		if (out + 1 > norm_buf->cap) {
-			norm_buf->len = out;
-			buf_reserve(norm_buf, out + 16);
-			dst = norm_buf->data;
+		if (GXZ_UNLIKELY(out + 1 > out_buf->cap)) {
+			out_buf->len = out;
+			buf_reserve(out_buf, out + 16);
+			dst = out_buf->data;
 		}
 		dst[out++] = '\n';
 	}
 
-	norm_buf->len = out;
+	out_buf->len = out;
+	return out - start_off;
 }
 
 static void
 append_genome_ustar_member(const char *path, const char *dir_prefix,
-		byte_buf_t *raw_scratch, byte_buf_t *norm_scratch,
+		byte_buf_t *io_scratch, byte_buf_t *raw_scratch,
 		byte_buf_t *tar_out)
 {
-	bool strip_gz = read_raw_genome_file(path, raw_scratch);
-	normalize_fasta(raw_scratch->data, raw_scratch->len, norm_scratch);
+	bool strip_gz = read_raw_genome_file(path, io_scratch, raw_scratch);
 
 	char member_name[2048];
 	build_member_name(path, dir_prefix, strip_gz || has_gz_suffix(path),
 			member_name, sizeof(member_name));
 
-	append_ustar_header(tar_out, member_name, (uint64_t)norm_scratch->len);
-	buf_append(tar_out, norm_scratch->data, norm_scratch->len);
+	size_t main_hdr_off = 0;
+	size_t split_slash = 0;
+	bool use_pax = false;
+	prepare_ustar_header_slot(tar_out, member_name,
+			&main_hdr_off, &split_slash, &use_pax);
 
-	size_t rem = norm_scratch->len & 511u;
+	size_t payload_len = normalize_fasta_append(
+			raw_scratch->data, raw_scratch->len, tar_out);
+
+	finalize_ustar_header_slot(tar_out->data + main_hdr_off, member_name,
+			split_slash, use_pax, (uint64_t)payload_len);
+
+	size_t rem = payload_len & 511u;
 	if (rem) {
-		uint8_t pad[512] = {0};
-		buf_append(tar_out, pad, 512 - rem);
+		size_t pad_bytes = 512 - rem;
+		buf_reserve(tar_out, tar_out->len + pad_bytes);
+		memset(tar_out->data + tar_out->len, 0, pad_bytes);
+		tar_out->len += pad_bytes;
 	}
 }
 
@@ -1306,6 +1548,8 @@ parse_mt_mode(const char *s)
 int
 main(int argc, char **argv)
 {
+	gxz_init_simd();
+
 	gxz_config_t cfg = {
 		.dir_prefix = "",
 		.out_path = NULL,
