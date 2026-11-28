@@ -41,7 +41,8 @@
 struct lzma_dna_slice_ht_s {
 	void *raw;
 	lzma_dna_b32 *b32;
-	bool dirty;
+	uint32_t min_pos;
+	bool need_zero;
 };
 
 
@@ -75,7 +76,8 @@ lzma_dna_slice_ht_alloc(void)
 		return NULL;
 	}
 	ht->b32 = (lzma_dna_b32 *)(((uintptr_t)ht->raw + 63U) & ~(uintptr_t)63U);
-	ht->dirty = false;
+	ht->min_pos = 1U;
+	ht->need_zero = false;
 	return ht;
 }
 
@@ -87,6 +89,14 @@ lzma_dna_slice_ht_free(lzma_dna_slice_ht *ht)
 		return;
 	free(ht->raw);
 	free(ht);
+}
+
+
+extern void
+lzma_dna_slice_ht_mark_dirty(lzma_dna_slice_ht *ht)
+{
+	if (ht != NULL)
+		ht->need_zero = true;
 }
 
 
@@ -103,6 +113,7 @@ lzma_dna_slice_ht_normalize(lzma_dna_slice_ht *ht, uint32_t subvalue)
 				p[j] -= subvalue;
 		}
 	}
+	ht->min_pos = (ht->min_pos > subvalue) ? (ht->min_pos - subvalue) : 1U;
 }
 
 
@@ -112,11 +123,16 @@ lzma_dna_slice_ht_build(lzma_dna_slice_ht *ht, const uint8_t *win,
 		uint32_t win_pos_base, uint32_t stride)
 {
 	lzma_dna_b32 *const b32 = ht->b32;
-	if (ht->dirty) {
+	// Zero-memset fast path: monotonic pos watermark (`ht->min_pos`) rejects
+	// stale entries from earlier waves in O(1). Only memset after 4 GiB wrap.
+	if (unlikely(ht->need_zero)) {
 		memset(b32, 0,
 				(size_t)LZMA_DNA_SLICE_HT_COUNT * sizeof(lzma_dna_b32));
+		ht->need_zero = false;
 	}
-	ht->dirty = true;
+	ht->min_pos = win_pos_base + (uint32_t)slice_start;
+	if (ht->min_pos == 0)
+		ht->min_pos = 1U;
 
 	if (win_end <= slice_start + 20)
 		return;
@@ -209,13 +225,17 @@ lzma_dna_slice_ht_build(lzma_dna_slice_ht *ht, const uint8_t *win,
 
 typedef struct {
 	lzma_dna_b32 *local_ht;
+	uint32_t local_min_pos;
+	uint32_t warm_min_pos;
 	const lzma_dna_b32 *prev_hts[LZMA_DNA_MAX_PREV_SLICES];
+	uint32_t prev_min_pos[LZMA_DNA_MAX_PREV_SLICES];
 	uint32_t num_prev;
 } mt_ring_ctx;
 
 
 static lzma_always_inline uint32_t
-probe_b32_bucket(const lzma_dna_b32 *const b, const uint8_t *const cur,
+probe_b32_bucket(const lzma_dna_b32 *const b, const uint32_t min_pos,
+		const uint8_t *const cur,
 		const uint32_t pos, const uint16_t tag,
 		const uint32_t max_delta, const uint32_t len_limit,
 		lzma_match *matches, uint32_t *matches_count_ptr,
@@ -226,7 +246,7 @@ probe_b32_bucket(const lzma_dna_b32 *const b, const uint8_t *const cur,
 	for (uint32_t k = 0; k < DNA_B32_SLOTS; ++k) {
 		idx = (idx == 0) ? (DNA_B32_SLOTS - 1U) : (idx - 1U);
 		const uint32_t p = b->pos[idx];
-		if (p == 0)
+		if (p < min_pos)
 			break;
 		const uint32_t delta = pos - p;
 		if (delta == 0)
@@ -278,9 +298,12 @@ lzma_mf_dna_ring_find(lzma_mf *mf, lzma_match *matches)
 
 		const uint8_t *cur = mf_ptr(mf);
 		const uint32_t pos = mf->read_pos + mf->offset;
+		const mt_ring_ctx *const rctx_tail = (const mt_ring_ctx *)mf->dna_b32;
 		const uint32_t h4 = (read32le(cur) * UINT32_C(0x9E3779B1))
 				>> (32 - DNA_H4_BITS);
-		const uint32_t delta4 = pos - mf->dna_h4[h4];
+		const uint32_t p4_tail = mf->dna_h4[h4];
+		const uint32_t delta4 = p4_tail >= rctx_tail->warm_min_pos
+				? (pos - p4_tail) : 0U;
 		mf->dna_h4[h4] = pos;
 		uint32_t mc = 0;
 		if (delta4 < cyclic_size && delta4 != 0
@@ -332,10 +355,15 @@ lzma_mf_dna_ring_find(lzma_mf *mf, lzma_match *matches)
 			>> (64 - DNA_H8_BITS));
 	const uint32_t h10 = h12 & (DNA_H10_SIZE - 1);
 
-	const uint32_t d4 = pos - mf->dna_h4[h4];
-	const uint32_t d6 = pos - mf->dna_h6[h6];
-	const uint32_t d8 = pos - mf->dna_h8[h8];
-	const uint32_t d10 = pos - mf->dna_h10[h10];
+	const uint32_t wmin = rctx->warm_min_pos;
+	const uint32_t p4_pos = mf->dna_h4[h4];
+	const uint32_t p6_pos = mf->dna_h6[h6];
+	const uint32_t p8_pos = mf->dna_h8[h8];
+	const uint32_t p10_pos = mf->dna_h10[h10];
+	const uint32_t d4 = p4_pos >= wmin ? (pos - p4_pos) : 0U;
+	const uint32_t d6 = p6_pos >= wmin ? (pos - p6_pos) : 0U;
+	const uint32_t d8 = p8_pos >= wmin ? (pos - p8_pos) : 0U;
+	const uint32_t d10 = p10_pos >= wmin ? (pos - p10_pos) : 0U;
 
 	mf->dna_h4[h4] = pos;
 	mf->dna_h6[h6] = pos;
@@ -405,15 +433,16 @@ lzma_mf_dna_ring_find(lzma_mf *mf, lzma_match *matches)
 	}
 
 	// 1. Probe thread-local on-the-fly intra-slice bucket (closest matches!)
-	len_best = probe_b32_bucket(loc_b, cur, pos, tag, max_delta, len_limit,
-			matches, &matches_count, len_best);
+	len_best = probe_b32_bucket(loc_b, rctx->local_min_pos, cur, pos, tag,
+			max_delta, len_limit, matches, &matches_count, len_best);
 	if (len_best >= ring_stop)
 		goto insert_and_return;
 
 	// 2. Probe newest prev_ht[0], then prefetch & probe prev_ht[1..num_prev-1]
 	// ONLY if no strong match was found yet!
 	if (rctx->num_prev > 0) {
-		len_best = probe_b32_bucket(rctx->prev_hts[0] + sl_idx, cur, pos,
+		len_best = probe_b32_bucket(rctx->prev_hts[0] + sl_idx,
+				rctx->prev_min_pos[0], cur, pos,
 				tag, max_delta, len_limit, matches,
 				&matches_count, len_best);
 		if (len_best >= ring_stop)
@@ -425,8 +454,10 @@ lzma_mf_dna_ring_find(lzma_mf *mf, lzma_match *matches)
 				__builtin_prefetch(rctx->prev_hts[r] + sl_idx, 0, 1);
 #endif
 			for (uint32_t r = 1; r < rctx->num_prev; ++r) {
-				len_best = probe_b32_bucket(rctx->prev_hts[r] + sl_idx,
-						cur, pos, tag, max_delta, len_limit,
+				len_best = probe_b32_bucket(
+						rctx->prev_hts[r] + sl_idx,
+						rctx->prev_min_pos[r], cur, pos,
+						tag, max_delta, len_limit,
 						matches, &matches_count, len_best);
 				if (len_best >= ring_stop)
 					goto insert_and_return;
@@ -484,29 +515,31 @@ lzma_mf_dna_ring_skip(lzma_mf *mf, uint32_t amount)
 		const uint8_t *const base_cur = mf_ptr(mf);
 		const uint32_t base_pos = mf->read_pos + mf->offset;
 		uint32_t *const h10_tbl = mf->dna_h10;
-		const uint32_t dist = mf->last_match_dist;
 
 		uint32_t bstride;
 		if (mf->dna_profile == 1) {
 			bstride = 1U;
 		} else if (mf->dna_profile == 2) {
-			if (amount < 20 || dist >= (UINT32_C(1) << 25))
+			// local_ht is strictly intra-slice (<= 16 MiB) and discarded after
+			// the slice finishes; wave_hts[t] already indexes it for future
+			// slices, so never downgrade to stride=1 for dist >= 32 MiB!
+			if (amount < 20)
 				bstride = 1U;
 			else if (amount < 40)
 				bstride = 2U;
 			else if (amount < 120)
-				bstride = dist < (UINT32_C(1) << 24) ? 4U : 2U;
+				bstride = 4U;
 			else
-				bstride = dist < (UINT32_C(1) << 23) ? 8U : 4U;
+				bstride = 16U;
 		} else {
-			if (amount < 24 || dist >= (UINT32_C(1) << 25))
+			if (amount < 24)
 				bstride = 1U;
 			else if (amount < 48)
 				bstride = 2U;
 			else if (amount < 160)
-				bstride = dist < (UINT32_C(1) << 24) ? 4U : 2U;
+				bstride = 4U;
 			else
-				bstride = dist < (UINT32_C(1) << 22) ? 8U : 4U;
+				bstride = 8U;
 		}
 
 		uint32_t batch_idx[64];
@@ -663,7 +696,7 @@ struct lzma_dna_mt_worker_s {
 	uint32_t *dna_h10;
 	void *local_raw;
 	lzma_dna_b32 *local_ht;
-	bool local_dirty;
+	bool local_need_zero;
 	uint8_t chunk_buf[LZMA2_HEADER_MAX + LZMA2_CHUNK_MAX];
 };
 
@@ -690,7 +723,7 @@ lzma_dna_mt_worker_alloc(const lzma_options_lzma *opt)
 	}
 	w->local_ht = (lzma_dna_b32 *)(((uintptr_t)w->local_raw + 63U)
 			& ~(uintptr_t)63U);
-	w->local_dirty = false;
+	w->local_need_zero = false;
 
 	lzma_lz_options lz_opt;
 	if (lzma_lzma_encoder_create(&w->lzma, NULL, LZMA_FILTER_LZMA2,
@@ -700,6 +733,14 @@ lzma_dna_mt_worker_alloc(const lzma_options_lzma *opt)
 	}
 
 	return w;
+}
+
+
+extern void
+lzma_dna_mt_worker_mark_dirty(lzma_dna_mt_worker *w)
+{
+	if (w != NULL)
+		w->local_need_zero = true;
 }
 
 
@@ -755,20 +796,22 @@ lzma_dna_mt_encode_slice(lzma_dna_mt_worker *w,
 	if (slice_len == 0)
 		return true;
 
-	// Skip redundant 64 MiB memset() on first wave (calloc already zeroed!).
-	if (w->local_dirty) {
+	// Zero-memset fast path: monotonic pos watermarks reject stale entries from
+	// earlier waves in O(1); only memset after the rare 4.2 GiB uint32 wrap.
+	if (unlikely(w->local_need_zero)) {
 		memset(w->dna_h4, 0, DNA_H4_SIZE * sizeof(uint32_t));
 		memset(w->dna_h6, 0, DNA_H6_SIZE * sizeof(uint32_t));
 		memset(w->dna_h8, 0, DNA_H8_SIZE * sizeof(uint32_t));
 		memset(w->dna_h10, 0, DNA_H10_SIZE * sizeof(uint32_t));
 		memset(w->local_ht, 0,
 				(size_t)LZMA_DNA_SLICE_HT_COUNT * sizeof(lzma_dna_b32));
+		w->local_need_zero = false;
 	}
-	w->local_dirty = true;
 
 	// Warm short tables with up to 64 KiB of immediately preceding history
+	size_t warm_start = slice_start;
 	if (slice_start > 20) {
-		const size_t warm_start = slice_start > 65536
+		warm_start = slice_start > 65536
 				? (slice_start - 65536) : 0;
 		for (size_t i = warm_start; i < slice_start; ++i) {
 			const uint8_t *const c = win + i;
@@ -793,10 +836,18 @@ lzma_dna_mt_encode_slice(lzma_dna_mt_worker *w,
 
 	mt_ring_ctx rctx;
 	rctx.local_ht = w->local_ht;
+	rctx.local_min_pos = win_pos_base + (uint32_t)slice_start;
+	if (rctx.local_min_pos == 0)
+		rctx.local_min_pos = 1U;
+	rctx.warm_min_pos = win_pos_base + (uint32_t)warm_start;
+	if (rctx.warm_min_pos == 0)
+		rctx.warm_min_pos = 1U;
 	rctx.num_prev = num_prev > LZMA_DNA_MAX_PREV_SLICES
 			? LZMA_DNA_MAX_PREV_SLICES : num_prev;
-	for (uint32_t r = 0; r < rctx.num_prev; ++r)
+	for (uint32_t r = 0; r < rctx.num_prev; ++r) {
 		rctx.prev_hts[r] = prev_hts[r]->b32;
+		rctx.prev_min_pos[r] = prev_hts[r]->min_pos;
+	}
 
 	lzma_mf mf;
 	memset(&mf, 0, sizeof(mf));

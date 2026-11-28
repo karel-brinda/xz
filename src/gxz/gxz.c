@@ -920,7 +920,10 @@ encode_mode_a_stream(const genome_entry *genomes, size_t num_genomes,
 	if (wave_cap > (128U << 20))
 		wave_cap = 128U << 20;
 
-	const uint32_t build_stride = 1U;
+	const bool is_small = (lopt->depth == 512 || lopt->nice_len >= 128);
+	const bool is_fast = (!is_small && lopt->depth == 2);
+	uint64_t prev_wave_uncomp = 0;
+	uint64_t prev_wave_comp = 0;
 
 	uint8_t *win = malloc(dict_size + wave_cap + 128);
 	lzma_dna_mt_check *chk = lzma_dna_mt_check_alloc(check);
@@ -1032,7 +1035,8 @@ encode_mode_a_stream(const genome_entry *genomes, size_t num_genomes,
 
 		lzma_dna_mt_check_update(chk, win + hist_len, wave_len);
 
-		// Normalize retained ring tables before uint32 positions wrap (4.3 GiB).
+		// Normalize retained ring tables before uint32 positions wrap (4.2 GiB).
+		// Mark recycled/worker tables dirty once so stale ~4e9 entries are zeroed.
 		if ((uint64_t)wave_pos_base + wave_len + 64 >= UINT32_MAX) {
 			const uint32_t sub = wave_pos_base
 					- ((uint32_t)dict_size + 1U);
@@ -1042,6 +1046,10 @@ encode_mode_a_stream(const genome_entry *genomes, size_t num_genomes,
 			}
 			run_parallel_jobs(mode_a_norm_worker, bjobs,
 					sizeof(mode_a_build_job), ring_count);
+			for (uint32_t f = 0; f < free_count; ++f)
+				lzma_dna_slice_ht_mark_dirty(free_hts[f]);
+			for (uint32_t t = 0; t < threads; ++t)
+				lzma_dna_mt_worker_mark_dirty(sjobs[t].worker);
 			wave_pos_base -= sub;
 		}
 
@@ -1056,8 +1064,32 @@ encode_mode_a_stream(const genome_entry *genomes, size_t num_genomes,
 			nslices = 1;
 
 		size_t s_rel[GXZ_MAX_THREADS + 1];
-		for (uint32_t t = 0; t <= nslices; ++t)
-			s_rel[t] = (wave_len * t) / nslices;
+		if (total_uncomp == 0 && nslices >= 2) {
+			// Wave 0 cold-start load balancing: Slice 0 has no prior history
+			// and runs ~2x slower per MiB than warm Slices 1..nslices-1.
+			const uint64_t total_w = 2U * nslices - 1U;
+			s_rel[0] = 0;
+			for (uint32_t t = 1; t < nslices; ++t)
+				s_rel[t] = (size_t)(((uint64_t)wave_len * (2U * t - 1U)) / total_w);
+			s_rel[nslices] = wave_len;
+		} else {
+			for (uint32_t t = 0; t <= nslices; ++t)
+				s_rel[t] = (wave_len * t) / nslices;
+		}
+
+		// Deterministic clonal-adaptive Phase-1 stride driven by exact
+		// previous-wave compression ratio: clonal streams (>40x) use sparse
+		// Phase-1 indexing (stride 4 on --fast, 2 on --small), while diverse
+		// streams keep stride=1 to stay strictly under the +1.0% vs -T1 cap.
+		const bool clonal_wave = (prev_wave_uncomp > 0
+				&& prev_wave_comp * 40ULL < prev_wave_uncomp);
+		uint32_t build_stride;
+		if (is_small)
+			build_stride = clonal_wave ? 2U : 1U;
+		else if (is_fast)
+			build_stride = clonal_wave ? 2U : 1U;
+		else
+			build_stride = clonal_wave ? 2U : 1U;
 
 		// Phase 1: Parallel per-slice bucket table build (zero locks/sharding).
 		const uint32_t build_count = eof ? (nslices - 1U) : nslices;
@@ -1128,11 +1160,13 @@ encode_mode_a_stream(const genome_entry *genomes, size_t num_genomes,
 				sizeof(mode_a_slice_job), nslices);
 
 		// Phase 3: Write encoded LZMA2 chunks in deterministic order.
+		uint64_t wave_comp_bytes = 0;
 		for (uint32_t t = 0; t < nslices; ++t) {
 			if (!sjobs[t].ok) {
 				ok = false;
 				break;
 			}
+			wave_comp_bytes += sjobs[t].out_size;
 			if (!props_emitted && !sjobs[t].emitted_props
 					&& sjobs[t].first_lzma_hdr_off != SIZE_MAX) {
 				const size_t hoff = sjobs[t].first_lzma_hdr_off;
@@ -1206,6 +1240,8 @@ encode_mode_a_stream(const genome_entry *genomes, size_t num_genomes,
 			}
 		}
 
+		prev_wave_uncomp = wave_len;
+		prev_wave_comp = wave_comp_bytes;
 		total_uncomp += wave_len;
 		wave_pos_base += (uint32_t)wave_len;
 

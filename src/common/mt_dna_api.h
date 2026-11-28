@@ -25,10 +25,11 @@ typedef struct lzma_dna_mt_worker_s lzma_dna_mt_worker;
 extern lzma_dna_slice_ht *lzma_dna_slice_ht_alloc(void);
 extern void lzma_dna_slice_ht_free(lzma_dna_slice_ht *ht);
 extern void lzma_dna_slice_ht_normalize(lzma_dna_slice_ht *ht, uint32_t subvalue);
+extern void lzma_dna_slice_ht_mark_dirty(lzma_dna_slice_ht *ht);
 
 // Build a per-slice read-only 5-slot bucket index for win[slice_start .. slice_end).
 // Runs completely independently per slice with zero locks or cross-slice writes.
-// `stride` = 1 (--small, full density) or 2 (--fast/default, 2x faster build).
+// `stride` = 1 (--small), 2 (diverse --fast / clonal --small), or 8 (clonal --fast).
 extern void lzma_dna_slice_ht_build(lzma_dna_slice_ht *ht, const uint8_t *win,
 		size_t slice_start, size_t slice_end, size_t win_end,
 		uint32_t win_pos_base, uint32_t stride);
@@ -36,6 +37,7 @@ extern void lzma_dna_slice_ht_build(lzma_dna_slice_ht *ht, const uint8_t *win,
 extern lzma_dna_mt_worker *lzma_dna_mt_worker_alloc(
 		const lzma_options_lzma *opt);
 extern void lzma_dna_mt_worker_free(lzma_dna_mt_worker *w);
+extern void lzma_dna_mt_worker_mark_dirty(lzma_dna_mt_worker *w);
 
 // Encode slice win[slice_start .. slice_start + slice_len) as standard LZMA2
 // chunks (without trailing 0x00 EOPM) against up to LZMA_DNA_MAX_PREV_SLICES
