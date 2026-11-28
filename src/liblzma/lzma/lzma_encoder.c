@@ -344,6 +344,7 @@ lzma_lzma_encode(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 		// a chunk doesn't get too big.
 		// FIXME? Check if this could be improved.
 		if (limit != UINT32_MAX
+				&& coder->gxz_fast_qpos == coder->gxz_fast_qend
 				&& (mf->read_pos - mf->read_ahead >= limit
 					|| *out_pos + rc_pending(&coder->rc)
 						>= LZMA2_CHUNK_MAX
@@ -498,6 +499,13 @@ set_lz_options(lzma_lz_options *lz_options, const lzma_options_lzma *options)
 	lz_options->depth = options->depth;
 	lz_options->preset_dict = options->preset_dict;
 	lz_options->preset_dict_size = options->preset_dict_size;
+	if ((options->reserved_int4 & LZMA_GXZ_MAGIC_MASK) == LZMA_GXZ_MAGIC_TAG) {
+		lz_options->gxz_mode = options->reserved_int4 & 0xFFu;
+		lz_options->gxz_shared_history = options->reserved_ptr1;
+	} else {
+		lz_options->gxz_mode = 0;
+		lz_options->gxz_shared_history = NULL;
+	}
 	return;
 }
 
@@ -593,6 +601,8 @@ lzma_lzma_encoder_reset(lzma_lzma1_encoder *coder,
 
 	coder->opts_end_index = 0;
 	coder->opts_current_index = 0;
+	coder->gxz_fast_qpos = 0;
+	coder->gxz_fast_qend = 0;
 
 	return LZMA_OK;
 }
@@ -614,6 +624,10 @@ lzma_lzma_encoder_create(void **coder_ptr, const lzma_allocator *allocator,
 	}
 
 	lzma_lzma1_encoder *coder = *coder_ptr;
+	if ((options->reserved_int4 & LZMA_GXZ_MAGIC_MASK) == LZMA_GXZ_MAGIC_TAG)
+		coder->gxz_mode = (uint8_t)(options->reserved_int4 & 0xFFu);
+	else
+		coder->gxz_mode = 0;
 
 	// Set compression mode. Note that we haven't validated the options
 	// yet. Invalid options will get rejected by lzma_lzma_encoder_reset()

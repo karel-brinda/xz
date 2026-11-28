@@ -32,6 +32,8 @@ typedef struct {
 } lzma_match;
 
 
+typedef struct lzma_gxz_mf_s lzma_gxz_mf;
+
 typedef struct lzma_mf_s lzma_mf;
 struct lzma_mf_s {
 	///////////////
@@ -130,6 +132,12 @@ struct lzma_mf_s {
 
 	/// Number of elements in son[]
 	uint32_t sons_count;
+
+	/// Domain-specialized multi-scale match finder state (NULL for stock MFs)
+	lzma_gxz_mf *gxz;
+
+	/// Hint of current coder->reps[0] for GDC2 co-linear indel probing
+	uint32_t gxz_rep0_hint;
 };
 
 
@@ -168,6 +176,12 @@ typedef struct {
 	/// buffer size. If this size is larger than dict_size, then only
 	/// the dict_size sized tail of the preset_dict will be used.
 	uint32_t preset_dict_size;
+
+	/// Optional gxz domain mode (0 = stock xz)
+	uint32_t gxz_mode;
+
+	/// Optional shared read-only pre-indexed history for Mode A
+	const void *gxz_shared_history;
 
 } lzma_lz_options;
 
@@ -348,5 +362,19 @@ extern void lzma_mf_bt3_skip(lzma_mf *dict, uint32_t amount);
 
 extern uint32_t lzma_mf_bt4_find(lzma_mf *dict, lzma_match *matches);
 extern void lzma_mf_bt4_skip(lzma_mf *dict, uint32_t amount);
+
+extern bool lzma_mf_gxz_init(lzma_mf *mf, const lzma_allocator *allocator,
+		lzma_match_finder mf_type, const void *shared_history);
+extern void lzma_mf_gxz_free(lzma_mf *mf, const lzma_allocator *allocator);
+extern uint64_t lzma_mf_gxz_memusage(lzma_match_finder mf_type);
+
+extern uint32_t lzma_mf_gxz_small_find(lzma_mf *mf, lzma_match *matches);
+extern void lzma_mf_gxz_small_skip(lzma_mf *mf, uint32_t amount);
+
+extern uint32_t lzma_mf_gxz_fast_find(lzma_mf *mf, lzma_match *matches);
+extern void lzma_mf_gxz_fast_skip(lzma_mf *mf, uint32_t amount);
+
+extern void lzma_mf_gxz_skip_matched(
+		lzma_mf *mf, uint32_t amount, uint32_t match_dist);
 
 #endif

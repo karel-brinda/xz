@@ -285,9 +285,33 @@ lz_encoder_prepare(lzma_mf *mf, const lzma_allocator *allocator,
 		mf->skip = &lzma_mf_bt4_skip;
 		break;
 #endif
+	case LZMA_MF_GXZ_SMALL:
+		mf->find = &lzma_mf_gxz_small_find;
+		mf->skip = &lzma_mf_gxz_small_skip;
+		break;
+
+	case LZMA_MF_GXZ_FAST:
+		mf->find = &lzma_mf_gxz_fast_find;
+		mf->skip = &lzma_mf_gxz_fast_skip;
+		break;
 
 	default:
 		return true;
+	}
+
+	if (lz_options->match_finder == LZMA_MF_GXZ_SMALL
+			|| lz_options->match_finder == LZMA_MF_GXZ_FAST) {
+		if (mf->hash != NULL || mf->son != NULL) {
+			lzma_free(mf->hash, allocator);
+			mf->hash = NULL;
+			lzma_free(mf->son, allocator);
+			mf->son = NULL;
+		}
+		mf->hash_count = 0;
+		mf->sons_count = 0;
+		mf->hash_mask = 0;
+		mf->depth = lz_options->depth;
+		return false;
 	}
 
 	// Calculate the sizes of mf->hash and mf->son.
@@ -399,45 +423,40 @@ lz_encoder_init(lzma_mf *mf, const lzma_allocator *allocator,
 	mf->write_pos = 0;
 	mf->pending = 0;
 
+	if (lz_options->match_finder == LZMA_MF_GXZ_SMALL
+			|| lz_options->match_finder == LZMA_MF_GXZ_FAST) {
+		if (lzma_mf_gxz_init(mf, allocator, lz_options->match_finder,
+				lz_options->gxz_shared_history))
+			return true;
+	} else {
+		lzma_mf_gxz_free(mf, allocator);
+
 #if UINT32_MAX >= SIZE_MAX / 4
-	// Check for integer overflow. (Huge dictionaries are not
-	// possible on 32-bit CPU.)
-	if (mf->hash_count > SIZE_MAX / sizeof(uint32_t)
-			|| mf->sons_count > SIZE_MAX / sizeof(uint32_t))
-		return true;
+		// Check for integer overflow. (Huge dictionaries are not
+		// possible on 32-bit CPU.)
+		if (mf->hash_count > SIZE_MAX / sizeof(uint32_t)
+				|| mf->sons_count > SIZE_MAX / sizeof(uint32_t))
+			return true;
 #endif
 
-	// Allocate and initialize the hash table. Since EMPTY_HASH_VALUE
-	// is zero, we can use lzma_alloc_zero() or memzero() for mf->hash.
-	//
-	// We don't need to initialize mf->son, but not doing that may
-	// make Valgrind complain in normalization (see normalize() in
-	// lz_encoder_mf.c). Skipping the initialization is *very* good
-	// when big dictionary is used but only small amount of data gets
-	// actually compressed: most of the mf->son won't get actually
-	// allocated by the kernel, so we avoid wasting RAM and improve
-	// initialization speed a lot.
-	if (mf->hash == NULL) {
-		mf->hash = lzma_alloc_zero(mf->hash_count * sizeof(uint32_t),
-				allocator);
-		mf->son = lzma_alloc(mf->sons_count * sizeof(uint32_t),
-				allocator);
+		if (mf->hash == NULL) {
+			mf->hash = lzma_alloc_zero(mf->hash_count * sizeof(uint32_t),
+					allocator);
+			mf->son = lzma_alloc(mf->sons_count * sizeof(uint32_t),
+					allocator);
 
-		if (mf->hash == NULL || mf->son == NULL) {
-			lzma_free(mf->hash, allocator);
-			mf->hash = NULL;
+			if (mf->hash == NULL || mf->son == NULL) {
+				lzma_free(mf->hash, allocator);
+				mf->hash = NULL;
 
-			lzma_free(mf->son, allocator);
-			mf->son = NULL;
+				lzma_free(mf->son, allocator);
+				mf->son = NULL;
 
-			return true;
+				return true;
+			}
+		} else {
+			memzero(mf->hash, mf->hash_count * sizeof(uint32_t));
 		}
-	} else {
-/*
-		for (uint32_t i = 0; i < mf->hash_count; ++i)
-			mf->hash[i] = EMPTY_HASH_VALUE;
-*/
-		memzero(mf->hash, mf->hash_count * sizeof(uint32_t));
 	}
 
 	mf->cyclic_pos = 0;
@@ -477,9 +496,14 @@ lzma_lz_encoder_memusage(const lzma_lz_options *lz_options)
 	if (lz_encoder_prepare(&mf, NULL, lz_options))
 		return UINT64_MAX;
 
+	uint64_t gxz_extra = 0;
+	if (lz_options->match_finder == LZMA_MF_GXZ_SMALL
+			|| lz_options->match_finder == LZMA_MF_GXZ_FAST)
+		gxz_extra = lzma_mf_gxz_memusage(lz_options->match_finder);
+
 	// Calculate the memory usage.
 	return ((uint64_t)(mf.hash_count) + mf.sons_count) * sizeof(uint32_t)
-			+ mf.size + sizeof(lzma_coder);
+			+ gxz_extra + mf.size + sizeof(lzma_coder);
 }
 
 
@@ -490,6 +514,7 @@ lz_encoder_end(void *coder_ptr, const lzma_allocator *allocator)
 
 	lzma_next_end(&coder->next, allocator);
 
+	lzma_mf_gxz_free(&coder->mf, allocator);
 	lzma_free(coder->mf.son, allocator);
 	lzma_free(coder->mf.hash, allocator);
 	lzma_free(coder->mf.buffer, allocator);
@@ -578,6 +603,8 @@ lzma_lz_encoder_init(lzma_next_coder *next, const lzma_allocator *allocator,
 		coder->mf.son = NULL;
 		coder->mf.hash_count = 0;
 		coder->mf.sons_count = 0;
+		coder->mf.gxz = NULL;
+		coder->mf.gxz_rep0_hint = 0;
 
 		coder->next = LZMA_NEXT_CODER_INIT;
 	}
@@ -626,6 +653,9 @@ lzma_mf_is_supported(lzma_match_finder mf)
 	case LZMA_MF_BT4:
 		return true;
 #endif
+	case LZMA_MF_GXZ_SMALL:
+	case LZMA_MF_GXZ_FAST:
+		return true;
 	default:
 		return false;
 	}

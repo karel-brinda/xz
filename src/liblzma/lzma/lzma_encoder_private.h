@@ -102,6 +102,15 @@ struct lzma_lzma1_encoder_s {
 	/// True if using getoptimumfast
 	bool fast_mode;
 
+	/// Non-zero when running gxz domain-specialized encoder mode
+	uint8_t gxz_mode;
+
+	/// Small multi-token lookahead queue for gxz --fast SNP/MNP bridging
+	uint8_t gxz_fast_qpos;
+	uint8_t gxz_fast_qend;
+	uint32_t gxz_fast_back[4];
+	uint32_t gxz_fast_len[4];
+
 	/// True if the encoder has been initialized by encoding the first
 	/// byte as a literal.
 	bool is_initialized;

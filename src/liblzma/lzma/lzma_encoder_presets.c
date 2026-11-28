@@ -25,6 +25,10 @@ lzma_lzma_preset(lzma_options_lzma *options, uint32_t preset)
 
 	options->preset_dict = NULL;
 	options->preset_dict_size = 0;
+	options->reserved_int4 = 0;
+	options->reserved_int5 = 0;
+	options->reserved_ptr1 = NULL;
+	options->reserved_ptr2 = NULL;
 
 	options->lc = LZMA_LC_DEFAULT;
 	options->lp = LZMA_LP_DEFAULT;

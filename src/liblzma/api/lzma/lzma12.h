@@ -119,7 +119,7 @@ typedef enum {
 		 *  - dict_size > 16 MiB: dict_size * 9.5 + 64 MiB
 		 */
 
-	LZMA_MF_BT4     = 0x14
+	LZMA_MF_BT4     = 0x14,
 		/**<
 		 * \brief       Binary Tree with 2-, 3-, and 4-byte hashing
 		 *
@@ -129,7 +129,23 @@ typedef enum {
 		 *  - dict_size <= 32 MiB: dict_size * 11.5
 		 *  - dict_size > 32 MiB: dict_size * 10.5
 		 */
+
+	LZMA_MF_GXZ_SMALL = 0x24,
+		/**<
+		 * \brief       Domain multi-scale minimizer & cache-line match finder (ratio preset)
+		 */
+
+	LZMA_MF_GXZ_FAST  = 0x34
+		/**<
+		 * \brief       Domain multi-scale minimizer & cache-line match finder (speed preset)
+		 */
 } lzma_match_finder;
+
+#define LZMA_GXZ_MAGIC_MASK  UINT32_C(0xFFFFFF00)
+#define LZMA_GXZ_MAGIC_TAG   UINT32_C(0x47585A00)
+#define LZMA_GXZ_MODE_DEFAULT UINT32_C(1)
+#define LZMA_GXZ_MODE_SMALL   UINT32_C(2)
+#define LZMA_GXZ_MODE_FAST    UINT32_C(3)
 
 
 /**

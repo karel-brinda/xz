@@ -274,6 +274,69 @@ helper1(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 {
 	const uint32_t nice_len = mf->nice_len;
 
+	uint32_t rep_lens[REPS];
+	uint32_t rep_max_index = 0;
+	bool reps_precomputed = false;
+
+	// Fast path for bacterial genome homology runs: check reps[0..3] BEFORE
+	// invoking mf_find() when read_ahead == 0 so multi-kbp homologous matches
+	// bypass match-finder queries completely on every 273-byte continuation.
+	if (coder->gxz_mode != 0 && mf->read_ahead == 0) {
+		const uint32_t avail0 = mf_avail(mf);
+		if (avail0 >= 2) {
+			const uint8_t *const cur0 = mf_ptr(mf);
+			const uint32_t limit0 = my_min(avail0, MATCH_LEN_MAX);
+
+			for (uint32_t i = 0; i < REPS; ++i) {
+				if (unlikely(coder->reps[i] >= mf->read_pos)) {
+					rep_lens[i] = 0;
+					continue;
+				}
+				const uint8_t *const back0
+						= cur0 - coder->reps[i] - 1;
+				if (not_equal_16(cur0, back0)) {
+					rep_lens[i] = 0;
+					continue;
+				}
+				rep_lens[i] = lzma_memcmplen(
+						cur0, back0, 2, limit0);
+				if (rep_lens[i] > rep_lens[rep_max_index])
+					rep_max_index = i;
+			}
+
+			const uint32_t early_rep_thresh
+					= coder->gxz_mode == LZMA_GXZ_MODE_FAST
+						? 16u : nice_len;
+			if (rep_lens[rep_max_index] >= early_rep_thresh) {
+				*back_res = rep_max_index;
+				*len_res = rep_lens[rep_max_index];
+				lzma_mf_gxz_skip_matched(mf, *len_res,
+						coder->reps[rep_max_index]);
+				return UINT32_MAX;
+			}
+			// GDC2 1-bp SNP fast path in --fast mode before mf_find:
+			// if cur0[0] is a point mutation and cur0[1..1+L] continues on
+			// reps[0] for L >= 24 bp, skip mf_find on cur0[0] by emitting
+			// the literal directly when no short rep exists!
+			if (coder->gxz_mode == LZMA_GXZ_MODE_FAST
+					&& rep_lens[rep_max_index] < 2
+					&& limit0 >= 25
+					&& coder->reps[0] < mf->read_pos) {
+				const uint8_t *const back0
+						= cur0 - coder->reps[0] - 1;
+				if (cur0[0] != back0[0]
+						&& memcmp(cur0 + 1, back0 + 1, 24) == 0) {
+					mf_skip(mf, 1);
+					*back_res = UINT32_MAX;
+					*len_res = 1;
+					return UINT32_MAX;
+				}
+			}
+			reps_precomputed = true;
+		}
+		mf->gxz_rep0_hint = coder->reps[0];
+	}
+
 	uint32_t len_main;
 	uint32_t matches_count;
 
@@ -294,35 +357,38 @@ helper1(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 
 	const uint8_t *const buf = mf_ptr(mf) - 1;
 
-	uint32_t rep_lens[REPS];
-	uint32_t rep_max_index = 0;
+	if (!reps_precomputed) {
+		for (uint32_t i = 0; i < REPS; ++i) {
+			const uint8_t *const buf_back = buf - coder->reps[i] - 1;
 
-	for (uint32_t i = 0; i < REPS; ++i) {
-		const uint8_t *const buf_back = buf - coder->reps[i] - 1;
+			if (not_equal_16(buf, buf_back)) {
+				rep_lens[i] = 0;
+				continue;
+			}
 
-		if (not_equal_16(buf, buf_back)) {
-			rep_lens[i] = 0;
-			continue;
+			rep_lens[i] = lzma_memcmplen(buf, buf_back, 2, buf_avail);
+
+			if (rep_lens[i] > rep_lens[rep_max_index])
+				rep_max_index = i;
 		}
 
-		rep_lens[i] = lzma_memcmplen(buf, buf_back, 2, buf_avail);
-
-		if (rep_lens[i] > rep_lens[rep_max_index])
-			rep_max_index = i;
-	}
-
-	if (rep_lens[rep_max_index] >= nice_len) {
-		*back_res = rep_max_index;
-		*len_res = rep_lens[rep_max_index];
-		mf_skip(mf, *len_res - 1);
-		return UINT32_MAX;
+		if (rep_lens[rep_max_index] >= nice_len) {
+			*back_res = rep_max_index;
+			*len_res = rep_lens[rep_max_index];
+			mf_skip(mf, *len_res - 1);
+			return UINT32_MAX;
+		}
 	}
 
 
 	if (len_main >= nice_len) {
-		*back_res = coder->matches[matches_count - 1].dist + REPS;
+		const uint32_t match_dist = coder->matches[matches_count - 1].dist;
+		*back_res = match_dist + REPS;
 		*len_res = len_main;
-		mf_skip(mf, len_main - 1);
+		if (coder->gxz_mode != 0)
+			lzma_mf_gxz_skip_matched(mf, len_main - 1, match_dist);
+		else
+			mf_skip(mf, len_main - 1);
 		return UINT32_MAX;
 	}
 
@@ -842,11 +908,20 @@ lzma_lzma_optimum_normal(lzma_lzma1_encoder *restrict coder,
 	for (cur = 1; cur < len_end; ++cur) {
 		assert(cur < OPTS);
 
-		coder->longest_match_length = mf_find(
-				mf, &coder->matches_count, coder->matches);
+		if (coder->gxz_mode == LZMA_GXZ_MODE_FAST && cur >= 28) {
+			// Cap DP chaining without truncating existing opts[len_end]:
+			// advance mf by 1 byte and finish scoring opts[cur..len_end].
+			mf_skip(mf, 1);
+			coder->longest_match_length = 0;
+			coder->matches_count = 0;
+		} else {
+			mf->gxz_rep0_hint = reps[0];
+			coder->longest_match_length = mf_find(
+					mf, &coder->matches_count, coder->matches);
 
-		if (coder->longest_match_length >= mf->nice_len)
-			break;
+			if (coder->longest_match_length >= mf->nice_len)
+				break;
+		}
 
 		len_end = helper2(coder, reps, mf_ptr(mf) - 1, len_end,
 				position + cur, cur, mf->nice_len,

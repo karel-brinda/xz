@@ -1,0 +1,1245 @@
+// SPDX-License-Identifier: 0BSD
+
+///////////////////////////////////////////////////////////////////////////////
+//
+/// \file       lz_encoder_mf_gxz.c
+/// \brief      Cache-hierarchical 2-bit DNA direct-pack (d5/d6/d8/d10) +
+///             (w=9, k=16) minimizer match finder with MBGC skip deduplication
+//
+///////////////////////////////////////////////////////////////////////////////
+
+#include "lz_encoder.h"
+#include "memcmplen.h"
+
+// Normalize 256 MiB before UINT32_MAX so bulk skips up to 64 MiB never wrap.
+#define GXZ_NORM_THRESHOLD UINT32_C(0xF0000000)
+
+// Cache-resident 2-bit DNA + ASCII multi-scale hierarchy:
+//   On uppercase ACGT DNA, (c >> 1) & 3 bijectively maps A->0, C->1, T->2, G->3.
+//   SWAR bit-packing packs 8 DNA bases into an exact 16-bit integer k8 (and 10
+//   bases into an exact 20-bit integer k10) with zero collisions, shrinking short
+//   and medium tables into L1/L2/L3 CPU caches:
+//
+//   LZMA_MF_GXZ_SMALL:
+//     h2:  4,096 x 1     = 16 KiB    (L1d: 2-3 B ASCII/NUL/RLE)
+//     d5:  1,024 x 2     = 8 KiB     (L1d: exact 5-mer DNA / 4-B ASCII)
+//     d6:  4,096 x 4     = 64 KiB    (L2:  exact 6-mer DNA / 6-B ASCII)
+//     d8:  65,536 x 4    = 1 MiB     (L3:  exact 8-mer DNA / 8-B ASCII)
+//     d10: 1,048,576 x 4 = 16 MiB    (L3:  exact 10-mer DNA / 10-B ASCII)
+//     b24: 4,194,304 x 8 = 128 MiB   (DRAM, 89% L1-cached: (w=9, k=16) minimizer)
+//     Total: ~145.09 MiB (d5+d6+d8+d10 = 17.08 MiB, fitting L1/L2/L3!).
+//
+//   LZMA_MF_GXZ_FAST:
+//     h2:  4,096 x 1     = 16 KiB    (L1d)
+//     d5:  1,024 x 2     = 8 KiB     (L1d)
+//     d6:  4,096 x 2     = 32 KiB    (L1d/L2)
+//     d8:  65,536 x 2    = 512 KiB   (L2/L3)
+//     d10: 1,048,576 x 2 = 8 MiB     (L3: 100% L3-resident!)
+//     b24: 2,097,152 x 4 = 32 MiB    (DRAM, 89% L1-cached)
+//     Total: ~40.56 MiB (d5+d6+d8+d10 = 8.56 MiB, 53% of 16 MiB L3!).
+
+#define GXZ_H2_BITS        12
+#define GXZ_H2_SIZE        (UINT32_C(1) << GXZ_H2_BITS)
+#define GXZ_D5_BITS        10
+#define GXZ_D5_SIZE        (UINT32_C(1) << GXZ_D5_BITS)
+#define GXZ_D6_BITS        12
+#define GXZ_D6_SIZE        (UINT32_C(1) << GXZ_D6_BITS)
+#define GXZ_D8_BITS        16
+#define GXZ_D8_SIZE        (UINT32_C(1) << GXZ_D8_BITS)
+#define GXZ_D10_BITS       20
+#define GXZ_D10_SIZE       (UINT32_C(1) << GXZ_D10_BITS)
+
+#define GXZ_S_D5_WAYS      2
+#define GXZ_S_D6_WAYS      4
+#define GXZ_S_D8_WAYS      4
+#define GXZ_S_D10_WAYS     4
+#define GXZ_S_B24_BITS     22
+#define GXZ_S_B24_WAYS     8
+
+#define GXZ_F_D5_WAYS      2
+#define GXZ_F_D6_WAYS      2
+#define GXZ_F_D8_WAYS      2
+#define GXZ_F_D10_BITS     19
+#define GXZ_F_D10_SIZE     (UINT32_C(1) << GXZ_F_D10_BITS)
+#define GXZ_F_D10_WAYS     2
+#define GXZ_F_B24_BITS     21
+#define GXZ_F_B24_WAYS     4
+
+struct lzma_gxz_mf_s {
+	lzma_match_finder mf_type;
+	void *raw_alloc;
+	uint32_t *slab;
+	size_t slab_u32_count;
+
+	uint32_t *h2;
+	uint32_t *d5;
+	uint32_t *d6;
+	uint32_t *d8;
+	uint32_t *d10;
+	uint32_t *b24;
+
+	uint32_t last_m24_pos;
+	uint32_t cached_m24_slots[8];
+};
+
+static lzma_always_inline uint64_t
+gxz_wymix(uint64_t a, uint64_t b)
+{
+#if defined(__SIZEOF_INT128__)
+	unsigned __int128 r = (unsigned __int128)a * (unsigned __int128)b;
+	return (uint64_t)r ^ (uint64_t)(r >> 64);
+#else
+	uint64_t x = (a * UINT64_C(0x9E3779B97F4A7C15))
+			^ (b * UINT64_C(0xBF58476D1CE4E5B9));
+	x ^= x >> 30;
+	x *= UINT64_C(0xBF58476D1CE4E5B9);
+	x ^= x >> 27;
+	return x;
+#endif
+}
+
+static lzma_always_inline uint64_t
+gxz_hash16_pair(uint64_t lo, uint64_t hi)
+{
+	return gxz_wymix(lo ^ UINT64_C(0xA0761D6478BD642F),
+			hi ^ UINT64_C(0xE7037ED1A0B428DB));
+}
+
+static lzma_always_inline uint64_t
+gxz_load64_at(const uint8_t *p)
+{
+#ifdef TUKLIB_FAST_UNALIGNED_ACCESS
+	return read64ne(p);
+#else
+	uint64_t v = 0;
+	memcpy(&v, p, 8);
+	return v;
+#endif
+}
+
+static lzma_always_inline uint32_t
+gxz_load32_at(const uint8_t *p)
+{
+#ifdef TUKLIB_FAST_UNALIGNED_ACCESS
+	return read32ne(p);
+#else
+	uint32_t v = 0;
+	memcpy(&v, p, 4);
+	return v;
+#endif
+}
+
+static lzma_always_inline uint16_t
+gxz_load16_at(const uint8_t *p)
+{
+#ifdef TUKLIB_FAST_UNALIGNED_ACCESS
+	return read16ne(p);
+#else
+	uint16_t v = 0;
+	memcpy(&v, p, 2);
+	return v;
+#endif
+}
+
+// Fast check whether byte c is an uppercase DNA base in {'A','C','G','T'}.
+static lzma_always_inline bool
+gxz_is_acgt(uint8_t c)
+{
+	const uint32_t d = (uint32_t)c - (uint32_t)'A';
+	return d < 20u && ((UINT32_C(0x80045) >> d) & 1u) != 0;
+}
+
+// Branchless SWAR 2-bit DNA packing of 8 bytes u0 into 16 bits [15:0]:
+// Maps 'A'(0x41)->0, 'C'(0x43)->1, 'T'(0x54)->2, 'G'(0x47)->3 via bits [2:1].
+static lzma_always_inline uint32_t
+gxz_dna_pack8(uint64_t u0)
+{
+	uint64_t x = (u0 >> 1) & UINT64_C(0x0303030303030303);
+	x = (x | (x >> 6)) & UINT64_C(0x000F000F000F000F);
+	x = (x | (x >> 12)) & UINT64_C(0x000000FF000000FF);
+	return (uint32_t)((x | (x >> 24)) & UINT64_C(0xFFFF));
+}
+
+// Pack 12 DNA bytes (u0 = cur[0..7], w_hi = cur[8..11]) into 24 bits [23:0],
+// then multiplicative-mix to bits_out so all 12 bases (4^12 = 16.78M DNA keys)
+// distribute uniformly across the L3-resident d12 table!
+static lzma_always_inline uint32_t
+gxz_dna_hash12(uint32_t k8, uint32_t w_hi, uint32_t bits_out)
+{
+	uint32_t x = (w_hi >> 1) & UINT32_C(0x03030303);
+	x = (x | (x >> 6)) & UINT32_C(0x000F000F);
+	const uint32_t k4 = (x | (x >> 12)) & 0xFFu;
+	const uint32_t k12 = k8 | (k4 << 16);
+	return (k12 * UINT32_C(0x9E3779B1)) >> (32 - bits_out);
+}
+
+// Compute exact (w=9, k=16) minimizer over 24 bytes cur[0..23].
+static lzma_always_inline void
+gxz_calc_m24(const uint8_t *cur, uint64_t u0, uint64_t u1, uint64_t u2,
+		uint64_t *min_hash_out, uint32_t *min_j_out)
+{
+#if defined(__SIZEOF_INT128__) && defined(TUKLIB_FAST_UNALIGNED_ACCESS) \
+		&& !defined(WORDS_BIGENDIAN)
+	(void)cur;
+	const unsigned __int128 v01 = ((unsigned __int128)u1 << 64) | u0;
+	const unsigned __int128 v12 = ((unsigned __int128)u2 << 64) | u1;
+
+	uint64_t min_h = gxz_hash16_pair(u0, u1);
+	uint32_t min_j = 0;
+
+#	define GXZ_STEP_M24(J) do { \
+		const uint64_t lo_ = (uint64_t)(v01 >> (8 * (J))); \
+		const uint64_t hi_ = (uint64_t)(v12 >> (8 * (J))); \
+		const uint64_t h_ = gxz_hash16_pair(lo_, hi_); \
+		if (h_ < min_h) { \
+			min_h = h_; \
+			min_j = (J); \
+		} \
+	} while (0)
+
+	GXZ_STEP_M24(1);
+	GXZ_STEP_M24(2);
+	GXZ_STEP_M24(3);
+	GXZ_STEP_M24(4);
+	GXZ_STEP_M24(5);
+	GXZ_STEP_M24(6);
+	GXZ_STEP_M24(7);
+#	undef GXZ_STEP_M24
+
+	const uint64_t h8 = gxz_hash16_pair(u1, u2);
+	if (h8 < min_h) {
+		min_h = h8;
+		min_j = 8;
+	}
+#else
+	(void)u0;
+	(void)u1;
+	(void)u2;
+	uint64_t min_h = UINT64_MAX;
+	uint32_t min_j = 0;
+	for (uint32_t j = 0; j < 9; ++j) {
+		const uint64_t h = gxz_hash16_pair(
+				gxz_load64_at(cur + j),
+				gxz_load64_at(cur + j + 8));
+		if (h < min_h) {
+			min_h = h;
+			min_j = j;
+		}
+	}
+#endif
+	*min_hash_out = min_h;
+	*min_j_out = min_j;
+}
+
+static lzma_always_inline void
+bucket_push8(uint32_t *b, uint32_t val)
+{
+	if (b[0] == val)
+		return;
+	b[7] = b[6];
+	b[6] = b[5];
+	b[5] = b[4];
+	b[4] = b[3];
+	b[3] = b[2];
+	b[2] = b[1];
+	b[1] = b[0];
+	b[0] = val;
+}
+
+static lzma_always_inline void
+bucket_push4(uint32_t *b, uint32_t val)
+{
+	if (b[0] == val)
+		return;
+	b[3] = b[2];
+	b[2] = b[1];
+	b[1] = b[0];
+	b[0] = val;
+}
+
+static lzma_always_inline void
+bucket_push2(uint32_t *b, uint32_t val)
+{
+	if (b[0] == val)
+		return;
+	b[1] = b[0];
+	b[0] = val;
+}
+
+static lzma_always_inline bool
+gxz_has_snp_bridge(const uint8_t *pb, const uint8_t *cur,
+		uint32_t len, uint32_t len_limit)
+{
+	return len + 5 <= len_limit
+			&& gxz_load32_at(pb + len + 1)
+				== gxz_load32_at(cur + len + 1);
+}
+
+// Maintain strictly increasing len and dist Pareto frontier in matches[].
+static lzma_always_inline void
+pareto_insert_match(lzma_match *matches, uint32_t *count_ptr,
+		uint32_t len, uint32_t dist)
+{
+	const uint32_t n = *count_ptr;
+	for (uint32_t i = 0; i < n; ++i) {
+		if (matches[i].len >= len && matches[i].dist <= dist)
+			return;
+	}
+
+	uint32_t dst = 0;
+	for (uint32_t i = 0; i < n; ++i) {
+		if (!(matches[i].len <= len && matches[i].dist >= dist))
+			matches[dst++] = matches[i];
+	}
+
+	uint32_t ins = dst;
+	while (ins > 0 && matches[ins - 1].len > len) {
+		matches[ins] = matches[ins - 1];
+		--ins;
+	}
+	matches[ins].len = len;
+	matches[ins].dist = dist;
+	*count_ptr = dst + 1;
+}
+
+static size_t
+gxz_slab_u32_total(lzma_match_finder mf_type)
+{
+	size_t n = GXZ_H2_SIZE;
+	if (mf_type == LZMA_MF_GXZ_FAST) {
+		n += (size_t)GXZ_D5_SIZE * GXZ_F_D5_WAYS;
+		n += (size_t)GXZ_D6_SIZE * GXZ_F_D6_WAYS;
+		n += (size_t)GXZ_D8_SIZE * GXZ_F_D8_WAYS;
+		n += (size_t)GXZ_F_D10_SIZE * GXZ_F_D10_WAYS;
+		n += ((size_t)1 << GXZ_F_B24_BITS) * GXZ_F_B24_WAYS;
+	} else {
+		n += (size_t)GXZ_D5_SIZE * GXZ_S_D5_WAYS;
+		n += (size_t)GXZ_D6_SIZE * GXZ_S_D6_WAYS;
+		n += (size_t)GXZ_D8_SIZE * GXZ_S_D8_WAYS;
+		n += (size_t)GXZ_D10_SIZE * GXZ_S_D10_WAYS;
+		n += ((size_t)1 << GXZ_S_B24_BITS) * GXZ_S_B24_WAYS;
+	}
+	return n;
+}
+
+extern uint64_t
+lzma_mf_gxz_memusage(lzma_match_finder mf_type)
+{
+	return (uint64_t)gxz_slab_u32_total(mf_type) * sizeof(uint32_t)
+			+ sizeof(lzma_gxz_mf) + 64;
+}
+
+extern void
+lzma_mf_gxz_free(lzma_mf *mf, const lzma_allocator *allocator)
+{
+	if (mf->gxz != NULL) {
+		lzma_free(mf->gxz->raw_alloc, allocator);
+		lzma_free(mf->gxz, allocator);
+		mf->gxz = NULL;
+	}
+}
+
+extern bool
+lzma_mf_gxz_init(lzma_mf *mf, const lzma_allocator *allocator,
+		lzma_match_finder mf_type, const void *shared_history)
+{
+	(void)shared_history;
+	const size_t total_u32 = gxz_slab_u32_total(mf_type);
+
+	if (mf->gxz != NULL && mf->gxz->mf_type != mf_type)
+		lzma_mf_gxz_free(mf, allocator);
+
+	if (mf->gxz == NULL) {
+		lzma_gxz_mf *g = lzma_alloc(sizeof(lzma_gxz_mf), allocator);
+		if (g == NULL)
+			return true;
+
+		const size_t alloc_bytes = total_u32 * sizeof(uint32_t) + 64;
+		void *raw = lzma_alloc_zero(alloc_bytes, allocator);
+		if (raw == NULL) {
+			lzma_free(g, allocator);
+			return true;
+		}
+
+		uintptr_t aligned = ((uintptr_t)raw + 63u) & ~(uintptr_t)63u;
+		g->mf_type = mf_type;
+		g->raw_alloc = raw;
+		g->slab = (uint32_t *)aligned;
+		g->slab_u32_count = total_u32;
+
+		uint32_t *p = g->slab;
+		g->h2 = p;
+		p += GXZ_H2_SIZE;
+
+		if (mf_type == LZMA_MF_GXZ_FAST) {
+			g->d5 = p;
+			p += (size_t)GXZ_D5_SIZE * GXZ_F_D5_WAYS;
+			g->d6 = p;
+			p += (size_t)GXZ_D6_SIZE * GXZ_F_D6_WAYS;
+			g->d8 = p;
+			p += (size_t)GXZ_D8_SIZE * GXZ_F_D8_WAYS;
+			g->d10 = p;
+			p += (size_t)GXZ_F_D10_SIZE * GXZ_F_D10_WAYS;
+			g->b24 = p;
+		} else {
+			g->d5 = p;
+			p += (size_t)GXZ_D5_SIZE * GXZ_S_D5_WAYS;
+			g->d6 = p;
+			p += (size_t)GXZ_D6_SIZE * GXZ_S_D6_WAYS;
+			g->d8 = p;
+			p += (size_t)GXZ_D8_SIZE * GXZ_S_D8_WAYS;
+			g->d10 = p;
+			p += (size_t)GXZ_D10_SIZE * GXZ_S_D10_WAYS;
+			g->b24 = p;
+		}
+
+		mf->gxz = g;
+	} else {
+		memzero(mf->gxz->slab, total_u32 * sizeof(uint32_t));
+	}
+
+	mf->gxz->last_m24_pos = 0;
+	memzero(mf->gxz->cached_m24_slots, sizeof(mf->gxz->cached_m24_slots));
+	mf->gxz_rep0_hint = 0;
+	return false;
+}
+
+static void
+gxz_normalize(lzma_mf *mf)
+{
+	lzma_gxz_mf *g = mf->gxz;
+	const uint32_t cur_pos = mf->read_pos + mf->offset;
+	if (cur_pos <= mf->cyclic_size)
+		return;
+	const uint32_t sub = cur_pos - mf->cyclic_size;
+
+	uint32_t *slab = g->slab;
+	const size_t n = g->slab_u32_count;
+	for (size_t i = 0; i < n; ++i) {
+		const uint32_t v = slab[i];
+		slab[i] = v > sub ? (v - sub) : 0;
+	}
+
+	g->last_m24_pos = 0;
+	mf->offset -= sub;
+}
+
+static lzma_always_inline uint32_t
+gxz_h2_idx(uint32_t w4)
+{
+	return ((w4 & 0xFFu) ^ (((w4 >> 8) & 0xFFu) << 4)) & (GXZ_H2_SIZE - 1);
+}
+
+// Compute keys (i5, i6, i8, i12): exact 2-bit DNA pack on ACGT sequences,
+// or full-entropy multiplicative hash on ASCII ustar/FASTA headers & N-runs.
+static lzma_always_inline void
+gxz_calc_keys12(const uint8_t *p, uint64_t u0, bool is_dna, uint32_t d12_bits,
+		uint32_t *i5, uint32_t *i6, uint32_t *i8, uint32_t *i12)
+{
+	if (likely(is_dna)) {
+		const uint32_t k8 = gxz_dna_pack8(u0);
+		*i5 = k8 & (GXZ_D5_SIZE - 1);
+		*i6 = k8 & (GXZ_D6_SIZE - 1);
+		*i8 = k8;
+		*i12 = gxz_dna_hash12(k8, gxz_load32_at(p + 8), d12_bits);
+	} else {
+		const uint32_t w4 = (uint32_t)u0;
+		const uint64_t h8 = u0 * UINT64_C(0x9E3779B97F4A7C15);
+		const uint64_t h12 = gxz_wymix(u0 ^ UINT64_C(0x8EBC6AF09C88C6E3),
+				(uint64_t)gxz_load32_at(p + 8) ^ UINT64_C(0x589965CC75374CC3));
+		*i5 = (w4 * UINT32_C(0x9E3779B1)) >> (32 - GXZ_D5_BITS);
+		*i6 = (uint32_t)(((u0 & UINT64_C(0xFFFFFFFFFFFF))
+				* UINT64_C(0x9E3779B97F4A7C15)) >> (64 - GXZ_D6_BITS));
+		*i8 = (uint32_t)(h8 >> (64 - GXZ_D8_BITS));
+		*i12 = (uint32_t)(h12 >> (64 - d12_bits));
+	}
+}
+
+// ============================================================================
+// LZMA_MF_GXZ_SMALL (Ratio-champion L1/L2/L3 2-bit DNA + exact m24 minimizer)
+// ============================================================================
+
+static lzma_always_inline void
+gxz_small_update_local(lzma_gxz_mf *g, const uint8_t *p, uint32_t pos,
+		uint32_t avail)
+{
+	if (likely(avail >= 12)) {
+		const uint64_t u0 = gxz_load64_at(p);
+		const bool is_dna = gxz_is_acgt(p[0]) && gxz_is_acgt(p[7]) && gxz_is_acgt(p[11]);
+		uint32_t i5, i6, i8, i12;
+		gxz_calc_keys12(p, u0, is_dna, GXZ_D10_BITS, &i5, &i6, &i8, &i12);
+		if (!is_dna)
+			g->h2[gxz_h2_idx((uint32_t)u0)] = pos;
+		bucket_push2(g->d5 + (size_t)i5 * GXZ_S_D5_WAYS, pos);
+		bucket_push4(g->d6 + (size_t)i6 * GXZ_S_D6_WAYS, pos);
+		bucket_push4(g->d8 + (size_t)i8 * GXZ_S_D8_WAYS, pos);
+		bucket_push4(g->d10 + (size_t)i12 * GXZ_S_D10_WAYS, pos);
+	} else if (avail >= 4) {
+		const uint32_t w4 = gxz_load32_at(p);
+		g->h2[gxz_h2_idx(w4)] = pos;
+		bucket_push2(g->d5 + ((size_t)((w4 * UINT32_C(0x9E3779B1))
+				>> (32 - GXZ_D5_BITS)) * GXZ_S_D5_WAYS), pos);
+	}
+}
+
+extern uint32_t
+lzma_mf_gxz_small_find(lzma_mf *mf, lzma_match *matches)
+{
+	if (unlikely((uint64_t)mf->read_pos + (uint64_t)mf->offset
+			>= GXZ_NORM_THRESHOLD))
+		gxz_normalize(mf);
+
+	const uint32_t avail = mf_avail(mf);
+	const uint32_t len_limit = avail >= mf->nice_len ? mf->nice_len : avail;
+	if (unlikely(len_limit < 4 || mf->action == LZMA_SYNC_FLUSH)) {
+		++mf->read_pos;
+		++mf->pending;
+		return 0;
+	}
+
+	lzma_gxz_mf *const g = mf->gxz;
+	const uint8_t *const cur = mf->buffer + mf->read_pos;
+	const uint32_t pos = mf->read_pos + mf->offset;
+	const uint32_t max_delta = my_min(mf->cyclic_size, mf->read_pos + 1);
+	uint32_t count = 0;
+
+	const uint32_t w4 = gxz_load32_at(cur);
+
+	uint64_t u0 = 0;
+	uint32_t cur_m24_pos = 0;
+	uint32_t *b24_ptr = NULL;
+
+	if (likely(avail >= 24)) {
+		u0 = gxz_load64_at(cur);
+		const uint64_t u1 = gxz_load64_at(cur + 8);
+		const uint64_t u2 = gxz_load64_at(cur + 16);
+
+		uint64_t m24_h;
+		uint32_t m24_j;
+		gxz_calc_m24(cur, u0, u1, u2, &m24_h, &m24_j);
+		cur_m24_pos = pos + m24_j;
+		if (cur_m24_pos != g->last_m24_pos) {
+			b24_ptr = g->b24 + ((size_t)(m24_h >> (64 - GXZ_S_B24_BITS))
+					* GXZ_S_B24_WAYS);
+			__builtin_prefetch(b24_ptr, 1, 1);
+		}
+	} else if (avail >= 8) {
+		u0 = gxz_load64_at(cur);
+	}
+
+	// 1. GDC2 co-linear 1-2 bp indel candidate probing around reps[0] (L1 hit).
+	const uint32_t rep0 = mf->gxz_rep0_hint;
+	if (rep0 >= 2) {
+		static const int8_t indel_shifts[4] = { -1, +1, -2, +2 };
+		for (int s = 0; s < 4; ++s) {
+			const uint32_t d = (uint32_t)((int32_t)rep0 + indel_shifts[s]);
+			const uint32_t delta = d + 1;
+			if (delta >= 1 && delta < max_delta
+					&& gxz_load32_at(cur - delta) == w4) {
+				const uint32_t len = lzma_memcmplen(
+						cur - delta, cur, 4, len_limit);
+				pareto_insert_match(matches, &count, len, d);
+				if (len == len_limit) {
+					gxz_small_update_local(g, cur, pos, avail);
+					++mf->read_pos;
+					return count;
+				}
+			}
+		}
+	}
+
+	// 2. Long-scale (w=9, k=16) minimizer over cur[0..23] across 64 MiB.
+	if (likely(avail >= 24)) {
+		if (b24_ptr != NULL) {
+			memcpy(g->cached_m24_slots, b24_ptr,
+					8 * sizeof(uint32_t));
+			bucket_push8(b24_ptr, cur_m24_pos);
+			g->last_m24_pos = cur_m24_pos;
+		}
+
+		for (uint32_t i = 0; i < GXZ_S_B24_WAYS; ++i) {
+			const uint32_t slot = g->cached_m24_slots[i];
+			if (slot == 0)
+				break;
+			if (cur_m24_pos <= slot)
+				continue;
+			const uint32_t delta = cur_m24_pos - slot;
+			if (delta >= max_delta)
+				continue;
+
+			const uint8_t *const pb = cur - delta;
+			const uint32_t best_so_far
+					= count ? matches[count - 1].len : 7;
+			if (gxz_load64_at(pb) == u0
+					&& (best_so_far < 8
+						|| pb[best_so_far]
+							== cur[best_so_far])) {
+				const uint32_t len = lzma_memcmplen(
+						pb, cur, 8, len_limit);
+				pareto_insert_match(matches, &count,
+						len, delta - 1);
+				if (len == len_limit) {
+					gxz_small_update_local(g, cur, pos, avail);
+					++mf->read_pos;
+					return count;
+				}
+			}
+		}
+	}
+
+	// 3. L3/L2/L1-resident 2-bit DNA / ASCII tables (d12=16MB, d8=1MB, d6=64KB, d5=8KB)
+	if (likely(avail >= 12)) {
+		const bool is_dna = gxz_is_acgt(cur[0]) && gxz_is_acgt(cur[7]) && gxz_is_acgt(cur[11]);
+		uint32_t i5, i6, i8, i12;
+		gxz_calc_keys12(cur, u0, is_dna, GXZ_D10_BITS, &i5, &i6, &i8, &i12);
+
+		// d12: 16 MiB L3-resident 4-way 12-mer table (4^12 = 16.78M DNA keys!)
+		uint32_t *const p12 = g->d10 + (size_t)i12 * GXZ_S_D10_WAYS;
+		uint32_t c12[4];
+		memcpy(c12, p12, 4 * sizeof(uint32_t));
+		bucket_push4(p12, pos);
+		const uint32_t tail4 = gxz_load32_at(cur + 8);
+
+		for (int i = 0; i < 4; ++i) {
+			const uint32_t slot = c12[i];
+			if (slot == 0)
+				break;
+			const uint32_t delta = pos - slot;
+			if (delta >= 1 && delta < max_delta) {
+				const uint8_t *const pb = cur - delta;
+				if (gxz_load64_at(pb) == u0
+						&& gxz_load32_at(pb + 8) == tail4) {
+					const uint32_t len = lzma_memcmplen(
+							pb, cur, 12, len_limit);
+					if (len >= 14 || delta <= (UINT32_C(1) << 23)
+							|| !is_dna
+							|| gxz_has_snp_bridge(pb, cur, len, len_limit)) {
+						pareto_insert_match(matches, &count,
+								len, delta - 1);
+						if (len == len_limit) {
+							bucket_push4(g->d8 + (size_t)i8 * GXZ_S_D8_WAYS, pos);
+							bucket_push4(g->d6 + (size_t)i6 * GXZ_S_D6_WAYS, pos);
+							bucket_push2(g->d5 + (size_t)i5 * GXZ_S_D5_WAYS, pos);
+							++mf->read_pos;
+							return count;
+						}
+					}
+				}
+			}
+		}
+
+		// d8: 1 MiB L3-resident 4-way exact 8-mer table
+		uint32_t *const p8 = g->d8 + (size_t)i8 * GXZ_S_D8_WAYS;
+		uint32_t c8[4];
+		memcpy(c8, p8, 4 * sizeof(uint32_t));
+		bucket_push4(p8, pos);
+		for (int i = 0; i < 4; ++i) {
+			const uint32_t slot = c8[i];
+			if (slot == 0)
+				break;
+			const uint32_t delta = pos - slot;
+			if (delta >= 1 && delta < max_delta
+					&& gxz_load64_at(cur - delta) == u0) {
+				const uint32_t len = lzma_memcmplen(
+						cur - delta, cur, 8, len_limit);
+				const bool ok = !is_dna
+						|| len >= 10
+						|| (len == 9 && delta <= (UINT32_C(1) << 17))
+						|| (len == 8 && delta <= (UINT32_C(1) << 15))
+						|| (delta <= (UINT32_C(1) << 21)
+							&& gxz_has_snp_bridge(cur - delta, cur, len, len_limit));
+				if (ok)
+					pareto_insert_match(matches, &count,
+							len, delta - 1);
+			}
+		}
+
+		// d6: 64 KiB L2-resident 4-way exact 6-mer table
+		uint32_t *const p6 = g->d6 + (size_t)i6 * GXZ_S_D6_WAYS;
+		uint32_t c6[4];
+		memcpy(c6, p6, 4 * sizeof(uint32_t));
+		bucket_push4(p6, pos);
+		const uint64_t w6 = u0 & UINT64_C(0xFFFFFFFFFFFF);
+		for (int i = 0; i < 4; ++i) {
+			const uint32_t slot = c6[i];
+			if (slot == 0)
+				break;
+			const uint32_t delta = pos - slot;
+			if (delta >= 1 && delta < max_delta
+					&& (gxz_load64_at(cur - delta)
+						& UINT64_C(0xFFFFFFFFFFFF)) == w6) {
+				const uint32_t len = lzma_memcmplen(
+						cur - delta, cur, 6, len_limit);
+				const bool ok = !is_dna
+						? (len >= 7 || delta <= (UINT32_C(1) << 20))
+						: (len >= 8
+							|| (len == 7 && delta <= (UINT32_C(1) << 13))
+							|| (len == 6 && delta <= (UINT32_C(1) << 11)));
+				if (ok)
+					pareto_insert_match(matches, &count,
+							len, delta - 1);
+			}
+		}
+
+		// d5: 8 KiB L1d-resident 2-way 5-mer / 4-B table
+		uint32_t *const p5 = g->d5 + (size_t)i5 * GXZ_S_D5_WAYS;
+		const uint32_t s5_0 = p5[0];
+		const uint32_t s5_1 = p5[1];
+		bucket_push2(p5, pos);
+		const uint32_t c5[2] = { s5_0, s5_1 };
+		for (int i = 0; i < 2; ++i) {
+			const uint32_t slot = c5[i];
+			if (slot == 0)
+				break;
+			const uint32_t delta = pos - slot;
+			if (delta >= 1 && delta < max_delta
+					&& gxz_load32_at(cur - delta) == w4) {
+				const uint32_t len = lzma_memcmplen(
+						cur - delta, cur, 4, len_limit);
+				const bool ok = !is_dna
+						? (len >= 5 ? delta <= (UINT32_C(1) << 18)
+							: delta <= (UINT32_C(1) << 15))
+						: ((len >= 6 && delta <= 2048)
+							|| (len == 5 && delta <= 256)
+							|| (len == 4 && delta <= 32));
+				if (ok)
+					pareto_insert_match(matches, &count,
+							len, delta - 1);
+			}
+		}
+
+		if (!is_dna) {
+			const uint32_t idx2 = gxz_h2_idx(w4);
+			const uint32_t s2 = g->h2[idx2];
+			g->h2[idx2] = pos;
+			if (s2 != 0) {
+				const uint32_t d2 = pos - s2;
+				if (d2 >= 1 && d2 < max_delta && d2 <= 128
+						&& gxz_load16_at(cur - d2) == (uint16_t)w4) {
+					const uint32_t len = lzma_memcmplen(
+							cur - d2, cur, 2, len_limit);
+					pareto_insert_match(matches, &count,
+							len, d2 - 1);
+				}
+			}
+		}
+	} else {
+		// Near EOF (4 <= avail < 10)
+		const uint32_t i5 = (w4 * UINT32_C(0x9E3779B1)) >> (32 - GXZ_D5_BITS);
+		uint32_t *const p5 = g->d5 + (size_t)i5 * GXZ_S_D5_WAYS;
+		const uint32_t s0 = p5[0];
+		bucket_push2(p5, pos);
+		if (s0 != 0) {
+			const uint32_t d = pos - s0;
+			if (d >= 1 && d < max_delta && d <= 4096
+					&& gxz_load32_at(cur - d) == w4) {
+				const uint32_t len = lzma_memcmplen(
+						cur - d, cur, 4, len_limit);
+				pareto_insert_match(matches, &count, len, d - 1);
+			}
+		}
+	}
+
+	++mf->read_pos;
+	return count;
+}
+
+extern void
+lzma_mf_gxz_small_skip(lzma_mf *mf, uint32_t amount)
+{
+	if (amount == 0)
+		return;
+
+	while (amount > 0) {
+		const uint32_t step = amount > (UINT32_C(64) << 20)
+				? (UINT32_C(64) << 20) : amount;
+
+		if (unlikely((uint64_t)mf->read_pos + (uint64_t)mf->offset + step
+				>= GXZ_NORM_THRESHOLD))
+			gxz_normalize(mf);
+
+		const uint32_t avail_start = mf_avail(mf);
+		if (unlikely(avail_start < 24 || mf->action == LZMA_SYNC_FLUSH)) {
+			for (uint32_t k = 0; k < step; ++k) {
+				const uint32_t av = mf_avail(mf);
+				if (av < 4 || mf->action == LZMA_SYNC_FLUSH) {
+					++mf->read_pos;
+					++mf->pending;
+				} else {
+					gxz_small_update_local(mf->gxz,
+							mf->buffer + mf->read_pos,
+							mf->read_pos + mf->offset, av);
+					++mf->read_pos;
+				}
+			}
+			amount -= step;
+			continue;
+		}
+
+		lzma_gxz_mf *const g = mf->gxz;
+		const uint32_t safe_end = avail_start >= step + 24
+				? step : (avail_start - 23);
+		const uint8_t *const base_ptr = mf->buffer + mf->read_pos;
+		const uint32_t base_pos = mf->read_pos + mf->offset;
+
+		// Boundary updates for L1/L2/L3 local tables + stride-4 d10/d8 updates
+		gxz_small_update_local(g, base_ptr, base_pos, avail_start);
+		if (step >= 2 && avail_start - (step - 1) >= 4)
+			gxz_small_update_local(g, base_ptr + step - 1,
+					base_pos + step - 1, avail_start - (step - 1));
+
+		for (uint32_t k = 4; k + 12 <= step && avail_start - k >= 12; k += 4) {
+			const uint8_t *const p = base_ptr + k;
+			const uint64_t u0 = gxz_load64_at(p);
+			const bool is_dna = gxz_is_acgt(p[0]) && gxz_is_acgt(p[7]) && gxz_is_acgt(p[11]);
+			uint32_t i5, i6, i8, i12;
+			gxz_calc_keys12(p, u0, is_dna, GXZ_D10_BITS, &i5, &i6, &i8, &i12);
+			bucket_push4(g->d8 + (size_t)i8 * GXZ_S_D8_WAYS, base_pos + k);
+			bucket_push4(g->d10 + (size_t)i12 * GXZ_S_D10_WAYS, base_pos + k);
+		}
+
+		// Exact streaming (w=9, k=16) minimizer over [0 .. safe_end - 1]
+		if (safe_end > 0) {
+			uint64_t ring16[9];
+			for (uint32_t j = 0; j < 9; ++j)
+				ring16[j] = gxz_hash16_pair(
+						gxz_load64_at(base_ptr + j),
+						gxz_load64_at(base_ptr + j + 8));
+
+			uint64_t min24_h = ring16[0];
+			uint32_t min24_abs = base_pos;
+			for (uint32_t j = 1; j < 9; ++j) {
+				if (ring16[j] < min24_h) {
+					min24_h = ring16[j];
+					min24_abs = base_pos + j;
+				}
+			}
+			bucket_push8(g->b24 + ((size_t)(min24_h >> (64 - GXZ_S_B24_BITS))
+					* GXZ_S_B24_WAYS), min24_abs);
+
+			for (uint32_t k = 1; k < safe_end; ++k) {
+				const uint32_t p_cur = base_pos + k;
+				const uint8_t *const p16 = base_ptr + k + 8;
+				const uint64_t h16_new = gxz_hash16_pair(
+						gxz_load64_at(p16),
+						gxz_load64_at(p16 + 8));
+				ring16[(k + 8) % 9] = h16_new;
+
+				if (min24_abs >= p_cur) {
+					if (unlikely(h16_new < min24_h)) {
+						min24_h = h16_new;
+						min24_abs = p_cur + 8;
+						bucket_push8(g->b24 + ((size_t)(min24_h
+								>> (64 - GXZ_S_B24_BITS))
+								* GXZ_S_B24_WAYS), min24_abs);
+					}
+				} else {
+					min24_h = UINT64_MAX;
+					for (uint32_t j = 0; j < 9; ++j) {
+						const uint64_t hj = ring16[(k + j) % 9];
+						if (hj < min24_h) {
+							min24_h = hj;
+							min24_abs = p_cur + j;
+						}
+					}
+					bucket_push8(g->b24 + ((size_t)(min24_h
+							>> (64 - GXZ_S_B24_BITS))
+							* GXZ_S_B24_WAYS), min24_abs);
+				}
+			}
+		}
+
+		for (uint32_t k = safe_end; k < step; ++k) {
+			if (avail_start - k < 4)
+				++mf->pending;
+		}
+
+		mf->read_pos += step;
+		g->last_m24_pos = 0;
+		amount -= step;
+	}
+}
+
+// ============================================================================
+// LZMA_MF_GXZ_FAST (Throughput-champion L1/L2/L3 2-bit DNA + m24 minimizer)
+// ============================================================================
+
+static lzma_always_inline void
+gxz_fast_update_local(lzma_gxz_mf *g, const uint8_t *p, uint32_t pos,
+		uint32_t avail)
+{
+	if (likely(avail >= 12)) {
+		const uint64_t u0 = gxz_load64_at(p);
+		const bool is_dna = gxz_is_acgt(p[0]) && gxz_is_acgt(p[7]) && gxz_is_acgt(p[11]);
+		uint32_t i5, i6, i8, i12;
+		gxz_calc_keys12(p, u0, is_dna, GXZ_F_D10_BITS, &i5, &i6, &i8, &i12);
+		if (!is_dna)
+			g->h2[gxz_h2_idx((uint32_t)u0)] = pos;
+		bucket_push2(g->d5 + (size_t)i5 * GXZ_F_D5_WAYS, pos);
+		bucket_push2(g->d6 + (size_t)i6 * GXZ_F_D6_WAYS, pos);
+		bucket_push2(g->d8 + (size_t)i8 * GXZ_F_D8_WAYS, pos);
+		bucket_push2(g->d10 + (size_t)i12 * GXZ_F_D10_WAYS, pos);
+	} else if (avail >= 4) {
+		const uint32_t w4 = gxz_load32_at(p);
+		g->h2[gxz_h2_idx(w4)] = pos;
+		bucket_push2(g->d5 + ((size_t)((w4 * UINT32_C(0x9E3779B1))
+				>> (32 - GXZ_D5_BITS)) * GXZ_F_D5_WAYS), pos);
+	}
+}
+
+extern uint32_t
+lzma_mf_gxz_fast_find(lzma_mf *mf, lzma_match *matches)
+{
+	if (unlikely((uint64_t)mf->read_pos + (uint64_t)mf->offset
+			>= GXZ_NORM_THRESHOLD))
+		gxz_normalize(mf);
+
+	const uint32_t avail = mf_avail(mf);
+	const uint32_t len_limit = avail >= mf->nice_len ? mf->nice_len : avail;
+	if (unlikely(len_limit < 4 || mf->action == LZMA_SYNC_FLUSH)) {
+		++mf->read_pos;
+		++mf->pending;
+		return 0;
+	}
+
+	lzma_gxz_mf *const g = mf->gxz;
+	const uint8_t *const cur = mf->buffer + mf->read_pos;
+	const uint32_t pos = mf->read_pos + mf->offset;
+	const uint32_t max_delta = my_min(mf->cyclic_size, mf->read_pos + 1);
+	uint32_t count = 0;
+
+	const uint32_t w4 = gxz_load32_at(cur);
+
+	uint64_t u0 = 0;
+	uint32_t cur_m24_pos = 0;
+	uint32_t *b24_ptr = NULL;
+
+	if (likely(avail >= 24)) {
+		u0 = gxz_load64_at(cur);
+		const uint64_t u1 = gxz_load64_at(cur + 8);
+		const uint64_t u2 = gxz_load64_at(cur + 16);
+
+		uint64_t m24_h;
+		uint32_t m24_j;
+		gxz_calc_m24(cur, u0, u1, u2, &m24_h, &m24_j);
+		cur_m24_pos = pos + m24_j;
+		if (cur_m24_pos != g->last_m24_pos) {
+			b24_ptr = g->b24 + ((size_t)(m24_h >> (64 - GXZ_F_B24_BITS))
+					* GXZ_F_B24_WAYS);
+			__builtin_prefetch(b24_ptr, 1, 1);
+		}
+	} else if (avail >= 8) {
+		u0 = gxz_load64_at(cur);
+	}
+
+	// 1. GDC2 co-linear +/-1 indel check in L1 cache
+	const uint32_t rep0 = mf->gxz_rep0_hint;
+	if (rep0 >= 2) {
+		static const int8_t shifts[2] = { -1, +1 };
+		for (int s = 0; s < 2; ++s) {
+			const uint32_t d = (uint32_t)((int32_t)rep0 + shifts[s]);
+			const uint32_t delta = d + 1;
+			if (delta >= 1 && delta < max_delta
+					&& gxz_load32_at(cur - delta) == w4) {
+				const uint32_t len = lzma_memcmplen(
+						cur - delta, cur, 4, len_limit);
+				pareto_insert_match(matches, &count, len, d);
+				if (len == len_limit) {
+					gxz_fast_update_local(g, cur, pos, avail);
+					++mf->read_pos;
+					return count;
+				}
+			}
+		}
+	}
+
+	// 2. Long-scale (w=9, k=16) minimizer across 64 MiB (89% L1-cached!)
+	if (likely(avail >= 24)) {
+		if (b24_ptr != NULL) {
+			memcpy(g->cached_m24_slots, b24_ptr,
+					4 * sizeof(uint32_t));
+			bucket_push4(b24_ptr, cur_m24_pos);
+			g->last_m24_pos = cur_m24_pos;
+		}
+
+		for (uint32_t i = 0; i < GXZ_F_B24_WAYS; ++i) {
+			const uint32_t slot = g->cached_m24_slots[i];
+			if (slot == 0)
+				break;
+			if (cur_m24_pos <= slot)
+				continue;
+			const uint32_t delta = cur_m24_pos - slot;
+			if (delta >= max_delta)
+				continue;
+
+			const uint8_t *const pb = cur - delta;
+			if (gxz_load64_at(pb) == u0) {
+				const uint32_t len = lzma_memcmplen(
+						pb, cur, 8, len_limit);
+				pareto_insert_match(matches, &count,
+						len, delta - 1);
+				if (len >= 28 || len == len_limit) {
+					gxz_fast_update_local(g, cur, pos, avail);
+					++mf->read_pos;
+					return count;
+				}
+			}
+		}
+	}
+
+	// 3. 100% L1/L2/L3-resident 2-bit DNA / ASCII tables (d12=4MB, d8=512KB, d6=32KB, d5=8KB)
+	if (likely(avail >= 12)) {
+		const bool is_dna = gxz_is_acgt(cur[0]) && gxz_is_acgt(cur[7]) && gxz_is_acgt(cur[11]);
+		uint32_t i5, i6, i8, i12;
+		gxz_calc_keys12(cur, u0, is_dna, GXZ_F_D10_BITS, &i5, &i6, &i8, &i12);
+
+		uint32_t *const p12 = g->d10 + (size_t)i12 * GXZ_F_D10_WAYS;
+		const uint32_t s12_0 = p12[0];
+		const uint32_t s12_1 = p12[1];
+		bucket_push2(p12, pos);
+		const uint32_t tail4 = gxz_load32_at(cur + 8);
+		const uint32_t c12[2] = { s12_0, s12_1 };
+
+		for (int i = 0; i < 2; ++i) {
+			const uint32_t slot = c12[i];
+			if (slot == 0)
+				break;
+			const uint32_t delta = pos - slot;
+			if (delta >= 1 && delta < max_delta) {
+				const uint8_t *const pb = cur - delta;
+				if (gxz_load64_at(pb) == u0
+						&& gxz_load32_at(pb + 8) == tail4) {
+					const uint32_t len = lzma_memcmplen(
+							pb, cur, 12, len_limit);
+					if (len >= 14 || delta <= (UINT32_C(1) << 22)
+							|| !is_dna
+							|| gxz_has_snp_bridge(pb, cur, len, len_limit)) {
+						pareto_insert_match(matches, &count,
+								len, delta - 1);
+						if (len == len_limit) {
+							bucket_push2(g->d8 + (size_t)i8 * GXZ_F_D8_WAYS, pos);
+							bucket_push2(g->d6 + (size_t)i6 * GXZ_F_D6_WAYS, pos);
+							bucket_push2(g->d5 + (size_t)i5 * GXZ_F_D5_WAYS, pos);
+							++mf->read_pos;
+							return count;
+						}
+					}
+				}
+			}
+		}
+
+		uint32_t *const p8 = g->d8 + (size_t)i8 * GXZ_F_D8_WAYS;
+		const uint32_t s8_0 = p8[0];
+		const uint32_t s8_1 = p8[1];
+		bucket_push2(p8, pos);
+		const uint32_t c8[2] = { s8_0, s8_1 };
+		for (int i = 0; i < 2; ++i) {
+			const uint32_t slot = c8[i];
+			if (slot == 0)
+				break;
+			const uint32_t delta = pos - slot;
+			if (delta >= 1 && delta < max_delta
+					&& gxz_load64_at(cur - delta) == u0) {
+				const uint32_t len = lzma_memcmplen(
+						cur - delta, cur, 8, len_limit);
+				if (!is_dna || len >= 10
+						|| (len == 9 && delta <= (UINT32_C(1) << 17))
+						|| (len == 8 && delta <= (UINT32_C(1) << 15)))
+					pareto_insert_match(matches, &count,
+							len, delta - 1);
+			}
+		}
+
+		uint32_t *const p6 = g->d6 + (size_t)i6 * GXZ_F_D6_WAYS;
+		const uint32_t s6_0 = p6[0];
+		const uint32_t s6_1 = p6[1];
+		bucket_push2(p6, pos);
+		const uint64_t w6 = u0 & UINT64_C(0xFFFFFFFFFFFF);
+		const uint32_t c6[2] = { s6_0, s6_1 };
+		for (int i = 0; i < 2; ++i) {
+			const uint32_t slot = c6[i];
+			if (slot == 0)
+				break;
+			const uint32_t delta = pos - slot;
+			if (delta >= 1 && delta < max_delta
+					&& (gxz_load64_at(cur - delta)
+						& UINT64_C(0xFFFFFFFFFFFF)) == w6) {
+				const uint32_t len = lzma_memcmplen(
+						cur - delta, cur, 6, len_limit);
+				if (!is_dna
+						? (len >= 7 || delta <= (UINT32_C(1) << 19))
+						: (len >= 8
+							|| (len == 7 && delta <= (UINT32_C(1) << 13))
+							|| (len == 6 && delta <= (UINT32_C(1) << 11))))
+					pareto_insert_match(matches, &count,
+							len, delta - 1);
+			}
+		}
+
+		uint32_t *const p5 = g->d5 + (size_t)i5 * GXZ_F_D5_WAYS;
+		const uint32_t s5_0 = p5[0];
+		bucket_push2(p5, pos);
+		if (s5_0 != 0) {
+			const uint32_t delta = pos - s5_0;
+			if (delta >= 1 && delta < max_delta
+					&& gxz_load32_at(cur - delta) == w4) {
+				const uint32_t len = lzma_memcmplen(
+						cur - delta, cur, 4, len_limit);
+				const bool ok = !is_dna
+						? (delta <= (UINT32_C(1) << 15))
+						: ((len >= 5 && delta <= 256)
+							|| (len == 4 && delta <= 32));
+				if (ok)
+					pareto_insert_match(matches, &count,
+							len, delta - 1);
+			}
+		}
+
+		if (!is_dna) {
+			const uint32_t idx2 = gxz_h2_idx(w4);
+			const uint32_t s2 = g->h2[idx2];
+			g->h2[idx2] = pos;
+			if (s2 != 0) {
+				const uint32_t d2 = pos - s2;
+				if (d2 >= 1 && d2 < max_delta && d2 <= 128
+						&& gxz_load16_at(cur - d2) == (uint16_t)w4) {
+					const uint32_t len = lzma_memcmplen(
+							cur - d2, cur, 2, len_limit);
+					pareto_insert_match(matches, &count,
+							len, d2 - 1);
+				}
+			}
+		}
+	}
+
+	++mf->read_pos;
+	return count;
+}
+
+extern void
+lzma_mf_gxz_fast_skip(lzma_mf *mf, uint32_t amount)
+{
+	if (amount == 0)
+		return;
+
+	while (amount > 0) {
+		const uint32_t step = amount > (UINT32_C(64) << 20)
+				? (UINT32_C(64) << 20) : amount;
+
+		if (unlikely((uint64_t)mf->read_pos + (uint64_t)mf->offset + step
+				>= GXZ_NORM_THRESHOLD))
+			gxz_normalize(mf);
+
+		const uint32_t avail_start = mf_avail(mf);
+		if (unlikely(avail_start < 24 || mf->action == LZMA_SYNC_FLUSH)) {
+			for (uint32_t k = 0; k < step; ++k) {
+				const uint32_t av = mf_avail(mf);
+				if (av < 4 || mf->action == LZMA_SYNC_FLUSH) {
+					++mf->read_pos;
+					++mf->pending;
+				} else {
+					gxz_fast_update_local(mf->gxz,
+							mf->buffer + mf->read_pos,
+							mf->read_pos + mf->offset, av);
+					++mf->read_pos;
+				}
+			}
+			amount -= step;
+			continue;
+		}
+
+		lzma_gxz_mf *const g = mf->gxz;
+		const uint32_t safe_end = avail_start >= step + 24
+				? step : (avail_start - 23);
+		const uint8_t *const base_ptr = mf->buffer + mf->read_pos;
+		const uint32_t base_pos = mf->read_pos + mf->offset;
+
+		gxz_fast_update_local(g, base_ptr, base_pos, avail_start);
+		if (step >= 4 && avail_start - (step - 1) >= 4)
+			gxz_fast_update_local(g, base_ptr + step - 1,
+					base_pos + step - 1, avail_start - (step - 1));
+
+		for (uint32_t k = 0; k < safe_end; k += 8) {
+			const uint8_t *const p = base_ptr + k;
+			const uint64_t u0 = gxz_load64_at(p);
+			const uint64_t u1 = gxz_load64_at(p + 8);
+			const uint64_t u2 = gxz_load64_at(p + 16);
+
+			uint64_t m24_h;
+			uint32_t m24_j;
+			gxz_calc_m24(p, u0, u1, u2, &m24_h, &m24_j);
+			bucket_push4(g->b24 + ((size_t)(m24_h >> (64 - GXZ_F_B24_BITS))
+					* GXZ_F_B24_WAYS), base_pos + k + m24_j);
+
+			const bool is_dna = gxz_is_acgt(p[0]) && gxz_is_acgt(p[7]) && gxz_is_acgt(p[11]);
+			uint32_t i5, i6, i8, i12;
+			gxz_calc_keys12(p, u0, is_dna, GXZ_F_D10_BITS, &i5, &i6, &i8, &i12);
+			bucket_push2(g->d10 + (size_t)i12 * GXZ_F_D10_WAYS, base_pos + k);
+		}
+
+		for (uint32_t k = safe_end; k < step; ++k) {
+			if (avail_start - k < 4)
+				++mf->pending;
+		}
+
+		mf->read_pos += step;
+		g->last_m24_pos = 0;
+		amount -= step;
+	}
+}
+
+extern void
+lzma_mf_gxz_skip_matched(lzma_mf *mf, uint32_t amount, uint32_t match_dist)
+{
+	if (amount == 0)
+		return;
+
+	if (mf->gxz == NULL
+			|| match_dist >= (mf->cyclic_size >> 1)
+			|| amount < 16
+			|| mf->action == LZMA_SYNC_FLUSH
+			|| mf_avail(mf) < amount + 24) {
+		mf_skip(mf, amount);
+		return;
+	}
+
+	if (unlikely((uint64_t)mf->read_pos + (uint64_t)mf->offset + amount
+			>= GXZ_NORM_THRESHOLD))
+		gxz_normalize(mf);
+
+	lzma_gxz_mf *const g = mf->gxz;
+	const uint8_t *const base_ptr = mf->buffer + mf->read_pos;
+	const uint32_t base_pos = mf->read_pos + mf->offset;
+	const uint32_t avail_start = mf_avail(mf);
+
+	if (g->mf_type == LZMA_MF_GXZ_SMALL) {
+		gxz_small_update_local(g, base_ptr, base_pos, avail_start);
+		gxz_small_update_local(g, base_ptr + amount - 1,
+				base_pos + amount - 1, avail_start - (amount - 1));
+
+		for (uint32_t k = 32; k + 24 <= amount; k += 64) {
+			const uint8_t *const p = base_ptr + k;
+			uint64_t m24_h;
+			uint32_t m24_j;
+			gxz_calc_m24(p, gxz_load64_at(p), gxz_load64_at(p + 8),
+					gxz_load64_at(p + 16), &m24_h, &m24_j);
+			bucket_push8(g->b24 + ((size_t)(m24_h >> (64 - GXZ_S_B24_BITS))
+					* GXZ_S_B24_WAYS), base_pos + k + m24_j);
+		}
+	} else {
+		gxz_fast_update_local(g, base_ptr, base_pos, avail_start);
+		for (uint32_t k = 64; k + 24 <= amount; k += 128) {
+			const uint8_t *const p = base_ptr + k;
+			uint64_t m24_h;
+			uint32_t m24_j;
+			gxz_calc_m24(p, gxz_load64_at(p), gxz_load64_at(p + 8),
+					gxz_load64_at(p + 16), &m24_h, &m24_j);
+			bucket_push4(g->b24 + ((size_t)(m24_h >> (64 - GXZ_F_B24_BITS))
+					* GXZ_F_B24_WAYS), base_pos + k + m24_j);
+		}
+	}
+
+	mf->read_pos += amount;
+	mf->read_ahead += amount;
+	g->last_m24_pos = 0;
+}

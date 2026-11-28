@@ -14,8 +14,77 @@
 
 #include "common.h"
 
-#ifdef HAVE_IMMINTRIN_H
+#if defined(HAVE_IMMINTRIN_H) \
+		|| ((defined(__x86_64__) || defined(_M_X64)) \
+			&& (defined(__GNUC__) || defined(__clang__)))
 #	include <immintrin.h>
+#	define LZMA_HAVE_X86_IMMINTRIN 1
+#endif
+
+#if defined(LZMA_HAVE_X86_IMMINTRIN) \
+		&& (defined(__GNUC__) || defined(__clang__)) \
+		&& (defined(__x86_64__) || defined(_M_X64))
+static inline bool
+lzma_memcmplen_has_avx2(void)
+{
+#	ifdef __AVX2__
+	return true;
+#	else
+	static int cached = -1;
+	if (likely(cached >= 0))
+		return cached != 0;
+
+	uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+	__asm__ volatile("cpuid"
+			: "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+			: "a"(0), "c"(0));
+	if (eax < 7) {
+		cached = 0;
+		return false;
+	}
+	__asm__ volatile("cpuid"
+			: "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+			: "a"(1), "c"(0));
+	if ((ecx & ((1u << 27) | (1u << 28))) != ((1u << 27) | (1u << 28))) {
+		cached = 0;
+		return false;
+	}
+	uint32_t xcr0_lo = 0, xcr0_hi = 0;
+	__asm__ volatile("xgetbv"
+			: "=a"(xcr0_lo), "=d"(xcr0_hi)
+			: "c"(0));
+	if ((xcr0_lo & 0x6u) != 0x6u) {
+		cached = 0;
+		return false;
+	}
+	__asm__ volatile("cpuid"
+			: "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+			: "a"(7), "c"(0));
+	cached = (ebx & (1u << 5)) ? 1 : 0;
+	return cached != 0;
+#	endif
+}
+
+__attribute__((target("avx2,bmi")))
+static inline uint32_t
+lzma_memcmplen_avx2_tail(const uint8_t *buf1, const uint8_t *buf2,
+		uint32_t len, uint32_t limit)
+{
+	while (len < limit) {
+		const __m256i v1 = _mm256_loadu_si256(
+				(const __m256i *)(buf1 + len));
+		const __m256i v2 = _mm256_loadu_si256(
+				(const __m256i *)(buf2 + len));
+		const uint32_t mask = (uint32_t)_mm256_movemask_epi8(
+				_mm256_cmpeq_epi8(v1, v2));
+		if (mask != UINT32_MAX) {
+			len += (uint32_t)__builtin_ctz(~mask);
+			return my_min(len, limit);
+		}
+		len += 32;
+	}
+	return limit;
+}
 #endif
 
 // Only include <intrin.h> if it is needed. The header is only needed
@@ -78,7 +147,36 @@ lzma_memcmplen(const uint8_t *buf1, const uint8_t *buf2,
 	//
 	// The processor info is based on Agner Fog's microarchitecture.pdf
 	// version 2023-05-26. https://www.agner.org/optimize/
-#define LZMA_MEMCMPLEN_EXTRA 8
+#define LZMA_MEMCMPLEN_EXTRA 32
+	if (len < limit) {
+#	ifdef WORDS_BIGENDIAN
+		const uint64_t x0 = read64ne(buf1 + len) ^ read64ne(buf2 + len);
+#	else
+		const uint64_t x0 = read64ne(buf1 + len) - read64ne(buf2 + len);
+#	endif
+		if (x0 != 0) {
+#	if defined(_MSC_VER) || defined(__INTEL_COMPILER)
+			unsigned long tmp;
+			_BitScanForward64(&tmp, x0);
+			len += (uint32_t)tmp >> 3;
+#	elif defined(WORDS_BIGENDIAN)
+			len += (uint32_t)__builtin_clzll(x0) >> 3;
+#	else
+			len += (uint32_t)__builtin_ctzll(x0) >> 3;
+#	endif
+			return my_min(len, limit);
+		}
+		len += 8;
+	}
+
+#	if defined(LZMA_HAVE_X86_IMMINTRIN) \
+			&& (defined(__GNUC__) || defined(__clang__)) \
+			&& (defined(__x86_64__) || defined(_M_X64)) \
+			&& !defined(WORDS_BIGENDIAN)
+	if (len < limit && lzma_memcmplen_has_avx2())
+		return lzma_memcmplen_avx2_tail(buf1, buf2, len, limit);
+#	endif
+
 	while (len < limit) {
 #	ifdef WORDS_BIGENDIAN
 		const uint64_t x = read64ne(buf1 + len) ^ read64ne(buf2 + len);
