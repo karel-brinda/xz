@@ -2371,6 +2371,41 @@ endif()
 
 
 #############################################################################
+# gxz (Bacterial Genome .tar.xz Archiver)
+#############################################################################
+
+option(XZ_TOOL_GXZ "Build and install the gxz bacterial genome archiver" ON)
+
+if(XZ_TOOL_GXZ)
+    find_package(ZLIB REQUIRED)
+    find_package(Threads REQUIRED)
+
+    add_executable(gxz
+        src/gxz/gxz.c
+    )
+
+    target_include_directories(gxz PRIVATE
+        src/common
+        src/liblzma/api
+    )
+
+    target_link_libraries(gxz PRIVATE
+        liblzma
+        ZLIB::ZLIB
+        Threads::Threads
+    )
+
+    if(NOT MSVC)
+        target_compile_options(gxz PRIVATE -O3)
+    endif()
+
+    install(TARGETS gxz
+            RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+                    COMPONENT xz_Runtime)
+endif()
+
+
+#############################################################################
 # Scripts
 #############################################################################
 

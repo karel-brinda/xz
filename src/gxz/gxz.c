@@ -1,0 +1,1528 @@
+// SPDX-License-Identifier: 0BSD
+//
+// gxz — Bacterial genome FASTA-to-.tar.xz archiver built on liblzma.
+// Supports:
+//   - Single-threaded (-T1) streaming ustar + LZMA2 (.tar.xz) encoding
+//   - Mode A (-T<N>, default --mt-mode=stream): single-block (Blocks: 1)
+//     continuous-dictionary parallel LZMA2 encoding using state-reset-only
+//     keep-dictionary chunks (0xA0-0xBF)
+//   - Mode B (-T<N> -B / --mt-mode=block): genome-aligned equal-block
+//     multi-block .xz parallel encoding
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <lzma.h>
+#include <zlib.h>
+
+typedef enum {
+	MT_MODE_STREAM = 0,
+	MT_MODE_BLOCK  = 1,
+} gxz_mt_mode;
+
+typedef enum {
+	DOMAIN_PRESET_DEFAULT = 0,
+	DOMAIN_PRESET_SMALL   = 1,
+	DOMAIN_PRESET_FAST    = 2,
+} gxz_domain_preset;
+
+typedef struct {
+	char **files;
+	size_t count;
+	size_t cap;
+} file_list_t;
+
+typedef struct {
+	const char *dir_prefix;
+	const char *out_path;
+	uint32_t threads;
+	uint32_t preset;
+	gxz_mt_mode mt_mode;
+	gxz_domain_preset domain_preset;
+} gxz_config_t;
+
+typedef struct {
+	uint8_t *data;
+	size_t len;
+	size_t cap;
+} byte_buf_t;
+
+static void
+die_msg(const char *msg)
+{
+	fprintf(stderr, "gxz: error: %s\n", msg);
+	exit(EXIT_FAILURE);
+}
+
+static void
+die_errno(const char *ctx, const char *path)
+{
+	fprintf(stderr, "gxz: error: %s '%s': %s\n",
+			ctx, path ? path : "", strerror(errno));
+	exit(EXIT_FAILURE);
+}
+
+static void
+buf_init(byte_buf_t *b)
+{
+	b->data = NULL;
+	b->len = 0;
+	b->cap = 0;
+}
+
+static void
+buf_free(byte_buf_t *b)
+{
+	free(b->data);
+	b->data = NULL;
+	b->len = 0;
+	b->cap = 0;
+}
+
+static void
+buf_reserve(byte_buf_t *b, size_t need)
+{
+	if (need <= b->cap)
+		return;
+	size_t new_cap = b->cap ? b->cap : (size_t)1024 * 1024;
+	while (new_cap < need) {
+		if (new_cap > SIZE_MAX / 2) {
+			new_cap = need;
+			break;
+		}
+		new_cap *= 2;
+	}
+	uint8_t *p = realloc(b->data, new_cap);
+	if (!p)
+		die_msg("out of memory");
+	b->data = p;
+	b->cap = new_cap;
+}
+
+static inline void
+buf_append(byte_buf_t *b, const void *src, size_t n)
+{
+	if (n == 0)
+		return;
+	buf_reserve(b, b->len + n);
+	memcpy(b->data + b->len, src, n);
+	b->len += n;
+}
+
+static void
+file_list_push(file_list_t *fl, const char *path)
+{
+	if (fl->count == fl->cap) {
+		size_t ncap = fl->cap ? fl->cap * 2 : 256;
+		char **nf = realloc(fl->files, ncap * sizeof(char *));
+		if (!nf)
+			die_msg("out of memory");
+		fl->files = nf;
+		fl->cap = ncap;
+	}
+	char *dup = strdup(path);
+	if (!dup)
+		die_msg("out of memory");
+	fl->files[fl->count++] = dup;
+}
+
+static void
+file_list_free(file_list_t *fl)
+{
+	for (size_t i = 0; i < fl->count; ++i)
+		free(fl->files[i]);
+	free(fl->files);
+	fl->files = NULL;
+	fl->count = 0;
+	fl->cap = 0;
+}
+
+static void
+read_fofn_list(file_list_t *fl, const char *list_path)
+{
+	FILE *fp = fopen(list_path, "rb");
+	if (!fp)
+		die_errno("cannot open list file", list_path);
+
+	char *line = NULL;
+	size_t cap = 0;
+	ssize_t nread;
+	while ((nread = getline(&line, &cap, fp)) != -1) {
+		while (nread > 0 && (line[nread - 1] == '\n'
+				|| line[nread - 1] == '\r'))
+			line[--nread] = '\0';
+		// Skip empty lines (and pure whitespace lines if empty after trim)
+		size_t start = 0;
+		while (start < (size_t)nread && (line[start] == ' '
+				|| line[start] == '\t'))
+			++start;
+		if (start == (size_t)nread)
+			continue;
+		file_list_push(fl, line);
+	}
+	free(line);
+	if (ferror(fp))
+		die_errno("error reading list file", list_path);
+	fclose(fp);
+}
+
+static bool
+has_gz_suffix(const char *path)
+{
+	size_t len = strlen(path);
+	if (len < 3)
+		return false;
+	const char *ext = path + len - 3;
+	return ext[0] == '.'
+		&& (ext[1] == 'g' || ext[1] == 'G')
+		&& (ext[2] == 'z' || ext[2] == 'Z');
+}
+
+static void
+build_member_name(const char *input_path, const char *dir_prefix,
+		bool strip_gz, char *out_name, size_t out_cap)
+{
+	const char *slash = strrchr(input_path, '/');
+#ifdef _WIN32
+	const char *bslash = strrchr(input_path, '\\');
+	if (bslash && (!slash || bslash > slash))
+		slash = bslash;
+#endif
+	const char *base = slash ? slash + 1 : input_path;
+	size_t base_len = strlen(base);
+	if (strip_gz && has_gz_suffix(base))
+		base_len -= 3;
+
+	if (dir_prefix && dir_prefix[0] != '\0') {
+		size_t dlen = strlen(dir_prefix);
+		if (dlen + 1 + base_len + 1 > out_cap)
+			die_msg("tar member path too long");
+		memcpy(out_name, dir_prefix, dlen);
+		out_name[dlen] = '/';
+		memcpy(out_name + dlen + 1, base, base_len);
+		out_name[dlen + 1 + base_len] = '\0';
+	} else {
+		if (base_len + 1 > out_cap)
+			die_msg("tar member path too long");
+		memcpy(out_name, base, base_len);
+		out_name[base_len] = '\0';
+	}
+}
+
+static void
+format_octal(char *dst, size_t width, uint64_t val)
+{
+	// Writes (width - 1) octal digits + NUL terminator.
+	char tmp[32];
+	snprintf(tmp, sizeof(tmp), "%0*llo", (int)(width - 1),
+			(unsigned long long)val);
+	memcpy(dst, tmp, width);
+}
+
+static void
+write_ustar_header_raw(uint8_t hdr[512], const char *name,
+		const char *prefix, size_t prefix_len,
+		uint64_t size, char typeflag)
+{
+	memset(hdr, 0, 512);
+
+	size_t name_len = strlen(name);
+	if (name_len > 100 || prefix_len > 155)
+		die_msg("internal ustar name overflow");
+
+	memcpy(hdr + 0, name, name_len);
+	format_octal((char *)(hdr + 100), 8, 0644);
+	format_octal((char *)(hdr + 108), 8, 0);
+	format_octal((char *)(hdr + 116), 8, 0);
+	format_octal((char *)(hdr + 124), 12, size);
+	format_octal((char *)(hdr + 136), 12, 0);
+	memset(hdr + 148, ' ', 8);
+	hdr[156] = (uint8_t)typeflag;
+	memcpy(hdr + 257, "ustar\0", 6);
+	memcpy(hdr + 263, "00", 2);
+	if (prefix_len > 0)
+		memcpy(hdr + 345, prefix, prefix_len);
+
+	uint32_t chksum = 0;
+	for (size_t i = 0; i < 512; ++i)
+		chksum += hdr[i];
+
+	char chk_str[8];
+	snprintf(chk_str, sizeof(chk_str), "%06o", chksum);
+	memcpy(hdr + 148, chk_str, 6);
+	hdr[154] = '\0';
+	hdr[155] = ' ';
+}
+
+static void
+append_ustar_header(byte_buf_t *tar_buf, const char *member_path, uint64_t size)
+{
+	uint8_t hdr[512];
+	size_t len = strlen(member_path);
+
+	if (len <= 100) {
+		write_ustar_header_raw(hdr, member_path, NULL, 0, size, '0');
+		buf_append(tar_buf, hdr, 512);
+		return;
+	}
+
+	// Standard POSIX ustar prefix/name split at '/' (prefix <= 155, name <= 100)
+	if (len <= 256) {
+		for (size_t i = len > 155 ? 155 : len - 1; i > 0; --i) {
+			if (member_path[i] == '/') {
+				size_t name_len = len - i - 1;
+				if (name_len >= 1 && name_len <= 100) {
+					write_ustar_header_raw(hdr,
+							member_path + i + 1,
+							member_path, i,
+							size, '0');
+					buf_append(tar_buf, hdr, 512);
+					return;
+				}
+			}
+		}
+	}
+
+	// Fallback to PAX extended header only if path exceeds standard ustar limits
+	char pax_rec[4096];
+	size_t body_len = strlen(" path=\n") + len;
+	size_t total_len = body_len + 1;
+	for (int iter = 0; iter < 4; ++iter) {
+		char num_buf[32];
+		int nd = snprintf(num_buf, sizeof(num_buf), "%zu", total_len);
+		total_len = (size_t)nd + body_len;
+	}
+	int pax_bytes = snprintf(pax_rec, sizeof(pax_rec),
+			"%zu path=%s\n", total_len, member_path);
+	if (pax_bytes <= 0 || (size_t)pax_bytes >= sizeof(pax_rec))
+		die_msg("PAX path header overflow");
+
+	write_ustar_header_raw(hdr, "PaxHeader/entry", NULL, 0,
+			(uint64_t)pax_bytes, 'x');
+	buf_append(tar_buf, hdr, 512);
+	buf_append(tar_buf, pax_rec, (size_t)pax_bytes);
+	size_t rem = (size_t)pax_bytes & 511u;
+	if (rem) {
+		uint8_t pad[512] = {0};
+		buf_append(tar_buf, pad, 512 - rem);
+	}
+
+	const char *trunc_name = member_path + (len - 100);
+	write_ustar_header_raw(hdr, trunc_name, NULL, 0, size, '0');
+	buf_append(tar_buf, hdr, 512);
+}
+
+// Read raw file (plain or .gz) into raw_buf, returning true if input was gzipped.
+static bool
+read_raw_genome_file(const char *path, byte_buf_t *raw_buf)
+{
+	raw_buf->len = 0;
+	bool is_gz_name = has_gz_suffix(path);
+
+	int fd = open(path, O_RDONLY);
+	if (fd < 0)
+		die_errno("cannot open genome file", path);
+
+	struct stat st;
+	if (fstat(fd, &st) != 0) {
+		close(fd);
+		die_errno("cannot stat genome file", path);
+	}
+
+	uint8_t magic[2] = {0, 0};
+	ssize_t mread = read(fd, magic, 2);
+	if (mread < 0) {
+		close(fd);
+		die_errno("cannot read genome file", path);
+	}
+	if (lseek(fd, 0, SEEK_SET) < 0) {
+		close(fd);
+		die_errno("cannot seek genome file", path);
+	}
+
+	bool is_gz = is_gz_name || (mread == 2 && magic[0] == 0x1F && magic[1] == 0x8B);
+
+	if (!is_gz) {
+		size_t fsize = st.st_size > 0 ? (size_t)st.st_size : 0;
+		buf_reserve(raw_buf, fsize + 16);
+		size_t total = 0;
+		while (true) {
+			if (total == raw_buf->cap)
+				buf_reserve(raw_buf, raw_buf->cap + (1u << 20));
+			ssize_t n = read(fd, raw_buf->data + total,
+					raw_buf->cap - total);
+			if (n < 0) {
+				if (errno == EINTR)
+					continue;
+				close(fd);
+				die_errno("read failed", path);
+			}
+			if (n == 0)
+				break;
+			total += (size_t)n;
+		}
+		close(fd);
+		raw_buf->len = total;
+		return false;
+	}
+
+	gzFile gzf = gzdopen(fd, "rb");
+	if (!gzf) {
+		close(fd);
+		die_errno("gzdopen failed", path);
+	}
+#if ZLIB_VERNUM >= 0x1240
+	gzbuffer(gzf, 128 * 1024);
+#endif
+	size_t est = st.st_size > 0 ? (size_t)st.st_size * 4 : (1u << 20);
+	buf_reserve(raw_buf, est);
+
+	while (true) {
+		if (raw_buf->cap - raw_buf->len < 65536)
+			buf_reserve(raw_buf, raw_buf->cap + (1u << 20));
+		unsigned int chunk = (unsigned int)(raw_buf->cap - raw_buf->len);
+		if (chunk > (1u << 20))
+			chunk = (1u << 20);
+		int n = gzread(gzf, raw_buf->data + raw_buf->len, chunk);
+		if (n < 0) {
+			int zerr = 0;
+			const char *zmsg = gzerror(gzf, &zerr);
+			fprintf(stderr, "gxz: error: gzread '%s': %s\n",
+					path, zmsg ? zmsg : "zlib error");
+			gzclose(gzf);
+			exit(EXIT_FAILURE);
+		}
+		if (n == 0)
+			break;
+		raw_buf->len += (size_t)n;
+	}
+	if (gzclose(gzf) != Z_OK)
+		die_msg("gzclose failed on gzipped FASTA");
+	return is_gz_name;
+}
+
+// Normalize raw FASTA bytes into MiniPhy single-line uppercase FASTA:
+//   - Verbatim '>' header lines (exact case preserved, strip trailing '\r')
+//   - Single-line uppercased sequence lines (strip '\r', '\n', ' ', '\t';
+//     uppercase 'a'..'z' -> 'A'..'Z'; preserve all non-whitespace IUPAC/ASCII)
+static void
+normalize_fasta(const uint8_t *src, size_t src_len, byte_buf_t *norm_buf)
+{
+	norm_buf->len = 0;
+	if (src_len == 0)
+		return;
+
+	buf_reserve(norm_buf, src_len + 64);
+	uint8_t *dst = norm_buf->data;
+	size_t out = 0;
+	size_t i = 0;
+
+	// Skip any leading blank lines before the first FASTA record
+	while (i < src_len && (src[i] == '\n' || src[i] == '\r'
+			|| src[i] == ' ' || src[i] == '\t'))
+		++i;
+
+	bool in_record = false;
+	bool at_line_start = true;
+
+	while (i < src_len) {
+		if (at_line_start) {
+			// Skip blank lines
+			while (i < src_len && (src[i] == '\r' || src[i] == '\n'))
+				++i;
+			if (i >= src_len)
+				break;
+
+			if (src[i] == '>') {
+				// Ensure capacity for closing '\n' + header line + '\n'
+				const uint8_t *nl = memchr(src + i, '\n', src_len - i);
+				size_t line_end = nl ? (size_t)(nl - src) : src_len;
+				size_t hdr_end = line_end;
+				if (hdr_end > i && src[hdr_end - 1] == '\r')
+					--hdr_end;
+				size_t hdr_len = hdr_end - i;
+
+				if (out + hdr_len + 4 > norm_buf->cap) {
+					norm_buf->len = out;
+					buf_reserve(norm_buf, out + hdr_len + 4096);
+					dst = norm_buf->data;
+				}
+				if (in_record)
+					dst[out++] = '\n';
+
+				memcpy(dst + out, src + i, hdr_len);
+				out += hdr_len;
+				dst[out++] = '\n';
+
+				in_record = true;
+				i = nl ? line_end + 1 : src_len;
+				at_line_start = true;
+				continue;
+			}
+
+			// Sequence line without a preceding '>' (degenerate headerless input)
+			if (!in_record)
+				in_record = true;
+			at_line_start = false;
+		}
+
+		// Process sequence line up to '\n' or EOF
+		const uint8_t *nl = memchr(src + i, '\n', src_len - i);
+		size_t line_end = nl ? (size_t)(nl - src) : src_len;
+		size_t seg_len = line_end - i;
+
+		if (out + seg_len + 4 > norm_buf->cap) {
+			norm_buf->len = out;
+			buf_reserve(norm_buf, out + seg_len + 4096);
+			dst = norm_buf->data;
+		}
+
+		for (size_t k = i; k < line_end; ++k) {
+			uint8_t c = src[k];
+			if (c == '\r' || c == ' ' || c == '\t')
+				continue;
+			if ((unsigned)(c - 'a') <= 25u)
+				c = (uint8_t)(c - 32u);
+			dst[out++] = c;
+		}
+
+		if (nl) {
+			i = line_end + 1;
+			at_line_start = true;
+		} else {
+			i = src_len;
+		}
+	}
+
+	if (in_record) {
+		if (out + 1 > norm_buf->cap) {
+			norm_buf->len = out;
+			buf_reserve(norm_buf, out + 16);
+			dst = norm_buf->data;
+		}
+		dst[out++] = '\n';
+	}
+
+	norm_buf->len = out;
+}
+
+static void
+append_genome_ustar_member(const char *path, const char *dir_prefix,
+		byte_buf_t *raw_scratch, byte_buf_t *norm_scratch,
+		byte_buf_t *tar_out)
+{
+	bool strip_gz = read_raw_genome_file(path, raw_scratch);
+	normalize_fasta(raw_scratch->data, raw_scratch->len, norm_scratch);
+
+	char member_name[2048];
+	build_member_name(path, dir_prefix, strip_gz || has_gz_suffix(path),
+			member_name, sizeof(member_name));
+
+	append_ustar_header(tar_out, member_name, (uint64_t)norm_scratch->len);
+	buf_append(tar_out, norm_scratch->data, norm_scratch->len);
+
+	size_t rem = norm_scratch->len & 511u;
+	if (rem) {
+		uint8_t pad[512] = {0};
+		buf_append(tar_out, pad, 512 - rem);
+	}
+}
+
+static void
+write_all_fd(int fd, const uint8_t *buf, size_t len)
+{
+	size_t off = 0;
+	while (off < len) {
+		ssize_t n = write(fd, buf + off, len - off);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			die_errno("write failed", "output");
+		}
+		off += (size_t)n;
+	}
+}
+
+static void
+init_lzma_options(lzma_options_lzma *opt, uint32_t preset,
+		gxz_domain_preset domain_preset)
+{
+	(void)domain_preset;
+	if (lzma_lzma_preset(opt, preset))
+		die_msg("unsupported LZMA2 preset");
+}
+
+// ============================================================================
+// Single-threaded (-T1) streaming encoder: zero threading or locking overhead
+// ============================================================================
+static void
+run_single_threaded(const file_list_t *fl, const gxz_config_t *cfg, int out_fd)
+{
+	lzma_options_lzma opt_lzma;
+	init_lzma_options(&opt_lzma, cfg->preset, cfg->domain_preset);
+
+	const lzma_filter filters[2] = {
+		{ .id = LZMA_FILTER_LZMA2, .options = &opt_lzma },
+		{ .id = LZMA_VLI_UNKNOWN,  .options = NULL },
+	};
+
+	lzma_stream strm = LZMA_STREAM_INIT;
+	if (lzma_stream_encoder(&strm, filters, LZMA_CHECK_CRC64) != LZMA_OK)
+		die_msg("lzma_stream_encoder initialization failed");
+
+	const size_t out_chunk_size = 1u << 20;
+	uint8_t *out_chunk = malloc(out_chunk_size);
+	if (!out_chunk)
+		die_msg("out of memory");
+
+	byte_buf_t raw_buf, norm_buf, member_buf;
+	buf_init(&raw_buf);
+	buf_init(&norm_buf);
+	buf_init(&member_buf);
+
+	for (size_t g = 0; g < fl->count; ++g) {
+		member_buf.len = 0;
+		append_genome_ustar_member(fl->files[g], cfg->dir_prefix,
+				&raw_buf, &norm_buf, &member_buf);
+
+		strm.next_in = member_buf.data;
+		strm.avail_in = member_buf.len;
+		while (strm.avail_in > 0) {
+			strm.next_out = out_chunk;
+			strm.avail_out = out_chunk_size;
+			lzma_ret ret = lzma_code(&strm, LZMA_RUN);
+			if (ret != LZMA_OK)
+				die_msg("lzma_code(LZMA_RUN) failed");
+			size_t have = out_chunk_size - strm.avail_out;
+			if (have > 0)
+				write_all_fd(out_fd, out_chunk, have);
+		}
+	}
+
+	// Standard 1024-byte tar end-of-archive trailer + LZMA_FINISH
+	uint8_t trailer[1024] = {0};
+	strm.next_in = trailer;
+	strm.avail_in = sizeof(trailer);
+	while (true) {
+		strm.next_out = out_chunk;
+		strm.avail_out = out_chunk_size;
+		lzma_ret ret = lzma_code(&strm, LZMA_FINISH);
+		size_t have = out_chunk_size - strm.avail_out;
+		if (have > 0)
+			write_all_fd(out_fd, out_chunk, have);
+		if (ret == LZMA_STREAM_END)
+			break;
+		if (ret != LZMA_OK)
+			die_msg("lzma_code(LZMA_FINISH) failed");
+	}
+
+	lzma_end(&strm);
+	buf_free(&member_buf);
+	buf_free(&norm_buf);
+	buf_free(&raw_buf);
+	free(out_chunk);
+}
+
+// ============================================================================
+// Mode A (-T<N>, --mt-mode=stream): Single-block (Blocks: 1) continuous
+// 64 MiB sliding-dictionary parallel LZMA2 encoder using 0xA0-0xBF chunks.
+// ============================================================================
+typedef struct {
+	const uint8_t *batch_data;
+	size_t dict_offset;
+	size_t slice_offset;
+	size_t slice_len;
+	uint32_t preset;
+	gxz_domain_preset domain_preset;
+	bool is_first_global_slice;
+	uint8_t *comp_data;
+	size_t comp_len;
+} stream_slice_task_t;
+
+static void *
+encode_stream_slice_worker(void *arg)
+{
+	stream_slice_task_t *task = (stream_slice_task_t *)arg;
+
+	lzma_options_lzma opt_lzma;
+	init_lzma_options(&opt_lzma, task->preset, task->domain_preset);
+
+	if (!task->is_first_global_slice && task->slice_offset > task->dict_offset) {
+		opt_lzma.preset_dict = task->batch_data + task->dict_offset;
+		opt_lzma.preset_dict_size = (uint32_t)(task->slice_offset - task->dict_offset);
+	} else {
+		opt_lzma.preset_dict = NULL;
+		opt_lzma.preset_dict_size = 0;
+	}
+
+	const lzma_filter filters[2] = {
+		{ .id = LZMA_FILTER_LZMA2, .options = &opt_lzma },
+		{ .id = LZMA_VLI_UNKNOWN,  .options = NULL },
+	};
+
+	size_t out_cap = lzma_block_buffer_bound(task->slice_len) + 64;
+	uint8_t *out_buf = malloc(out_cap);
+	if (!out_buf)
+		die_msg("out of memory in slice worker");
+
+	lzma_stream strm = LZMA_STREAM_INIT;
+	if (lzma_raw_encoder(&strm, filters) != LZMA_OK)
+		die_msg("lzma_raw_encoder failed in slice worker");
+
+	strm.next_in = task->batch_data + task->slice_offset;
+	strm.avail_in = task->slice_len;
+	strm.next_out = out_buf;
+	strm.avail_out = out_cap;
+
+	while (true) {
+		lzma_ret ret = lzma_code(&strm, LZMA_FINISH);
+		if (ret == LZMA_STREAM_END)
+			break;
+		if (ret != LZMA_OK)
+			die_msg("lzma_code failed in slice worker");
+		if (strm.avail_out == 0)
+			die_msg("unexpected output overflow in slice worker");
+	}
+
+	task->comp_len = out_cap - strm.avail_out;
+	task->comp_data = out_buf;
+	lzma_end(&strm);
+	return NULL;
+}
+
+static bool
+slice_has_compressed_lzma_chunk(const uint8_t *buf, size_t len_no_eopm)
+{
+	size_t pos = 0;
+	while (pos < len_no_eopm) {
+		uint8_t ctrl = buf[pos];
+		if (ctrl == 0x00)
+			break;
+		if (ctrl >= 0x80)
+			return true;
+		if (ctrl == 0x01 || ctrl == 0x02) {
+			if (pos + 3 > len_no_eopm)
+				break;
+			size_t ulen = (((size_t)buf[pos + 1] << 8) | buf[pos + 2]) + 1u;
+			pos += 3 + ulen;
+		} else {
+			break;
+		}
+	}
+	return false;
+}
+
+static uint64_t
+estimate_total_input_bytes(const file_list_t *fl)
+{
+	uint64_t total = 1024;
+	for (size_t i = 0; i < fl->count; ++i) {
+		struct stat st;
+		if (stat(fl->files[i], &st) == 0 && st.st_size > 0) {
+			uint64_t sz = (uint64_t)st.st_size;
+			if (has_gz_suffix(fl->files[i]))
+				sz *= 4;
+			total += 512 + ((sz + 511u) & ~UINT64_C(511));
+		}
+	}
+	return total;
+}
+
+static void
+run_mt_stream(const file_list_t *fl, const gxz_config_t *cfg, int out_fd)
+{
+	const uint32_t nthreads = cfg->threads;
+	lzma_options_lzma opt_hdr;
+	init_lzma_options(&opt_hdr, cfg->preset, cfg->domain_preset);
+	const size_t dict_size = opt_hdr.dict_size;
+
+	lzma_filter filters[2] = {
+		{ .id = LZMA_FILTER_LZMA2, .options = &opt_hdr },
+		{ .id = LZMA_VLI_UNKNOWN,  .options = NULL },
+	};
+
+	// 1. Write .xz Stream Header (12 bytes)
+	lzma_stream_flags stream_flags = {
+		.version = 0,
+		.check = LZMA_CHECK_CRC64,
+	};
+	uint8_t stream_hdr[LZMA_STREAM_HEADER_SIZE];
+	if (lzma_stream_header_encode(&stream_flags, stream_hdr) != LZMA_OK)
+		die_msg("lzma_stream_header_encode failed");
+	write_all_fd(out_fd, stream_hdr, sizeof(stream_hdr));
+
+	// 2. Write single .xz Block Header
+	lzma_block block_opt;
+	memset(&block_opt, 0, sizeof(block_opt));
+	block_opt.version = 0;
+	block_opt.check = LZMA_CHECK_CRC64;
+	block_opt.compressed_size = LZMA_VLI_UNKNOWN;
+	block_opt.uncompressed_size = LZMA_VLI_UNKNOWN;
+	block_opt.filters = filters;
+	if (lzma_block_header_size(&block_opt) != LZMA_OK)
+		die_msg("lzma_block_header_size failed");
+
+	uint8_t block_hdr[LZMA_BLOCK_HEADER_SIZE_MAX];
+	if (lzma_block_header_encode(&block_opt, block_hdr) != LZMA_OK)
+		die_msg("lzma_block_header_encode failed");
+	write_all_fd(out_fd, block_hdr, block_opt.header_size);
+
+	// Determine target slice size (aligned to 512B boundaries)
+	uint64_t est_total = estimate_total_input_bytes(fl);
+	size_t target_slice = 16u << 20; // 16 MiB default slice
+	if (est_total / nthreads < target_slice) {
+		size_t s = (size_t)(est_total / nthreads);
+		s = (s + 511u) & ~(size_t)511u;
+		if (s < (512u << 10))
+			s = 512u << 10;
+		target_slice = s;
+	}
+
+	byte_buf_t history_buf, batch_buf, raw_buf, norm_buf, pending_buf;
+	buf_init(&history_buf);
+	buf_init(&batch_buf);
+	buf_init(&raw_buf);
+	buf_init(&norm_buf);
+	buf_init(&pending_buf);
+
+	size_t next_genome = 0;
+	bool trailer_appended = false;
+	bool is_first_global_slice = true;
+	bool have_props_emitted = false;
+
+	uint64_t crc64_val = 0;
+	uint64_t total_uncomp_bytes = 0;
+	uint64_t total_lzma2_bytes = 0;
+
+	stream_slice_task_t *tasks = calloc(nthreads, sizeof(*tasks));
+	pthread_t *tids = calloc(nthreads, sizeof(*tids));
+	if (!tasks || !tids)
+		die_msg("out of memory");
+
+	size_t pending_off = 0;
+
+	while (!trailer_appended || pending_off < pending_buf.len) {
+		batch_buf.len = 0;
+		if (history_buf.len > 0)
+			buf_append(&batch_buf, history_buf.data, history_buf.len);
+		const size_t hist_len = batch_buf.len;
+
+		uint32_t num_slices = 0;
+		for (uint32_t s = 0; s < nthreads; ++s) {
+			size_t slice_start = batch_buf.len;
+			size_t slice_bytes = 0;
+
+			// Drain any leftover bytes from a huge single genome first
+			if (pending_off < pending_buf.len) {
+				size_t rem_pending = pending_buf.len - pending_off;
+				size_t take = rem_pending;
+				if (fl->count < nthreads && take > target_slice)
+					take = target_slice & ~(size_t)511u;
+				buf_append(&batch_buf, pending_buf.data + pending_off, take);
+				pending_off += take;
+				slice_bytes += take;
+				if (pending_off == pending_buf.len) {
+					pending_off = 0;
+					pending_buf.len = 0;
+				}
+			}
+
+			while (slice_bytes < target_slice && next_genome < fl->count) {
+				pending_buf.len = 0;
+				pending_off = 0;
+				append_genome_ustar_member(fl->files[next_genome++],
+						cfg->dir_prefix, &raw_buf, &norm_buf,
+						&pending_buf);
+
+				if (fl->count < nthreads && pending_buf.len > target_slice * 2) {
+					size_t need = target_slice - slice_bytes;
+					need = (need + 511u) & ~(size_t)511u;
+					if (need > pending_buf.len)
+						need = pending_buf.len;
+					buf_append(&batch_buf, pending_buf.data, need);
+					pending_off = need;
+					slice_bytes += need;
+					break;
+				} else {
+					buf_append(&batch_buf, pending_buf.data, pending_buf.len);
+					slice_bytes += pending_buf.len;
+					pending_buf.len = 0;
+				}
+			}
+
+			if (next_genome == fl->count && pending_off == pending_buf.len
+					&& !trailer_appended) {
+				uint8_t trailer[1024] = {0};
+				buf_append(&batch_buf, trailer, sizeof(trailer));
+				slice_bytes += sizeof(trailer);
+				trailer_appended = true;
+			}
+
+			if (slice_bytes == 0)
+				break;
+
+			size_t d_off = slice_start > dict_size ? slice_start - dict_size : 0;
+			tasks[num_slices].batch_data = NULL;
+			tasks[num_slices].dict_offset = d_off;
+			tasks[num_slices].slice_offset = slice_start;
+			tasks[num_slices].slice_len = slice_bytes;
+			tasks[num_slices].preset = cfg->preset;
+			tasks[num_slices].domain_preset = cfg->domain_preset;
+			tasks[num_slices].is_first_global_slice = is_first_global_slice;
+			tasks[num_slices].comp_data = NULL;
+			tasks[num_slices].comp_len = 0;
+
+			is_first_global_slice = false;
+			++num_slices;
+
+			if (trailer_appended && pending_off == pending_buf.len)
+				break;
+		}
+
+		if (num_slices == 0)
+			break;
+
+		for (uint32_t s = 0; s < num_slices; ++s)
+			tasks[s].batch_data = batch_buf.data;
+
+		// Update CRC64 over all new uncompressed bytes in this batch
+		const size_t batch_new_bytes = batch_buf.len - hist_len;
+		crc64_val = lzma_crc64(batch_buf.data + hist_len,
+				batch_new_bytes, crc64_val);
+		total_uncomp_bytes += batch_new_bytes;
+
+		// Run (num_slices - 1) workers + current thread (strictly <= nthreads active)
+		for (uint32_t s = 1; s < num_slices; ++s) {
+			if (pthread_create(&tids[s], NULL,
+					encode_stream_slice_worker, &tasks[s]) != 0)
+				die_msg("pthread_create failed");
+		}
+		encode_stream_slice_worker(&tasks[0]);
+		for (uint32_t s = 1; s < num_slices; ++s)
+			pthread_join(tids[s], NULL);
+
+		const bool is_final_batch = trailer_appended
+				&& pending_off == pending_buf.len;
+
+		// Emit concatenated LZMA2 chunks for this batch
+		for (uint32_t s = 0; s < num_slices; ++s) {
+			uint8_t *cbuf = tasks[s].comp_data;
+			size_t clen = tasks[s].comp_len;
+			if (clen == 0 || cbuf[clen - 1] != 0x00)
+				die_msg("invalid LZMA2 slice termination");
+
+			const bool is_last_global_slice = is_final_batch
+					&& (s + 1 == num_slices);
+			size_t body_len = clen - 1; // exclude trailing 0x00 EOPM
+
+			if (!tasks[s].is_first_global_slice && have_props_emitted
+					&& body_len >= 6
+					&& cbuf[0] >= 0xC0 && cbuf[0] <= 0xDF) {
+				// Rewrite 6-byte [0xC0|hi5, u1, u0, c1, c0, props]
+				// into 5-byte state-reset-only [0xA0|hi5, u1, u0, c1, c0]
+				uint8_t hdr5[5];
+				hdr5[0] = (uint8_t)((cbuf[0] & 0x1Fu) | 0xA0u);
+				memcpy(hdr5 + 1, cbuf + 1, 4);
+				write_all_fd(out_fd, hdr5, 5);
+				size_t rest = (is_last_global_slice ? clen : body_len) - 6;
+				if (rest > 0)
+					write_all_fd(out_fd, cbuf + 6, rest);
+				total_lzma2_bytes += 5 + rest;
+			} else {
+				if (!have_props_emitted
+						&& slice_has_compressed_lzma_chunk(cbuf, body_len))
+					have_props_emitted = true;
+				size_t out_n = is_last_global_slice ? clen : body_len;
+				write_all_fd(out_fd, cbuf, out_n);
+				total_lzma2_bytes += out_n;
+			}
+
+			free(cbuf);
+			tasks[s].comp_data = NULL;
+		}
+
+		// Save trailing 64 MiB history for next batch
+		if (!is_final_batch) {
+			size_t keep = batch_buf.len > dict_size ? dict_size : batch_buf.len;
+			history_buf.len = 0;
+			buf_append(&history_buf, batch_buf.data + (batch_buf.len - keep), keep);
+		}
+	}
+
+	// 3. Write Block Padding (0..3 NUL bytes) + 8-byte little-endian CRC64
+	size_t pad_len = (4u - (size_t)(total_lzma2_bytes & 3u)) & 3u;
+	if (pad_len > 0) {
+		uint8_t zpad[4] = {0};
+		write_all_fd(out_fd, zpad, pad_len);
+	}
+	uint8_t crc_le[8];
+	for (int b = 0; b < 8; ++b)
+		crc_le[b] = (uint8_t)(crc64_val >> (8 * b));
+	write_all_fd(out_fd, crc_le, 8);
+
+	// 4. Write .xz Index (1 Block record -> Blocks: 1) + Stream Footer
+	block_opt.compressed_size = total_lzma2_bytes;
+	block_opt.uncompressed_size = total_uncomp_bytes;
+	lzma_vli unpadded_size = lzma_block_unpadded_size(&block_opt);
+	if (unpadded_size == 0)
+		die_msg("lzma_block_unpadded_size failed");
+
+	lzma_index *idx = lzma_index_init(NULL);
+	if (!idx)
+		die_msg("lzma_index_init failed");
+	if (lzma_index_append(idx, NULL, unpadded_size, total_uncomp_bytes) != LZMA_OK)
+		die_msg("lzma_index_append failed");
+
+	size_t idx_size = (size_t)lzma_index_size(idx);
+	uint8_t *idx_buf = malloc(idx_size + LZMA_STREAM_HEADER_SIZE);
+	if (!idx_buf)
+		die_msg("out of memory");
+	size_t idx_pos = 0;
+	if (lzma_index_buffer_encode(idx, idx_buf, &idx_pos, idx_size) != LZMA_OK
+			|| idx_pos != idx_size)
+		die_msg("lzma_index_buffer_encode failed");
+
+	stream_flags.backward_size = idx_size;
+	if (lzma_stream_footer_encode(&stream_flags, idx_buf + idx_size) != LZMA_OK)
+		die_msg("lzma_stream_footer_encode failed");
+	write_all_fd(out_fd, idx_buf, idx_size + LZMA_STREAM_HEADER_SIZE);
+
+	free(idx_buf);
+	lzma_index_end(idx, NULL);
+	free(tids);
+	free(tasks);
+	buf_free(&pending_buf);
+	buf_free(&norm_buf);
+	buf_free(&raw_buf);
+	buf_free(&batch_buf);
+	buf_free(&history_buf);
+}
+
+// ============================================================================
+// Mode B (-T<N> -B / --mt-mode=block): Genome-aligned equal-block parallel
+// ============================================================================
+typedef struct {
+	const file_list_t *fl;
+	const gxz_config_t *cfg;
+	size_t g_start;
+	size_t g_end;
+	bool append_trailer;
+	byte_buf_t comp_block;
+	lzma_vli unpadded_size;
+	lzma_vli uncompressed_size;
+} block_worker_task_t;
+
+static void *
+encode_genome_block_worker(void *arg)
+{
+	block_worker_task_t *task = (block_worker_task_t *)arg;
+
+	lzma_options_lzma opt_lzma;
+	init_lzma_options(&opt_lzma, task->cfg->preset, task->cfg->domain_preset);
+
+	lzma_filter filters[2] = {
+		{ .id = LZMA_FILTER_LZMA2, .options = &opt_lzma },
+		{ .id = LZMA_VLI_UNKNOWN,  .options = NULL },
+	};
+
+	lzma_block block_opt;
+	memset(&block_opt, 0, sizeof(block_opt));
+	block_opt.version = 0;
+	block_opt.check = LZMA_CHECK_CRC64;
+	block_opt.compressed_size = LZMA_VLI_UNKNOWN;
+	block_opt.uncompressed_size = LZMA_VLI_UNKNOWN;
+	block_opt.filters = filters;
+	if (lzma_block_header_size(&block_opt) != LZMA_OK)
+		die_msg("lzma_block_header_size failed in block worker");
+
+	buf_init(&task->comp_block);
+	buf_reserve(&task->comp_block, 1u << 20);
+
+	uint8_t bhdr[LZMA_BLOCK_HEADER_SIZE_MAX];
+	if (lzma_block_header_encode(&block_opt, bhdr) != LZMA_OK)
+		die_msg("lzma_block_header_encode failed in block worker");
+	buf_append(&task->comp_block, bhdr, block_opt.header_size);
+
+	lzma_stream strm = LZMA_STREAM_INIT;
+	if (lzma_block_encoder(&strm, &block_opt) != LZMA_OK)
+		die_msg("lzma_block_encoder failed in block worker");
+
+	const size_t out_chunk_size = 256u << 10;
+	uint8_t *out_chunk = malloc(out_chunk_size);
+	if (!out_chunk)
+		die_msg("out of memory");
+
+	byte_buf_t raw_buf, norm_buf, member_buf;
+	buf_init(&raw_buf);
+	buf_init(&norm_buf);
+	buf_init(&member_buf);
+
+	for (size_t g = task->g_start; g < task->g_end; ++g) {
+		member_buf.len = 0;
+		append_genome_ustar_member(task->fl->files[g],
+				task->cfg->dir_prefix,
+				&raw_buf, &norm_buf, &member_buf);
+
+		strm.next_in = member_buf.data;
+		strm.avail_in = member_buf.len;
+		while (strm.avail_in > 0) {
+			strm.next_out = out_chunk;
+			strm.avail_out = out_chunk_size;
+			if (lzma_code(&strm, LZMA_RUN) != LZMA_OK)
+				die_msg("lzma_code(LZMA_RUN) failed in block worker");
+			size_t have = out_chunk_size - strm.avail_out;
+			if (have > 0)
+				buf_append(&task->comp_block, out_chunk, have);
+		}
+	}
+
+	uint8_t trailer[1024] = {0};
+	strm.next_in = trailer;
+	strm.avail_in = task->append_trailer ? sizeof(trailer) : 0;
+	while (true) {
+		strm.next_out = out_chunk;
+		strm.avail_out = out_chunk_size;
+		lzma_ret ret = lzma_code(&strm, LZMA_FINISH);
+		size_t have = out_chunk_size - strm.avail_out;
+		if (have > 0)
+			buf_append(&task->comp_block, out_chunk, have);
+		if (ret == LZMA_STREAM_END)
+			break;
+		if (ret != LZMA_OK)
+			die_msg("lzma_code(LZMA_FINISH) failed in block worker");
+	}
+
+	task->unpadded_size = lzma_block_unpadded_size(&block_opt);
+	task->uncompressed_size = block_opt.uncompressed_size;
+
+	lzma_end(&strm);
+	buf_free(&member_buf);
+	buf_free(&norm_buf);
+	buf_free(&raw_buf);
+	free(out_chunk);
+	return NULL;
+}
+
+static void
+run_mt_block(const file_list_t *fl, const gxz_config_t *cfg, int out_fd)
+{
+	if (fl->count <= 1 || cfg->threads <= 1) {
+		run_single_threaded(fl, cfg, out_fd);
+		return;
+	}
+
+	uint32_t nblocks = cfg->threads;
+	if ((size_t)nblocks > fl->count)
+		nblocks = (uint32_t)fl->count;
+
+	// Partition genomes into nblocks contiguous size-balanced ranges
+	uint64_t *weights = calloc(fl->count, sizeof(uint64_t));
+	if (!weights)
+		die_msg("out of memory");
+
+	uint64_t total_weight = 0;
+	for (size_t i = 0; i < fl->count; ++i) {
+		struct stat st;
+		uint64_t w = 4096;
+		if (stat(fl->files[i], &st) == 0 && st.st_size > 0) {
+			w = (uint64_t)st.st_size;
+			if (has_gz_suffix(fl->files[i]))
+				w *= 4;
+		}
+		weights[i] = w;
+		total_weight += w;
+	}
+
+	block_worker_task_t *tasks = calloc(nblocks, sizeof(*tasks));
+	pthread_t *tids = calloc(nblocks, sizeof(*tids));
+	if (!tasks || !tids)
+		die_msg("out of memory");
+
+	size_t cur_g = 0;
+	uint64_t rem_weight = total_weight;
+	for (uint32_t b = 0; b < nblocks; ++b) {
+		uint32_t rem_blocks = nblocks - b;
+		size_t g_start = cur_g;
+		size_t g_end = cur_g;
+
+		if (b + 1 == nblocks) {
+			g_end = fl->count;
+		} else {
+			uint64_t target = rem_weight / rem_blocks;
+			uint64_t acc = 0;
+			// Guarantee at least 1 genome per remaining block
+			size_t max_end = fl->count - (rem_blocks - 1);
+			while (g_end < max_end) {
+				uint64_t next_w = weights[g_end];
+				if (g_end > g_start && acc + next_w > target
+						&& (acc + next_w - target) > (target - acc))
+					break;
+				acc += next_w;
+				++g_end;
+				if (acc >= target)
+					break;
+			}
+			rem_weight -= acc;
+		}
+
+		tasks[b].fl = fl;
+		tasks[b].cfg = cfg;
+		tasks[b].g_start = g_start;
+		tasks[b].g_end = g_end;
+		tasks[b].append_trailer = (b + 1 == nblocks);
+		cur_g = g_end;
+	}
+	free(weights);
+
+	// Run (nblocks - 1) pthreads + current thread (strictly <= nthreads active)
+	for (uint32_t b = 1; b < nblocks; ++b) {
+		if (pthread_create(&tids[b], NULL,
+				encode_genome_block_worker, &tasks[b]) != 0)
+			die_msg("pthread_create failed");
+	}
+	encode_genome_block_worker(&tasks[0]);
+	for (uint32_t b = 1; b < nblocks; ++b)
+		pthread_join(tids[b], NULL);
+
+	// Assemble .xz Stream: Stream Header + Blocks[0..nblocks-1] + Index + Footer
+	lzma_stream_flags stream_flags = {
+		.version = 0,
+		.check = LZMA_CHECK_CRC64,
+	};
+	uint8_t stream_hdr[LZMA_STREAM_HEADER_SIZE];
+	if (lzma_stream_header_encode(&stream_flags, stream_hdr) != LZMA_OK)
+		die_msg("lzma_stream_header_encode failed");
+	write_all_fd(out_fd, stream_hdr, sizeof(stream_hdr));
+
+	lzma_index *idx = lzma_index_init(NULL);
+	if (!idx)
+		die_msg("lzma_index_init failed");
+
+	for (uint32_t b = 0; b < nblocks; ++b) {
+		write_all_fd(out_fd, tasks[b].comp_block.data, tasks[b].comp_block.len);
+		if (lzma_index_append(idx, NULL, tasks[b].unpadded_size,
+				tasks[b].uncompressed_size) != LZMA_OK)
+			die_msg("lzma_index_append failed");
+		buf_free(&tasks[b].comp_block);
+	}
+
+	size_t idx_size = (size_t)lzma_index_size(idx);
+	uint8_t *idx_buf = malloc(idx_size + LZMA_STREAM_HEADER_SIZE);
+	if (!idx_buf)
+		die_msg("out of memory");
+	size_t idx_pos = 0;
+	if (lzma_index_buffer_encode(idx, idx_buf, &idx_pos, idx_size) != LZMA_OK
+			|| idx_pos != idx_size)
+		die_msg("lzma_index_buffer_encode failed");
+
+	stream_flags.backward_size = idx_size;
+	if (lzma_stream_footer_encode(&stream_flags, idx_buf + idx_size) != LZMA_OK)
+		die_msg("lzma_stream_footer_encode failed");
+	write_all_fd(out_fd, idx_buf, idx_size + LZMA_STREAM_HEADER_SIZE);
+
+	free(idx_buf);
+	lzma_index_end(idx, NULL);
+	free(tids);
+	free(tasks);
+}
+
+static void
+print_usage(FILE *out)
+{
+	fprintf(out,
+		"Usage:\n"
+		"  gxz [options] <genome_list.txt> <output.tar.xz>\n"
+		"  gxz [options] -i <genome.fa> <output.tar.xz>\n"
+		"  gxz [options] -o <output.tar.xz> <g1.fa> [g2.fa ...]\n"
+		"\n"
+		"Options:\n"
+		"  -T, --threads=<N>     Number of threads (default: 1; 0 = auto)\n"
+		"  -d, --dir=<DIR>       Directory prefix inside .tar archive (alias: --prefix)\n"
+		"  -B                    Genome-aligned equal-block parallel mode (--mt-mode=block)\n"
+		"      --mt-mode=<MODE>  Parallel mode: 'stream' (default) or 'block'\n"
+		"      --small           Domain Pareto preset prioritizing tightest size (64 MiB dict)\n"
+		"      --fast            Domain Pareto preset prioritizing maximum speed (64 MiB dict)\n"
+		"  -i, --input=<FILE>    Direct input genome FASTA (.fa/.fa.gz, repeatable)\n"
+		"  -l, --list=<LIST>     Input file-of-filenames list\n"
+		"  -o, --output=<FILE>   Output .tar.xz path ('-' for stdout)\n"
+		"  -0 .. -9              Compression preset (default: -9)\n"
+		"  -e, --extreme         Enable extreme preset flag\n"
+		"  -h, --help            Show this help message\n"
+		"  -V, --version         Show version\n");
+}
+
+static char *
+normalize_dir_prefix(const char *raw)
+{
+	if (!raw)
+		return strdup("");
+	while (*raw == '/')
+		++raw;
+	size_t len = strlen(raw);
+	while (len > 0 && raw[len - 1] == '/')
+		--len;
+	char *res = malloc(len + 1);
+	if (!res)
+		die_msg("out of memory");
+	memcpy(res, raw, len);
+	res[len] = '\0';
+	return res;
+}
+
+static uint32_t
+parse_threads_arg(const char *s)
+{
+	char *end = NULL;
+	unsigned long v = strtoul(s, &end, 10);
+	if (!s[0] || (end && *end != '\0') || v > 4096)
+		die_msg("invalid thread count for -T/--threads");
+	if (v == 0) {
+		uint32_t hw = lzma_cputhreads();
+		return hw > 0 ? hw : 1;
+	}
+	return (uint32_t)v;
+}
+
+static gxz_mt_mode
+parse_mt_mode(const char *s)
+{
+	if (strcmp(s, "stream") == 0)
+		return MT_MODE_STREAM;
+	if (strcmp(s, "block") == 0)
+		return MT_MODE_BLOCK;
+	die_msg("invalid --mt-mode (expected 'stream' or 'block')");
+	return MT_MODE_STREAM;
+}
+
+int
+main(int argc, char **argv)
+{
+	gxz_config_t cfg = {
+		.dir_prefix = "",
+		.out_path = NULL,
+		.threads = 1,
+		.preset = 9,
+		.mt_mode = MT_MODE_STREAM,
+	};
+	bool extreme = false;
+	char *dir_owned = NULL;
+	const char *explicit_list = NULL;
+	file_list_t direct_files = {0};
+	file_list_t pos_args = {0};
+
+	bool stop_opts = false;
+	for (int i = 1; i < argc; ++i) {
+		const char *a = argv[i];
+		if (!stop_opts && strcmp(a, "--") == 0) {
+			stop_opts = true;
+			continue;
+		}
+		if (stop_opts || a[0] != '-' || strcmp(a, "-") == 0) {
+			file_list_push(&pos_args, a);
+			continue;
+		}
+
+		if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+			print_usage(stdout);
+			return EXIT_SUCCESS;
+		}
+		if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) {
+			printf("gxz (XZ Utils %s)\n", lzma_version_string());
+			return EXIT_SUCCESS;
+		}
+		if (strcmp(a, "-B") == 0) {
+			cfg.mt_mode = MT_MODE_BLOCK;
+			continue;
+		}
+		if (strcmp(a, "--small") == 0) {
+			cfg.domain_preset = DOMAIN_PRESET_SMALL;
+			continue;
+		}
+		if (strcmp(a, "--fast") == 0) {
+			cfg.domain_preset = DOMAIN_PRESET_FAST;
+			continue;
+		}
+		if (strcmp(a, "-e") == 0 || strcmp(a, "--extreme") == 0) {
+			extreme = true;
+			continue;
+		}
+		if (a[1] >= '0' && a[1] <= '9' && a[2] == '\0') {
+			cfg.preset = (uint32_t)(a[1] - '0');
+			continue;
+		}
+		if (strncmp(a, "-T", 2) == 0) {
+			const char *val = a[2] ? a + 2 : (++i < argc ? argv[i] : NULL);
+			if (!val)
+				die_msg("missing argument for -T");
+			cfg.threads = parse_threads_arg(val);
+			continue;
+		}
+		if (strncmp(a, "--threads=", 10) == 0) {
+			cfg.threads = parse_threads_arg(a + 10);
+			continue;
+		}
+		if (strcmp(a, "--threads") == 0) {
+			if (++i >= argc)
+				die_msg("missing argument for --threads");
+			cfg.threads = parse_threads_arg(argv[i]);
+			continue;
+		}
+		if (strncmp(a, "-d", 2) == 0 && strcmp(a, "--dir") != 0) {
+			const char *val = a[2] ? a + 2 : (++i < argc ? argv[i] : NULL);
+			if (!val)
+				die_msg("missing argument for -d");
+			free(dir_owned);
+			dir_owned = normalize_dir_prefix(val);
+			continue;
+		}
+		if (strncmp(a, "--dir=", 6) == 0) {
+			free(dir_owned);
+			dir_owned = normalize_dir_prefix(a + 6);
+			continue;
+		}
+		if (strcmp(a, "--dir") == 0 || strcmp(a, "--prefix") == 0) {
+			if (++i >= argc)
+				die_msg("missing argument for --dir/--prefix");
+			free(dir_owned);
+			dir_owned = normalize_dir_prefix(argv[i]);
+			continue;
+		}
+		if (strncmp(a, "--prefix=", 9) == 0) {
+			free(dir_owned);
+			dir_owned = normalize_dir_prefix(a + 9);
+			continue;
+		}
+		if (strncmp(a, "--mt-mode=", 10) == 0) {
+			cfg.mt_mode = parse_mt_mode(a + 10);
+			continue;
+		}
+		if (strcmp(a, "--mt-mode") == 0) {
+			if (++i >= argc)
+				die_msg("missing argument for --mt-mode");
+			cfg.mt_mode = parse_mt_mode(argv[i]);
+			continue;
+		}
+		if (strncmp(a, "-i", 2) == 0 && strcmp(a, "--input") != 0) {
+			const char *val = a[2] ? a + 2 : (++i < argc ? argv[i] : NULL);
+			if (!val)
+				die_msg("missing argument for -i");
+			file_list_push(&direct_files, val);
+			continue;
+		}
+		if (strncmp(a, "--input=", 8) == 0) {
+			file_list_push(&direct_files, a + 8);
+			continue;
+		}
+		if (strcmp(a, "--input") == 0) {
+			if (++i >= argc)
+				die_msg("missing argument for --input");
+			file_list_push(&direct_files, argv[i]);
+			continue;
+		}
+		if (strncmp(a, "-l", 2) == 0 && strcmp(a, "--list") != 0) {
+			const char *val = a[2] ? a + 2 : (++i < argc ? argv[i] : NULL);
+			if (!val)
+				die_msg("missing argument for -l");
+			explicit_list = val;
+			continue;
+		}
+		if (strncmp(a, "--list=", 7) == 0) {
+			explicit_list = a + 7;
+			continue;
+		}
+		if (strcmp(a, "--list") == 0) {
+			if (++i >= argc)
+				die_msg("missing argument for --list");
+			explicit_list = argv[i];
+			continue;
+		}
+		if (strncmp(a, "-o", 2) == 0 && strcmp(a, "--output") != 0) {
+			const char *val = a[2] ? a + 2 : (++i < argc ? argv[i] : NULL);
+			if (!val)
+				die_msg("missing argument for -o");
+			cfg.out_path = val;
+			continue;
+		}
+		if (strncmp(a, "--output=", 9) == 0) {
+			cfg.out_path = a + 9;
+			continue;
+		}
+		if (strcmp(a, "--output") == 0) {
+			if (++i >= argc)
+				die_msg("missing argument for --output");
+			cfg.out_path = argv[i];
+			continue;
+		}
+
+		fprintf(stderr, "gxz: unknown option '%s'\n", a);
+		print_usage(stderr);
+		return EXIT_FAILURE;
+	}
+
+	if (extreme)
+		cfg.preset |= LZMA_PRESET_EXTREME;
+	if (dir_owned)
+		cfg.dir_prefix = dir_owned;
+
+	file_list_t genomes = {0};
+	if (explicit_list)
+		read_fofn_list(&genomes, explicit_list);
+	for (size_t i = 0; i < direct_files.count; ++i)
+		file_list_push(&genomes, direct_files.files[i]);
+
+	if (cfg.out_path != NULL) {
+		// -o <output.tar.xz> was given: positional args are direct genome files
+		for (size_t i = 0; i < pos_args.count; ++i)
+			file_list_push(&genomes, pos_args.files[i]);
+	} else {
+		if (direct_files.count > 0 || explicit_list != NULL) {
+			if (pos_args.count != 1) {
+				print_usage(stderr);
+				die_msg("expected <output.tar.xz> positional argument");
+			}
+			cfg.out_path = pos_args.files[0];
+		} else {
+			if (pos_args.count != 2) {
+				print_usage(stderr);
+				die_msg("expected <genome_list.txt> <output.tar.xz>");
+			}
+			read_fofn_list(&genomes, pos_args.files[0]);
+			cfg.out_path = pos_args.files[1];
+		}
+	}
+
+	int out_fd = STDOUT_FILENO;
+	bool close_out = false;
+	if (strcmp(cfg.out_path, "-") != 0) {
+		out_fd = open(cfg.out_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+		if (out_fd < 0)
+			die_errno("cannot open output archive", cfg.out_path);
+		close_out = true;
+	}
+
+	if (cfg.threads <= 1) {
+		run_single_threaded(&genomes, &cfg, out_fd);
+	} else if (cfg.mt_mode == MT_MODE_BLOCK) {
+		run_mt_block(&genomes, &cfg, out_fd);
+	} else {
+		run_mt_stream(&genomes, &cfg, out_fd);
+	}
+
+	if (close_out && close(out_fd) != 0)
+		die_errno("close failed", cfg.out_path);
+
+	file_list_free(&genomes);
+	file_list_free(&direct_files);
+	file_list_free(&pos_args);
+	free(dir_owned);
+	return EXIT_SUCCESS;
+}

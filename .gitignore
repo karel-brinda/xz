@@ -111,3 +111,6 @@ coverage
 /*.gmo
 
 /.vscode/
+/build/
+/build-*/
+.DS_Store
