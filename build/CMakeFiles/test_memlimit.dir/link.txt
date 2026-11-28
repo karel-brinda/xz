@@ -1,1 +1,0 @@
-/usr/bin/cc -O3 -DNDEBUG -Wl,-search_paths_first -Wl,-headerpad_max_install_names CMakeFiles/test_memlimit.dir/tests/test_memlimit.c.o -o test_memlimit  liblzma.a

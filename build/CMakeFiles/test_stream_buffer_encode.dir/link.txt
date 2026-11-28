@@ -1,1 +1,0 @@
-/usr/bin/cc -O3 -DNDEBUG -Wl,-search_paths_first -Wl,-headerpad_max_install_names CMakeFiles/test_stream_buffer_encode.dir/tests/test_stream_buffer_encode.c.o -o test_stream_buffer_encode  liblzma.a
