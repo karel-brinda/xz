@@ -283,7 +283,7 @@ lz_encoder_prepare(lzma_mf *mf, const lzma_allocator *allocator,
 #endif
 #ifdef HAVE_MF_BT4
 	case LZMA_MF_BT4:
-		if (lz_options->dict_size >= (UINT32_C(1) << 22)) {
+		if (lz_options->dict_size >= (UINT32_C(1) << 23)) {
 			mf->use_dna_mf = true;
 			uint8_t new_profile;
 			if (lz_options->depth == 512 || lz_options->nice_len >= 128)

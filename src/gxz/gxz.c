@@ -929,11 +929,13 @@ encode_mode_a_stream(const genome_entry *genomes, size_t num_genomes,
 	mode_a_slice_job *sjobs = calloc(threads, sizeof(mode_a_slice_job));
 
 	lzma_dna_slice_ht *ring_hts[LZMA_DNA_MAX_PREV_SLICES];
+	uint64_t ring_end_off[LZMA_DNA_MAX_PREV_SLICES];
 	uint32_t ring_count = 0;
 	lzma_dna_slice_ht *wave_hts[GXZ_MAX_THREADS];
 	lzma_dna_slice_ht *free_hts[GXZ_MAX_THREADS + LZMA_DNA_MAX_PREV_SLICES];
 	uint32_t free_count = 0;
 	memset(ring_hts, 0, sizeof(ring_hts));
+	memset(ring_end_off, 0, sizeof(ring_end_off));
 	memset(wave_hts, 0, sizeof(wave_hts));
 	memset(free_hts, 0, sizeof(free_hts));
 
@@ -1092,23 +1094,33 @@ encode_mode_a_stream(const genome_entry *genomes, size_t num_genomes,
 		}
 
 		// Phase 2: Parallel LZMA2 slice encoding against unbroken 64 MiB history!
+		// Attach only preceding slice tables whose end offset is within dict_size
+		// of slice_start (pruning fully-expired 5th slice on 16 MiB waves!).
 		for (uint32_t t = 0; t < nslices; ++t) {
+			const uint64_t sl_abs = total_uncomp + s_rel[t];
 			uint32_t np = 0;
 			for (int32_t k = (int32_t)t - 1;
 					k >= 0 && np < LZMA_DNA_MAX_PREV_SLICES;
-					--k)
+					--k) {
+				const uint64_t prev_end = total_uncomp + s_rel[k + 1];
+				if (sl_abs >= prev_end + dict_size)
+					break;
 				sjobs[t].prev_hts[np++] = wave_hts[k];
+			}
 			for (uint32_t r = 0;
 					r < ring_count && np < LZMA_DNA_MAX_PREV_SLICES;
-					++r)
+					++r) {
+				if (sl_abs >= ring_end_off[r] + dict_size)
+					break;
 				sjobs[t].prev_hts[np++] = ring_hts[r];
+			}
 			sjobs[t].num_prev = np;
 
 			sjobs[t].win = win;
 			sjobs[t].slice_start = hist_len + s_rel[t];
 			sjobs[t].slice_len = s_rel[t + 1] - s_rel[t];
 			sjobs[t].win_pos_base = win_pos_base;
-			sjobs[t].abs_offset = total_uncomp + s_rel[t];
+			sjobs[t].abs_offset = sl_abs;
 			sjobs[t].is_first_slice = (total_uncomp == 0 && t == 0);
 			sjobs[t].ok = false;
 		}
@@ -1155,13 +1167,16 @@ encode_mode_a_stream(const genome_entry *genomes, size_t num_genomes,
 		// Phase 4: O(1) slice-ring pointer rotation.
 		if (!eof) {
 			lzma_dna_slice_ht *new_ring[LZMA_DNA_MAX_PREV_SLICES];
+			uint64_t new_end_off[LZMA_DNA_MAX_PREV_SLICES];
 			uint32_t new_count = 0;
 
 			uint32_t keep_wave = build_count < LZMA_DNA_MAX_PREV_SLICES
 					? build_count : LZMA_DNA_MAX_PREV_SLICES;
 			for (uint32_t k = 0; k < keep_wave; ++k) {
 				uint32_t idx_w = build_count - 1U - k;
-				new_ring[new_count++] = wave_hts[idx_w];
+				new_ring[new_count] = wave_hts[idx_w];
+				new_end_off[new_count] = total_uncomp + s_rel[idx_w + 1];
+				++new_count;
 				wave_hts[idx_w] = NULL;
 			}
 			for (uint32_t t = 0; t < build_count - keep_wave; ++t) {
@@ -1169,13 +1184,18 @@ encode_mode_a_stream(const genome_entry *genomes, size_t num_genomes,
 				wave_hts[t] = NULL;
 			}
 			for (uint32_t r = 0; r < ring_count; ++r) {
-				if (new_count < LZMA_DNA_MAX_PREV_SLICES)
-					new_ring[new_count++] = ring_hts[r];
-				else
+				if (new_count < LZMA_DNA_MAX_PREV_SLICES) {
+					new_ring[new_count] = ring_hts[r];
+					new_end_off[new_count] = ring_end_off[r];
+					++new_count;
+				} else {
 					free_hts[free_count++] = ring_hts[r];
+				}
 			}
-			for (uint32_t r = 0; r < new_count; ++r)
+			for (uint32_t r = 0; r < new_count; ++r) {
 				ring_hts[r] = new_ring[r];
+				ring_end_off[r] = new_end_off[r];
+			}
 			ring_count = new_count;
 		} else {
 			for (uint32_t t = 0; t < build_count; ++t) {
