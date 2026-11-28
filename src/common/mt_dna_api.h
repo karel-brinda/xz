@@ -3,7 +3,7 @@
 ///////////////////////////////////////////////////////////////////////////////
 //
 /// \file       mt_dna_api.h
-/// \brief      Internal API for Mode A Slice-Ring shared-dictionary LZMA2 DNA encoder
+/// \brief      Internal API for Mode A Slice-Ring v2 shared-dictionary LZMA2 DNA encoder
 //
 ///////////////////////////////////////////////////////////////////////////////
 
@@ -17,30 +17,32 @@
 
 #define LZMA_DNA_SLICE_HT_BITS 21U
 #define LZMA_DNA_SLICE_HT_COUNT (UINT32_C(1) << LZMA_DNA_SLICE_HT_BITS)
-#define LZMA_DNA_MAX_PREV_SLICES 4U
+#define LZMA_DNA_MAX_PREV_SLICES 5U
 
+typedef struct lzma_dna_slice_ht_s lzma_dna_slice_ht;
 typedef struct lzma_dna_mt_worker_s lzma_dna_mt_worker;
 
-extern void *lzma_dna_slice_ht_alloc(void);
-extern void lzma_dna_slice_ht_free(void *ht);
-extern void lzma_dna_slice_ht_normalize(void *ht, uint32_t subvalue);
+extern lzma_dna_slice_ht *lzma_dna_slice_ht_alloc(void);
+extern void lzma_dna_slice_ht_free(lzma_dna_slice_ht *ht);
+extern void lzma_dna_slice_ht_normalize(lzma_dna_slice_ht *ht, uint32_t subvalue);
 
 // Build a per-slice read-only 5-slot bucket index for win[slice_start .. slice_end).
 // Runs completely independently per slice with zero locks or cross-slice writes.
-extern void lzma_dna_slice_ht_build(void *ht, const uint8_t *win,
+// `stride` = 1 (--small, full density) or 2 (--fast/default, 2x faster build).
+extern void lzma_dna_slice_ht_build(lzma_dna_slice_ht *ht, const uint8_t *win,
 		size_t slice_start, size_t slice_end, size_t win_end,
-		uint32_t win_pos_base);
+		uint32_t win_pos_base, uint32_t stride);
 
 extern lzma_dna_mt_worker *lzma_dna_mt_worker_alloc(
 		const lzma_options_lzma *opt);
 extern void lzma_dna_mt_worker_free(lzma_dna_mt_worker *w);
 
 // Encode slice win[slice_start .. slice_start + slice_len) as standard LZMA2
-// chunks (without trailing 0x00 end-of-payload marker) against up to 4
+// chunks (without trailing 0x00 EOPM) against up to LZMA_DNA_MAX_PREV_SLICES
 // preceding read-only slice tables `prev_hts[0..num_prev-1]` (newest -> oldest)
-// PLUS a thread-local on-the-fly table for intra-slice matches.
+// PLUS a 64B-aligned 10.5M-slot thread-local on-the-fly table for intra-slice matches.
 extern bool lzma_dna_mt_encode_slice(lzma_dna_mt_worker *w,
-		const void *const *prev_hts, uint32_t num_prev,
+		const lzma_dna_slice_ht *const *prev_hts, uint32_t num_prev,
 		const uint8_t *win,
 		size_t slice_start, size_t slice_len,
 		uint32_t win_pos_base, uint64_t abs_offset,

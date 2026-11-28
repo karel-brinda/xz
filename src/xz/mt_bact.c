@@ -773,16 +773,17 @@ mt_bact_encode_block(file_pair *pair, const lzma_filter *filters,
 
 
 // ===========================================================================
-// Mode A: Continuous-dictionary / ratio-preserving parallel LZMA2 Slice-Ring
+// Mode A: Continuous-dictionary / ratio-preserving parallel LZMA2 Slice-Ring v2
 // ===========================================================================
 
 typedef struct {
-	void *ht;
+	lzma_dna_slice_ht *ht;
 	const uint8_t *win;
 	size_t slice_start;
 	size_t slice_end;
 	size_t win_end;
 	uint32_t win_pos_base;
+	uint32_t stride;
 	uint32_t subvalue;
 } mode_a_build_job;
 
@@ -801,14 +802,14 @@ mode_a_build_worker(void *arg)
 {
 	mode_a_build_job *j = arg;
 	lzma_dna_slice_ht_build(j->ht, j->win, j->slice_start, j->slice_end,
-			j->win_end, j->win_pos_base);
+			j->win_end, j->win_pos_base, j->stride);
 	return NULL;
 }
 
 
 typedef struct {
 	lzma_dna_mt_worker *worker;
-	const void *prev_hts[LZMA_DNA_MAX_PREV_SLICES];
+	const lzma_dna_slice_ht *prev_hts[LZMA_DNA_MAX_PREV_SLICES];
 	uint32_t num_prev;
 	const uint8_t *win;
 	size_t slice_start;
@@ -930,7 +931,6 @@ mt_bact_encode_stream(file_pair *pair, const lzma_filter *filters,
 	uint64_t total_size = 0;
 	if (is_reg) {
 		total_size = (uint64_t)(st.st_size - cur_off);
-		// Small files (< 8 MiB): run single-threaded (Blocks: 1, zero startup cost).
 		if (total_size < (UINT64_C(8) << 20)) {
 			*fallback_single = true;
 			return false;
@@ -941,12 +941,13 @@ mt_bact_encode_stream(file_pair *pair, const lzma_filter *filters,
 		threads = 64;
 
 	const size_t dict_size = lopt->dict_size;
-	// Target 16 MiB per slice so 4 preceding slice tables cover the full 64 MiB dict.
 	size_t wave_cap = (size_t)threads * (16U << 20);
 	if (wave_cap > (128U << 20))
 		wave_cap = 128U << 20;
 	if (is_reg && total_size <= wave_cap)
 		wave_cap = (size_t)total_size;
+
+	const uint32_t build_stride = 1U;
 
 	uint8_t *win = malloc(dict_size + wave_cap + 128);
 	lzma_dna_mt_check *chk = lzma_dna_mt_check_alloc(check);
@@ -954,10 +955,10 @@ mt_bact_encode_stream(file_pair *pair, const lzma_filter *filters,
 	mode_a_build_job *bjobs = calloc(threads, sizeof(mode_a_build_job));
 	mode_a_slice_job *sjobs = calloc(threads, sizeof(mode_a_slice_job));
 
-	void *ring_hts[LZMA_DNA_MAX_PREV_SLICES];
+	lzma_dna_slice_ht *ring_hts[LZMA_DNA_MAX_PREV_SLICES];
 	uint32_t ring_count = 0;
-	void *wave_hts[64];
-	void *free_hts[64 + LZMA_DNA_MAX_PREV_SLICES];
+	lzma_dna_slice_ht *wave_hts[64];
+	lzma_dna_slice_ht *free_hts[64 + LZMA_DNA_MAX_PREV_SLICES];
 	uint32_t free_count = 0;
 	memset(ring_hts, 0, sizeof(ring_hts));
 	memset(wave_hts, 0, sizeof(wave_hts));
@@ -991,7 +992,6 @@ mt_bact_encode_stream(file_pair *pair, const lzma_filter *filters,
 		return false;
 	}
 
-	// Prepare single-block .xz headers (compressed/uncompressed sizes unknown).
 	lzma_filter bfilters[2];
 	lzma_options_lzma bopt = *lopt;
 	bfilters[0].id = LZMA_FILTER_LZMA2;
@@ -1032,10 +1032,8 @@ mt_bact_encode_stream(file_pair *pair, const lzma_filter *filters,
 		if (wave_len == 0)
 			break;
 
-		// Zero tail padding past end of wave for lzma_memcmplen safety.
 		memset(win + hist_len + wave_len, 0, 128);
 
-		// Write Stream Header + single Block Header on first non-empty wave.
 		if (!stream_hdr_written) {
 			if (write_xz_stream_header(pair, check)) {
 				ok = false;
@@ -1051,10 +1049,8 @@ mt_bact_encode_stream(file_pair *pair, const lzma_filter *filters,
 			block_hdr_written = true;
 		}
 
-		// Update integrity check over wave input bytes.
 		lzma_dna_mt_check_update(chk, win + hist_len, wave_len);
 
-		// Normalize retained ring tables before uint32 positions approach UINT32_MAX.
 		if ((uint64_t)wave_pos_base + wave_len + 64 >= UINT32_MAX) {
 			const uint32_t sub = wave_pos_base
 					- ((uint32_t)dict_size + 1U);
@@ -1077,14 +1073,10 @@ mt_bact_encode_stream(file_pair *pair, const lzma_filter *filters,
 		if (nslices < 1)
 			nslices = 1;
 
-		// Compute slice boundaries.
 		size_t s_rel[65];
 		for (uint32_t t = 0; t <= nslices; ++t)
 			s_rel[t] = (wave_len * t) / nslices;
 
-		// Phase 1: Build per-slice read-only 5-slot bucket tables in parallel
-		// (zero locks, zero sharding). On the final wave, the last slice's table
-		// is never read by any subsequent slice, so skip building it.
 		const uint32_t build_count = eof ? (nslices - 1U) : nslices;
 		for (uint32_t t = 0; t < build_count; ++t) {
 			if (free_count > 0) {
@@ -1102,6 +1094,7 @@ mt_bact_encode_stream(file_pair *pair, const lzma_filter *filters,
 			bjobs[t].slice_end = hist_len + s_rel[t + 1];
 			bjobs[t].win_end = hist_len + wave_len;
 			bjobs[t].win_pos_base = win_pos_base;
+			bjobs[t].stride = build_stride;
 		}
 		if (!ok) {
 			for (uint32_t t = 0; t < build_count; ++t) {
@@ -1117,10 +1110,6 @@ mt_bact_encode_stream(file_pair *pair, const lzma_filter *filters,
 					sizeof(mode_a_build_job), build_count);
 		}
 
-		// Phase 2: Parallel LZMA2 slice encoding against unbroken 64 MiB history!
-		// Each slice `t` reads its own thread-local intra-slice table + up to
-		// LZMA_DNA_MAX_PREV_SLICES immediately preceding read-only slice tables
-		// (newest -> oldest), guaranteeing zero eviction from future slices.
 		for (uint32_t t = 0; t < nslices; ++t) {
 			uint32_t np = 0;
 			for (int32_t k = (int32_t)t - 1;
@@ -1144,7 +1133,6 @@ mt_bact_encode_stream(file_pair *pair, const lzma_filter *filters,
 		run_parallel_jobs(mode_a_slice_worker, sjobs,
 				sizeof(mode_a_slice_job), nslices);
 
-		// Phase 3: Write encoded LZMA2 slice chunks in deterministic order.
 		for (uint32_t t = 0; t < nslices; ++t) {
 			if (!sjobs[t].ok) {
 				ok = false;
@@ -1182,13 +1170,10 @@ mt_bact_encode_stream(file_pair *pair, const lzma_filter *filters,
 			}
 		}
 
-		// Phase 4: O(1) slice-ring pointer rotation (retain newest 4 slice tables,
-		// recycle all older tables back to free_hts[]).
 		if (!eof) {
-			void *new_ring[LZMA_DNA_MAX_PREV_SLICES];
+			lzma_dna_slice_ht *new_ring[LZMA_DNA_MAX_PREV_SLICES];
 			uint32_t new_count = 0;
 
-			// Retain trailing slices of this wave (newest -> oldest).
 			uint32_t keep_wave = build_count < LZMA_DNA_MAX_PREV_SLICES
 					? build_count : LZMA_DNA_MAX_PREV_SLICES;
 			for (uint32_t k = 0; k < keep_wave; ++k) {
@@ -1196,12 +1181,10 @@ mt_bact_encode_stream(file_pair *pair, const lzma_filter *filters,
 				new_ring[new_count++] = wave_hts[idx_w];
 				wave_hts[idx_w] = NULL;
 			}
-			// Recycle earlier slices of this wave.
 			for (uint32_t t = 0; t < build_count - keep_wave; ++t) {
 				free_hts[free_count++] = wave_hts[t];
 				wave_hts[t] = NULL;
 			}
-			// Retain oldest needed slices from previous ring; recycle the rest.
 			for (uint32_t r = 0; r < ring_count; ++r) {
 				if (new_count < LZMA_DNA_MAX_PREV_SLICES)
 					new_ring[new_count++] = ring_hts[r];
@@ -1223,7 +1206,6 @@ mt_bact_encode_stream(file_pair *pair, const lzma_filter *filters,
 		total_uncomp += wave_len;
 		wave_pos_base += (uint32_t)wave_len;
 
-		// Slide trailing dict_size bytes to win[0..new_hist) for next wave.
 		if (ok && !eof) {
 			const size_t avail_total = hist_len + wave_len;
 			const size_t new_hist = avail_total > dict_size
@@ -1235,11 +1217,9 @@ mt_bact_encode_stream(file_pair *pair, const lzma_filter *filters,
 
 	if (ok && !user_abort) {
 		if (!stream_hdr_written) {
-			// Empty input stream (0 bytes, 0 blocks).
 			ok = !write_xz_stream_header(pair, check)
 					&& !write_xz_index_and_footer(pair, idx, check);
 		} else {
-			// Finish single Block: LZMA2 EOPM (0x00) + 0..3 pad + Check.
 			uint8_t eopm_pad[4] = { 0, 0, 0, 0 };
 			total_lzma2 += 1;
 			size_t pad = (size_t)((4 - (total_lzma2 & 3)) & 3);

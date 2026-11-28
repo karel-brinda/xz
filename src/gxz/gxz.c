@@ -693,12 +693,13 @@ load_batch_worker(void *arg)
 
 
 typedef struct {
-	void *ht;
+	lzma_dna_slice_ht *ht;
 	const uint8_t *win;
 	size_t slice_start;
 	size_t slice_end;
 	size_t win_end;
 	uint32_t win_pos_base;
+	uint32_t stride;
 	uint32_t subvalue;
 } mode_a_build_job;
 
@@ -717,14 +718,14 @@ mode_a_build_worker(void *arg)
 {
 	mode_a_build_job *j = arg;
 	lzma_dna_slice_ht_build(j->ht, j->win, j->slice_start, j->slice_end,
-			j->win_end, j->win_pos_base);
+			j->win_end, j->win_pos_base, j->stride);
 	return NULL;
 }
 
 
 typedef struct {
 	lzma_dna_mt_worker *worker;
-	const void *prev_hts[LZMA_DNA_MAX_PREV_SLICES];
+	const lzma_dna_slice_ht *prev_hts[LZMA_DNA_MAX_PREV_SLICES];
 	uint32_t num_prev;
 	const uint8_t *win;
 	size_t slice_start;
@@ -919,16 +920,18 @@ encode_mode_a_stream(const genome_entry *genomes, size_t num_genomes,
 	if (wave_cap > (128U << 20))
 		wave_cap = 128U << 20;
 
+	const uint32_t build_stride = 1U;
+
 	uint8_t *win = malloc(dict_size + wave_cap + 128);
 	lzma_dna_mt_check *chk = lzma_dna_mt_check_alloc(check);
 	lzma_index *idx = lzma_index_init(NULL);
 	mode_a_build_job *bjobs = calloc(threads, sizeof(mode_a_build_job));
 	mode_a_slice_job *sjobs = calloc(threads, sizeof(mode_a_slice_job));
 
-	void *ring_hts[LZMA_DNA_MAX_PREV_SLICES];
+	lzma_dna_slice_ht *ring_hts[LZMA_DNA_MAX_PREV_SLICES];
 	uint32_t ring_count = 0;
-	void *wave_hts[GXZ_MAX_THREADS];
-	void *free_hts[GXZ_MAX_THREADS + LZMA_DNA_MAX_PREV_SLICES];
+	lzma_dna_slice_ht *wave_hts[GXZ_MAX_THREADS];
+	lzma_dna_slice_ht *free_hts[GXZ_MAX_THREADS + LZMA_DNA_MAX_PREV_SLICES];
 	uint32_t free_count = 0;
 	memset(ring_hts, 0, sizeof(ring_hts));
 	memset(wave_hts, 0, sizeof(wave_hts));
@@ -1054,7 +1057,7 @@ encode_mode_a_stream(const genome_entry *genomes, size_t num_genomes,
 		for (uint32_t t = 0; t <= nslices; ++t)
 			s_rel[t] = (wave_len * t) / nslices;
 
-		// Phase 1: Parallel per-slice bucket table build.
+		// Phase 1: Parallel per-slice bucket table build (zero locks/sharding).
 		const uint32_t build_count = eof ? (nslices - 1U) : nslices;
 		for (uint32_t t = 0; t < build_count; ++t) {
 			if (free_count > 0) {
@@ -1072,6 +1075,7 @@ encode_mode_a_stream(const genome_entry *genomes, size_t num_genomes,
 			bjobs[t].slice_end = hist_len + s_rel[t + 1];
 			bjobs[t].win_end = hist_len + wave_len;
 			bjobs[t].win_pos_base = win_pos_base;
+			bjobs[t].stride = build_stride;
 		}
 		if (!ok) {
 			for (uint32_t t = 0; t < build_count; ++t) {
@@ -1087,7 +1091,7 @@ encode_mode_a_stream(const genome_entry *genomes, size_t num_genomes,
 					sizeof(mode_a_build_job), build_count);
 		}
 
-		// Phase 2: Parallel LZMA2 slice encoding against unbroken 64 MiB history.
+		// Phase 2: Parallel LZMA2 slice encoding against unbroken 64 MiB history!
 		for (uint32_t t = 0; t < nslices; ++t) {
 			uint32_t np = 0;
 			for (int32_t k = (int32_t)t - 1;
@@ -1150,7 +1154,7 @@ encode_mode_a_stream(const genome_entry *genomes, size_t num_genomes,
 
 		// Phase 4: O(1) slice-ring pointer rotation.
 		if (!eof) {
-			void *new_ring[LZMA_DNA_MAX_PREV_SLICES];
+			lzma_dna_slice_ht *new_ring[LZMA_DNA_MAX_PREV_SLICES];
 			uint32_t new_count = 0;
 
 			uint32_t keep_wave = build_count < LZMA_DNA_MAX_PREV_SLICES
