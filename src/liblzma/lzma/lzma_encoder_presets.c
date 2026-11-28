@@ -26,9 +26,9 @@ lzma_lzma_preset(lzma_options_lzma *options, uint32_t preset)
 	options->preset_dict = NULL;
 	options->preset_dict_size = 0;
 
-	options->lc = LZMA_LC_DEFAULT;
+	options->lc = level == 9 ? 4 : LZMA_LC_DEFAULT;
 	options->lp = LZMA_LP_DEFAULT;
-	options->pb = LZMA_PB_DEFAULT;
+	options->pb = level == 9 ? 0 : LZMA_PB_DEFAULT;
 
 	static const uint8_t dict_pow2[]
 			= { 18, 20, 21, 22, 22, 23, 23, 24, 25, 26 };

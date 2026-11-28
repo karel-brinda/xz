@@ -74,7 +74,8 @@
 // on all systems I have tried. The size optimized version is sometimes
 // slightly faster, but sometimes it is a lot slower.
 
-#ifdef HAVE_SMALL
+#if defined(HAVE_SMALL) || defined(__x86_64__) || defined(_M_X64) \
+		|| defined(__aarch64__) || defined(_M_ARM64)
 #	define get_dist_slot(dist) \
 		((dist) <= 4 ? (dist) : get_dist_slot_2(dist))
 

@@ -130,6 +130,17 @@ struct lzma_mf_s {
 
 	/// Number of elements in son[]
 	uint32_t sons_count;
+
+	/// Domain-specialized DNA match finder state (activated for large-dict BT4)
+	bool use_dna_mf;
+	uint32_t *dna_h4;
+	uint32_t *dna_h6;
+	uint32_t *dna_h8;
+	uint32_t *dna_h10;
+	uint32_t *dna_h12;
+	uint32_t *dna_prev;
+	uint32_t dna_dict_mask;
+	uint32_t last_match_dist;
 };
 
 
@@ -348,5 +359,19 @@ extern void lzma_mf_bt3_skip(lzma_mf *dict, uint32_t amount);
 
 extern uint32_t lzma_mf_bt4_find(lzma_mf *dict, lzma_match *matches);
 extern void lzma_mf_bt4_skip(lzma_mf *dict, uint32_t amount);
+
+extern uint32_t lzma_mf_dna_find(lzma_mf *dict, lzma_match *matches);
+extern void lzma_mf_dna_skip(lzma_mf *dict, uint32_t amount);
+
+#define DNA_H4_BITS 13
+#define DNA_H4_SIZE (UINT32_C(1) << DNA_H4_BITS)
+#define DNA_H6_BITS 12
+#define DNA_H6_SIZE (UINT32_C(1) << DNA_H6_BITS)
+#define DNA_H8_BITS 16
+#define DNA_H8_SIZE (UINT32_C(1) << DNA_H8_BITS)
+#define DNA_H10_BITS 20
+#define DNA_H10_SIZE (UINT32_C(1) << DNA_H10_BITS)
+#define DNA_H12_BITS 24
+#define DNA_H12_SIZE (UINT32_C(1) << DNA_H12_BITS)
 
 #endif

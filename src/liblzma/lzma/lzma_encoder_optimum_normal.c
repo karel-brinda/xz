@@ -278,6 +278,48 @@ helper1(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 	uint32_t matches_count;
 
 	if (mf->read_ahead == 0) {
+		const uint32_t avail_pre = mf_avail(mf);
+		if (avail_pre >= nice_len) {
+			const uint32_t max_len = my_min(avail_pre, MATCH_LEN_MAX);
+			const uint8_t *const buf_pre = mf_ptr(mf);
+			uint32_t best_rep_len = 0;
+			uint32_t best_rep_idx = 0;
+
+			// Check rep0 first; if it hits MATCH_LEN_MAX we can skip reps 1..3.
+			const uint8_t *const b0 = buf_pre - coder->reps[0] - 1;
+			if (!not_equal_16(buf_pre, b0)) {
+				best_rep_len = lzma_memcmplen(buf_pre, b0, 2, max_len);
+				if (best_rep_len == max_len) {
+					*back_res = 0;
+					*len_res = best_rep_len;
+					mf->last_match_dist = coder->reps[0];
+					mf_skip(mf, best_rep_len);
+					return UINT32_MAX;
+				}
+			}
+
+			for (uint32_t i = 1; i < REPS; ++i) {
+				const uint8_t *const bi = buf_pre - coder->reps[i] - 1;
+				if (not_equal_16(buf_pre, bi))
+					continue;
+				const uint32_t rlen = lzma_memcmplen(buf_pre, bi, 2, max_len);
+				if (rlen > best_rep_len) {
+					best_rep_len = rlen;
+					best_rep_idx = i;
+					if (rlen == max_len)
+						break;
+				}
+			}
+
+			if (best_rep_len >= nice_len) {
+				*back_res = best_rep_idx;
+				*len_res = best_rep_len;
+				mf->last_match_dist = coder->reps[best_rep_idx];
+				mf_skip(mf, best_rep_len);
+				return UINT32_MAX;
+			}
+		}
+
 		len_main = mf_find(mf, &matches_count, coder->matches);
 	} else {
 		assert(mf->read_ahead == 1);
@@ -314,14 +356,17 @@ helper1(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 	if (rep_lens[rep_max_index] >= nice_len) {
 		*back_res = rep_max_index;
 		*len_res = rep_lens[rep_max_index];
+		mf->last_match_dist = coder->reps[rep_max_index];
 		mf_skip(mf, *len_res - 1);
 		return UINT32_MAX;
 	}
 
 
 	if (len_main >= nice_len) {
-		*back_res = coder->matches[matches_count - 1].dist + REPS;
+		const uint32_t dist_main = coder->matches[matches_count - 1].dist;
+		*back_res = dist_main + REPS;
 		*len_res = len_main;
+		mf->last_match_dist = dist_main;
 		mf_skip(mf, len_main - 1);
 		return UINT32_MAX;
 	}
