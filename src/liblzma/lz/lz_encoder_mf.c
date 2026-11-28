@@ -919,23 +919,6 @@ lzma_mf_dna_find(lzma_mf *mf, lzma_match *matches)
 		}
 	}
 
-	if (d10 < cyclic_size && d10 != 0 && d10 != d8 && d10 != d6 && d10 != d4) {
-		const uint8_t *const pb = cur - d10;
-		if (read64ne(pb) == read64ne(cur)
-				&& read16ne(pb + 8) == read16ne(cur + 8)) {
-			const uint32_t len = lzma_memcmplen(
-					pb, cur, 10, len_limit);
-			if (len > len_best) {
-				len_best = len;
-				matches[matches_count].len = len;
-				matches[matches_count].dist = d10 - 1;
-				++matches_count;
-				if (len_best == len_limit)
-					goto insert_and_return;
-			}
-		}
-	}
-
 	// Exact 24-bit 12-mer 32-byte cache-line bucket (5 dedicated slots,
 	// full 16-bit exact tag of cur[12..19] => 12..20+ bp without touching buffer!)
 	{
@@ -968,8 +951,25 @@ lzma_mf_dna_find(lzma_mf *mf, lzma_match *matches)
 					matches[matches_count].dist = delta - 1;
 					++matches_count;
 					if (len_best == len_limit)
-						break;
+						goto insert_and_return;
 				}
+			}
+		}
+	}
+
+	// Only probe d10 in buffer[] if b32 didn't already find a >= 12 bp match
+	if (len_best < 12 && d10 < cyclic_size && d10 != 0
+			&& d10 != d8 && d10 != d6 && d10 != d4) {
+		const uint8_t *const pb = cur - d10;
+		if (read64ne(pb) == read64ne(cur)
+				&& read16ne(pb + 8) == read16ne(cur + 8)) {
+			const uint32_t len = lzma_memcmplen(
+					pb, cur, 10, len_limit);
+			if (len > len_best) {
+				len_best = len;
+				matches[matches_count].len = len;
+				matches[matches_count].dist = d10 - 1;
+				++matches_count;
 			}
 		}
 	}
@@ -1007,47 +1007,95 @@ lzma_mf_dna_skip(lzma_mf *mf, uint32_t amount)
 		const uint8_t *const base_cur = mf_ptr(mf);
 		const uint32_t base_pos = mf->read_pos + mf->offset;
 		uint32_t *const h10_tbl = mf->dna_h10;
+		const uint32_t dist = mf->last_match_dist;
 
-		uint32_t h12 = dna_pack4(base_cur)
-				| (dna_pack4(base_cur + 4) << 8)
-				| (dna_pack4(base_cur + 8) << 16);
-		uint16_t tag = (uint16_t)(dna_pack4(base_cur + 12)
-				| (dna_pack4(base_cur + 16) << 8));
+		uint32_t bstride;
+		if (amount < 24 || dist >= (UINT32_C(1) << 24))
+			bstride = 1U;
+		else if (amount < 64)
+			bstride = dist < (UINT32_C(1) << 22) ? 4U : 2U;
+		else
+			bstride = dist < (UINT32_C(1) << 22) ? 8U : 4U;
 
-		// Process in batches of 64 for maximum LFB memory-level parallelism
 		uint32_t batch_h12[64];
 		uint16_t batch_tag[64];
-		uint32_t done = 0;
+		uint32_t batch_pos[64];
 
-		while (done < amount) {
-			uint32_t n = amount - done;
-			if (n > 64)
-				n = 64;
+		if (bstride == 1U) {
+			uint32_t h12 = dna_pack4(base_cur)
+					| (dna_pack4(base_cur + 4) << 8)
+					| (dna_pack4(base_cur + 8) << 16);
+			uint16_t tag = (uint16_t)(dna_pack4(base_cur + 12)
+					| (dna_pack4(base_cur + 16) << 8));
+			uint32_t done = 0;
 
-			for (uint32_t k = 0; k < n; ++k) {
-				const uint32_t idx = done + k;
+			while (done < amount) {
+				uint32_t n = amount - done;
+				if (n > 64)
+					n = 64;
+
+				for (uint32_t k = 0; k < n; ++k) {
+					const uint32_t idx = done + k;
+					h10_tbl[h12 & (DNA_H10_SIZE - 1)]
+							= base_pos + idx;
+					batch_h12[k] = h12;
+					batch_tag[k] = tag;
+#if defined(__GNUC__) || defined(__clang__)
+					__builtin_prefetch(b32 + h12, 1, 0);
+#endif
+					const uint32_t next_b
+							= ((uint32_t)base_cur[idx + 20] >> 1) & 3U;
+					h12 = (h12 >> 2) | (((uint32_t)tag & 3U) << 22);
+					tag = (uint16_t)((tag >> 2) | (next_b << 14));
+				}
+
+				for (uint32_t k = 0; k < n; ++k) {
+					lzma_dna_b32 *const b = b32 + batch_h12[k];
+					const uint32_t h = b->head;
+					b->pos[h] = base_pos + done + k;
+					b->tag[h] = batch_tag[k];
+					b->head = (uint16_t)((h + 1 == DNA_B32_SLOTS)
+							? 0 : (h + 1));
+				}
+
+				done += n;
+			}
+		} else {
+			uint32_t n = 0;
+			for (uint32_t idx = 0; idx < amount; idx += bstride) {
+				const uint8_t *const c = base_cur + idx;
+				const uint32_t h12 = dna_pack4(c)
+						| (dna_pack4(c + 4) << 8)
+						| (dna_pack4(c + 8) << 16);
+				const uint16_t tag = (uint16_t)(dna_pack4(c + 12)
+						| (dna_pack4(c + 16) << 8));
 				h10_tbl[h12 & (DNA_H10_SIZE - 1)] = base_pos + idx;
-				batch_h12[k] = h12;
-				batch_tag[k] = tag;
+				batch_h12[n] = h12;
+				batch_tag[n] = tag;
+				batch_pos[n] = base_pos + idx;
 #if defined(__GNUC__) || defined(__clang__)
 				__builtin_prefetch(b32 + h12, 1, 0);
 #endif
-				const uint32_t next_b
-						= ((uint32_t)base_cur[idx + 20] >> 1) & 3U;
-				h12 = (h12 >> 2) | (((uint32_t)tag & 3U) << 22);
-				tag = (uint16_t)((tag >> 2) | (next_b << 14));
+				if (++n == 64) {
+					for (uint32_t k = 0; k < 64; ++k) {
+						lzma_dna_b32 *const b = b32 + batch_h12[k];
+						const uint32_t h = b->head;
+						b->pos[h] = batch_pos[k];
+						b->tag[h] = batch_tag[k];
+						b->head = (uint16_t)((h + 1 == DNA_B32_SLOTS)
+								? 0 : (h + 1));
+					}
+					n = 0;
+				}
 			}
-
 			for (uint32_t k = 0; k < n; ++k) {
 				lzma_dna_b32 *const b = b32 + batch_h12[k];
 				const uint32_t h = b->head;
-				b->pos[h] = base_pos + done + k;
+				b->pos[h] = batch_pos[k];
 				b->tag[h] = batch_tag[k];
 				b->head = (uint16_t)((h + 1 == DNA_B32_SLOTS)
 						? 0 : (h + 1));
 			}
-
-			done += n;
 		}
 
 		const uint32_t tail_start = amount > 4 ? amount - 4 : 0;

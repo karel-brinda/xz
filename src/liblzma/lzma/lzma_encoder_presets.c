@@ -43,7 +43,7 @@ lzma_lzma_preset(lzma_options_lzma *options, uint32_t preset)
 	} else {
 		options->mode = LZMA_MODE_NORMAL;
 		options->mf = LZMA_MF_BT4;
-		options->nice_len = level == 4 ? 16 : level == 5 ? 32 : 64;
+		options->nice_len = level == 4 ? 16 : (level == 5 || level == 9) ? 32 : 64;
 		options->depth = 0;
 	}
 
