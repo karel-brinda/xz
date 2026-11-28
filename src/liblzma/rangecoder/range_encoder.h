@@ -346,4 +346,132 @@ rc_pending(const lzma_range_encoder *rc)
 	return rc->cache_size + 5 - 1;
 }
 
+
+// Direct (unbuffered) range-encoding primitives for LZMA2 chunks where
+// out[] always has >= LOOP_INPUT_MAX bytes of headroom. Bit-identical to
+// buffered rc_bit/rc_direct + rc_encode, avoiding the symbols[53] buffer
+// and per-bit switch dispatch.
+static inline void
+rc_shift_low_direct(lzma_range_encoder *rc, uint8_t *out, size_t *out_pos)
+{
+	if ((uint32_t)(rc->low) < UINT32_C(0xFF000000)
+			|| (uint32_t)(rc->low >> 32) != 0) {
+		const uint8_t carry = (uint8_t)(rc->low >> 32);
+		size_t p = *out_pos;
+		uint64_t cs = rc->cache_size;
+		uint8_t c = rc->cache;
+		do {
+			out[p++] = (uint8_t)(c + carry);
+			c = 0xFF;
+		} while (--cs != 0);
+		rc->out_total += p - *out_pos;
+		*out_pos = p;
+		rc->cache = (uint8_t)(rc->low >> 24);
+		rc->cache_size = 1;
+	} else {
+		++rc->cache_size;
+	}
+
+	rc->low = (rc->low & UINT64_C(0x00FFFFFF)) << RC_SHIFT_BITS;
+}
+
+
+static lzma_always_inline void
+rc_bit_0_direct(lzma_range_encoder *rc, probability *prob_ptr,
+		uint8_t *out, size_t *out_pos)
+{
+	if (unlikely(rc->range < RC_TOP_VALUE)) {
+		rc_shift_low_direct(rc, out, out_pos);
+		rc->range <<= RC_SHIFT_BITS;
+	}
+	probability prob = *prob_ptr;
+	rc->range = (rc->range >> RC_BIT_MODEL_TOTAL_BITS) * prob;
+	prob += (RC_BIT_MODEL_TOTAL - prob) >> RC_MOVE_BITS;
+	*prob_ptr = prob;
+}
+
+
+static lzma_always_inline void
+rc_bit_1_direct(lzma_range_encoder *rc, probability *prob_ptr,
+		uint8_t *out, size_t *out_pos)
+{
+	if (unlikely(rc->range < RC_TOP_VALUE)) {
+		rc_shift_low_direct(rc, out, out_pos);
+		rc->range <<= RC_SHIFT_BITS;
+	}
+	probability prob = *prob_ptr;
+	const uint32_t bound = (rc->range >> RC_BIT_MODEL_TOTAL_BITS) * prob;
+	rc->low += bound;
+	rc->range -= bound;
+	prob -= prob >> RC_MOVE_BITS;
+	*prob_ptr = prob;
+}
+
+
+static lzma_always_inline void
+rc_bit_direct(lzma_range_encoder *rc, probability *prob_ptr,
+		uint32_t bit, uint8_t *out, size_t *out_pos)
+{
+	if (unlikely(rc->range < RC_TOP_VALUE)) {
+		rc_shift_low_direct(rc, out, out_pos);
+		rc->range <<= RC_SHIFT_BITS;
+	}
+	probability prob = *prob_ptr;
+	const uint32_t bound = (rc->range >> RC_BIT_MODEL_TOTAL_BITS) * prob;
+	if (bit == 0) {
+		rc->range = bound;
+		prob += (RC_BIT_MODEL_TOTAL - prob) >> RC_MOVE_BITS;
+	} else {
+		rc->low += bound;
+		rc->range -= bound;
+		prob -= prob >> RC_MOVE_BITS;
+	}
+	*prob_ptr = prob;
+}
+
+
+static inline void
+rc_bittree_direct(lzma_range_encoder *rc, probability *probs,
+		uint32_t bit_count, uint32_t symbol,
+		uint8_t *out, size_t *out_pos)
+{
+	uint32_t model_index = 1;
+	do {
+		const uint32_t bit = (symbol >> --bit_count) & 1;
+		rc_bit_direct(rc, &probs[model_index], bit, out, out_pos);
+		model_index = (model_index << 1) + bit;
+	} while (bit_count != 0);
+}
+
+
+static inline void
+rc_bittree_reverse_direct(lzma_range_encoder *rc, probability *probs,
+		uint32_t bit_count, uint32_t symbol,
+		uint8_t *out, size_t *out_pos)
+{
+	uint32_t model_index = 1;
+	do {
+		const uint32_t bit = symbol & 1;
+		symbol >>= 1;
+		rc_bit_direct(rc, &probs[model_index], bit, out, out_pos);
+		model_index = (model_index << 1) + bit;
+	} while (--bit_count != 0);
+}
+
+
+static inline void
+rc_direct_bits(lzma_range_encoder *rc, uint32_t value, uint32_t bit_count,
+		uint8_t *out, size_t *out_pos)
+{
+	do {
+		if (unlikely(rc->range < RC_TOP_VALUE)) {
+			rc_shift_low_direct(rc, out, out_pos);
+			rc->range <<= RC_SHIFT_BITS;
+		}
+		rc->range >>= 1;
+		if ((value >> --bit_count) & 1)
+			rc->low += rc->range;
+	} while (bit_count != 0);
+}
+
 #endif

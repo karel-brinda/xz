@@ -149,6 +149,10 @@ normalize(lzma_mf *mf)
 					p[j] -= subvalue;
 			}
 		}
+		if (mf->dna_last_min_pos <= subvalue)
+			mf->dna_last_min_pos = EMPTY_HASH_VALUE;
+		else
+			mf->dna_last_min_pos -= subvalue;
 		mf->offset -= subvalue;
 		return;
 	}
@@ -784,7 +788,7 @@ lzma_mf_bt4_skip(lzma_mf *mf, uint32_t amount)
 
 
 //////////////////////////
-// DNA Bucket Match Finder
+// DNA Bucket Match Finder (Exact 24-bit 12-mer + 16-bit Tag)
 //////////////////////////
 
 static lzma_always_inline uint32_t
@@ -1010,10 +1014,12 @@ lzma_mf_dna_skip(lzma_mf *mf, uint32_t amount)
 		const uint32_t dist = mf->last_match_dist;
 
 		uint32_t bstride;
-		if (amount < 24 || dist >= (UINT32_C(1) << 24))
+		if (amount < 24 || dist >= (UINT32_C(1) << 25))
 			bstride = 1U;
-		else if (amount < 64)
-			bstride = dist < (UINT32_C(1) << 22) ? 4U : 2U;
+		else if (amount < 48)
+			bstride = 2U;
+		else if (amount < 160)
+			bstride = dist < (UINT32_C(1) << 24) ? 4U : 2U;
 		else
 			bstride = dist < (UINT32_C(1) << 22) ? 8U : 4U;
 
@@ -1061,8 +1067,11 @@ lzma_mf_dna_skip(lzma_mf *mf, uint32_t amount)
 				done += n;
 			}
 		} else {
+			// Position-phase-aligned sampling so different genomes cover all offsets!
+			const uint32_t mask = bstride - 1U;
+			uint32_t idx = (bstride - (base_pos & mask)) & mask;
 			uint32_t n = 0;
-			for (uint32_t idx = 0; idx < amount; idx += bstride) {
+			for (; idx < amount; idx += bstride) {
 				const uint8_t *const c = base_cur + idx;
 				const uint32_t h12 = dna_pack4(c)
 						| (dna_pack4(c + 4) << 8)
@@ -1098,18 +1107,24 @@ lzma_mf_dna_skip(lzma_mf *mf, uint32_t amount)
 			}
 		}
 
-		const uint32_t tail_start = amount > 4 ? amount - 4 : 0;
+		// Update L1-resident dna_h4 for up to 64 tail bytes so short-distance
+		// len=4 matches (dist < 64) stay hot right after skipped matches!
+		const uint32_t h4_start = amount > 64 ? amount - 64 : 0;
+		for (uint32_t i = h4_start; i < amount; ++i) {
+			const uint8_t *const c = base_cur + i;
+			const uint32_t h4 = (read32le(c) * UINT32_C(0x9E3779B1))
+					>> (32 - DNA_H4_BITS);
+			mf->dna_h4[h4] = base_pos + i;
+		}
+		const uint32_t tail_start = amount > 8 ? amount - 8 : 0;
 		for (uint32_t i = tail_start; i < amount; ++i) {
 			const uint8_t *const c = base_cur + i;
 			const uint32_t cur_pos = base_pos + i;
-			const uint32_t h4 = (read32le(c) * UINT32_C(0x9E3779B1))
-					>> (32 - DNA_H4_BITS);
 			const uint32_t h6 = dna_pack4(c)
 					| ((dna_pack4(c + 4) & 0x0FU) << 8);
 			const uint32_t h8 = (uint32_t)((read64le(c)
 					* UINT64_C(0x9E3779B97F4A7C15))
 					>> (64 - DNA_H8_BITS));
-			mf->dna_h4[h4] = cur_pos;
 			mf->dna_h6[h6] = cur_pos;
 			mf->dna_h8[h8] = cur_pos;
 		}

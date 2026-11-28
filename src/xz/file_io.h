@@ -9,13 +9,9 @@
 //
 ///////////////////////////////////////////////////////////////////////////////
 
-// Some systems have suboptimal BUFSIZ. Use a bit bigger value on them.
-// We also need that IO_BUFFER_SIZE is a multiple of 8 (sizeof(uint64_t))
-#if BUFSIZ <= 1024
-#	define IO_BUFFER_SIZE 8192
-#else
-#	define IO_BUFFER_SIZE (BUFSIZ & ~7U)
-#endif
+// Use 64 KiB I/O buffer to drastically cut read/write syscalls on multi-GiB inputs.
+// Must be a multiple of 8 (sizeof(uint64_t)) and safe on thread stacks.
+#define IO_BUFFER_SIZE 65536
 
 #ifdef _MSC_VER
 	// The first one renames both "struct stat" -> "struct _stat64"

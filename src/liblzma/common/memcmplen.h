@@ -17,6 +17,9 @@
 #ifdef HAVE_IMMINTRIN_H
 #	include <immintrin.h>
 #endif
+#if defined(__ARM_NEON)
+#	include <arm_neon.h>
+#endif
 
 // Only include <intrin.h> if it is needed. The header is only needed
 // on Windows when using an MSVC compatible compiler. The Intel compiler
@@ -79,6 +82,44 @@ lzma_memcmplen(const uint8_t *buf1, const uint8_t *buf2,
 	// The processor info is based on Agner Fog's microarchitecture.pdf
 	// version 2023-05-26. https://www.agner.org/optimize/
 #define LZMA_MEMCMPLEN_EXTRA 8
+#if defined(__AVX2__) && defined(HAVE_IMMINTRIN_H)
+	while (len + 32 <= limit) {
+		const uint32_t mask = (uint32_t)_mm256_movemask_epi8(
+			_mm256_cmpeq_epi8(
+				_mm256_loadu_si256((const __m256i *)(buf1 + len)),
+				_mm256_loadu_si256((const __m256i *)(buf2 + len))));
+		if (mask != UINT32_MAX) {
+			len += ctz32(~mask);
+			return len;
+		}
+		len += 32;
+	}
+#elif defined(__SSE2__) && defined(HAVE_IMMINTRIN_H)
+	while (len + 16 <= limit) {
+		const uint32_t mask = (uint32_t)_mm_movemask_epi8(
+			_mm_cmpeq_epi8(
+				_mm_loadu_si128((const __m128i *)(buf1 + len)),
+				_mm_loadu_si128((const __m128i *)(buf2 + len))));
+		if (mask != 0xFFFFU) {
+			len += ctz32(mask ^ 0xFFFFU);
+			return len;
+		}
+		len += 16;
+	}
+#elif defined(__ARM_NEON)
+	while (len + 16 <= limit) {
+		uint8x16_t diff = veorq_u8(vld1q_u8(buf1 + len),
+				vld1q_u8(buf2 + len));
+		uint64x2_t d64 = vreinterpretq_u64_u8(diff);
+		uint64_t lo = vgetq_lane_u64(d64, 0);
+		if (lo != 0)
+			return len + ((uint32_t)__builtin_ctzll(lo) >> 3);
+		uint64_t hi = vgetq_lane_u64(d64, 1);
+		if (hi != 0)
+			return len + 8 + ((uint32_t)__builtin_ctzll(hi) >> 3);
+		len += 16;
+	}
+#endif
 	while (len < limit) {
 #	ifdef WORDS_BIGENDIAN
 		const uint64_t x = read64ne(buf1 + len) ^ read64ne(buf2 + len);

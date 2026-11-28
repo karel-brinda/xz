@@ -483,6 +483,7 @@ lz_encoder_init(lzma_mf *mf, const lzma_allocator *allocator,
 					(size_t)DNA_B32_COUNT * sizeof(lzma_dna_b32));
 		}
 		mf->last_match_dist = UINT32_MAX;
+		mf->dna_last_min_pos = 0;
 	} else if (mf->hash == NULL) {
 		mf->hash = lzma_alloc_zero(mf->hash_count * sizeof(uint32_t),
 				allocator);
@@ -541,6 +542,7 @@ lzma_lz_encoder_memusage(const lzma_lz_options *lz_options)
 		.dna_h10 = NULL,
 		.dna_b32 = NULL,
 		.last_match_dist = UINT32_MAX,
+		.dna_last_min_pos = 0,
 	};
 
 	// Setup the size information into mf.

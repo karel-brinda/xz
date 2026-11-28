@@ -263,6 +263,203 @@ encode_symbol(lzma_lzma1_encoder *coder, lzma_mf *mf,
 }
 
 
+// Direct (unbuffered) LZMA2 symbol encoder: writes directly to out[] with
+// zero symbol/prob array buffering and zero switch dispatch per bit.
+static inline void
+literal_matched_direct(lzma_range_encoder *rc, probability *subcoder,
+		uint32_t match_byte, uint32_t symbol,
+		uint8_t *out, size_t *out_pos)
+{
+	uint32_t offset = 0x100;
+	symbol += UINT32_C(1) << 8;
+
+	do {
+		match_byte <<= 1;
+		const uint32_t match_bit = match_byte & offset;
+		const uint32_t subcoder_index
+				= offset + match_bit + (symbol >> 8);
+		const uint32_t bit = (symbol >> 7) & 1;
+		rc_bit_direct(rc, &subcoder[subcoder_index], bit, out, out_pos);
+
+		symbol <<= 1;
+		offset &= ~(match_byte ^ symbol);
+
+	} while (symbol < (UINT32_C(1) << 16));
+}
+
+
+static inline void
+length_direct(lzma_range_encoder *rc, lzma_length_encoder *lc,
+		const uint32_t pos_state, uint32_t len, const bool fast_mode,
+		uint8_t *out, size_t *out_pos)
+{
+	assert(len <= MATCH_LEN_MAX);
+	len -= MATCH_LEN_MIN;
+
+	if (len < LEN_LOW_SYMBOLS) {
+		rc_bit_0_direct(rc, &lc->choice, out, out_pos);
+		rc_bittree_direct(rc, lc->low[pos_state], LEN_LOW_BITS, len,
+				out, out_pos);
+	} else {
+		rc_bit_1_direct(rc, &lc->choice, out, out_pos);
+		len -= LEN_LOW_SYMBOLS;
+
+		if (len < LEN_MID_SYMBOLS) {
+			rc_bit_0_direct(rc, &lc->choice2, out, out_pos);
+			rc_bittree_direct(rc, lc->mid[pos_state], LEN_MID_BITS, len,
+					out, out_pos);
+		} else {
+			rc_bit_1_direct(rc, &lc->choice2, out, out_pos);
+			len -= LEN_MID_SYMBOLS;
+			rc_bittree_direct(rc, lc->high, LEN_HIGH_BITS, len,
+					out, out_pos);
+		}
+	}
+
+	if (!fast_mode)
+		if (--lc->counters[pos_state] == 0)
+			length_update_prices(lc, pos_state);
+}
+
+
+static inline void
+encode_symbol_direct(lzma_lzma1_encoder *restrict coder,
+		lzma_mf *restrict mf, uint32_t back, uint32_t len,
+		uint32_t position, uint8_t *restrict out,
+		size_t *restrict out_pos)
+{
+	lzma_range_encoder *const rc = &coder->rc;
+	const uint32_t pos_state = position & coder->pos_mask;
+
+	if (back == UINT32_MAX) {
+		assert(len == 1);
+		rc_bit_0_direct(rc, &coder->is_match[coder->state][pos_state],
+				out, out_pos);
+
+		const uint8_t cur_byte = mf->buffer[
+				mf->read_pos - mf->read_ahead];
+		probability *subcoder = literal_subcoder(coder->literal,
+				coder->literal_context_bits, coder->literal_mask,
+				position, mf->buffer[
+					mf->read_pos - mf->read_ahead - 1]);
+
+		if (is_literal_state(coder->state)) {
+			update_literal_normal(coder->state);
+			rc_bittree_direct(rc, subcoder, 8, cur_byte,
+					out, out_pos);
+		} else {
+			update_literal_matched(coder->state);
+			const uint8_t match_byte = mf->buffer[
+					mf->read_pos - coder->reps[0] - 1
+					- mf->read_ahead];
+			literal_matched_direct(rc, subcoder, match_byte,
+					cur_byte, out, out_pos);
+		}
+	} else {
+		rc_bit_1_direct(rc, &coder->is_match[coder->state][pos_state],
+				out, out_pos);
+
+		if (back < REPS) {
+			rc_bit_1_direct(rc, &coder->is_rep[coder->state],
+					out, out_pos);
+			if (back == 0) {
+				rc_bit_0_direct(rc,
+						&coder->is_rep0[coder->state],
+						out, out_pos);
+				rc_bit_direct(rc,
+						&coder->is_rep0_long[
+							coder->state][pos_state],
+						len != 1, out, out_pos);
+			} else {
+				const uint32_t distance = coder->reps[back];
+				rc_bit_1_direct(rc,
+						&coder->is_rep0[coder->state],
+						out, out_pos);
+				if (back == 1) {
+					rc_bit_0_direct(rc,
+							&coder->is_rep1[
+								coder->state],
+							out, out_pos);
+				} else {
+					rc_bit_1_direct(rc,
+							&coder->is_rep1[
+								coder->state],
+							out, out_pos);
+					rc_bit_direct(rc,
+							&coder->is_rep2[
+								coder->state],
+							back - 2,
+							out, out_pos);
+					if (back == 3)
+						coder->reps[3] = coder->reps[2];
+					coder->reps[2] = coder->reps[1];
+				}
+				coder->reps[1] = coder->reps[0];
+				coder->reps[0] = distance;
+			}
+
+			if (len == 1) {
+				update_short_rep(coder->state);
+			} else {
+				length_direct(rc, &coder->rep_len_encoder,
+						pos_state, len,
+						coder->fast_mode,
+						out, out_pos);
+				update_long_rep(coder->state);
+			}
+		} else {
+			const uint32_t distance = back - REPS;
+			rc_bit_0_direct(rc, &coder->is_rep[coder->state],
+					out, out_pos);
+			update_match(coder->state);
+			length_direct(rc, &coder->match_len_encoder,
+					pos_state, len, coder->fast_mode,
+					out, out_pos);
+
+			const uint32_t dist_slot = get_dist_slot(distance);
+			const uint32_t dist_state = get_dist_state(len);
+			rc_bittree_direct(rc, coder->dist_slot[dist_state],
+					DIST_SLOT_BITS, dist_slot,
+					out, out_pos);
+
+			if (dist_slot >= DIST_MODEL_START) {
+				const uint32_t footer_bits = (dist_slot >> 1) - 1;
+				const uint32_t base = (2 | (dist_slot & 1))
+						<< footer_bits;
+				const uint32_t dist_reduced = distance - base;
+
+				if (dist_slot < DIST_MODEL_END) {
+					rc_bittree_reverse_direct(rc,
+						coder->dist_special + base
+							- dist_slot - 1,
+						footer_bits, dist_reduced,
+						out, out_pos);
+				} else {
+					rc_direct_bits(rc,
+						dist_reduced >> ALIGN_BITS,
+						footer_bits - ALIGN_BITS,
+						out, out_pos);
+					rc_bittree_reverse_direct(rc,
+						coder->dist_align, ALIGN_BITS,
+						dist_reduced & ALIGN_MASK,
+						out, out_pos);
+					++coder->align_price_count;
+				}
+			}
+
+			coder->reps[3] = coder->reps[2];
+			coder->reps[2] = coder->reps[1];
+			coder->reps[1] = coder->reps[0];
+			coder->reps[0] = distance;
+			++coder->match_price_count;
+		}
+	}
+
+	assert(mf->read_ahead >= len);
+	mf->read_ahead -= len;
+}
+
+
 static bool
 encode_init(lzma_lzma1_encoder *coder, lzma_mf *mf)
 {
@@ -375,6 +572,14 @@ lzma_lzma_encode(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 		else
 			lzma_lzma_optimum_normal(coder, mf, &back, &len,
 					(uint32_t)(coder->uncomp_size));
+
+		if (limit != UINT32_MAX && coder->out_limit == 0) {
+			encode_symbol_direct(coder, mf, back, len,
+					(uint32_t)(coder->uncomp_size),
+					out, out_pos);
+			coder->uncomp_size += len;
+			continue;
+		}
 
 		encode_symbol(coder, mf, back, len,
 				(uint32_t)(coder->uncomp_size));

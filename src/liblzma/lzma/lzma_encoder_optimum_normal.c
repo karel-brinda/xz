@@ -17,7 +17,7 @@
 // Prices //
 ////////////
 
-static uint32_t
+static inline uint32_t
 get_literal_price(const lzma_lzma1_encoder *const coder, const uint32_t pos,
 		const uint32_t prev_byte, const bool match_mode,
 		uint32_t match_byte, uint32_t symbol)
@@ -26,11 +26,20 @@ get_literal_price(const lzma_lzma1_encoder *const coder, const uint32_t pos,
 			coder->literal_context_bits, coder->literal_mask,
 			pos, prev_byte);
 
-	uint32_t price = 0;
-
 	if (!match_mode) {
-		price = rc_bittree_price(subcoder, 8, symbol);
+		uint32_t price = 0;
+		uint32_t s = symbol + (UINT32_C(1) << 8);
+		price += rc_bit_price(subcoder[s >> 1], s & 1); s >>= 1;
+		price += rc_bit_price(subcoder[s >> 1], s & 1); s >>= 1;
+		price += rc_bit_price(subcoder[s >> 1], s & 1); s >>= 1;
+		price += rc_bit_price(subcoder[s >> 1], s & 1); s >>= 1;
+		price += rc_bit_price(subcoder[s >> 1], s & 1); s >>= 1;
+		price += rc_bit_price(subcoder[s >> 1], s & 1); s >>= 1;
+		price += rc_bit_price(subcoder[s >> 1], s & 1); s >>= 1;
+		price += rc_bit_price(subcoder[1], s & 1);
+		return price;
 	} else {
+		uint32_t price = 0;
 		uint32_t offset = 0x100;
 		symbol += UINT32_C(1) << 8;
 
@@ -47,9 +56,9 @@ get_literal_price(const lzma_lzma1_encoder *const coder, const uint32_t pos,
 			offset &= ~(match_byte ^ symbol);
 
 		} while (symbol < (UINT32_C(1) << 16));
-	}
 
-	return price;
+		return price;
+	}
 }
 
 
@@ -311,12 +320,78 @@ helper1(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 				}
 			}
 
-			if (best_rep_len >= 24) {
+			if (best_rep_len >= (mf->use_dna_mf ? 16U : nice_len)
+					|| (mf->use_dna_mf && best_rep_idx == 0
+						&& best_rep_len >= 8
+						&& best_rep_len + 10 <= max_len
+						&& read64ne(buf_pre + best_rep_len + 1)
+							== read64ne(b0 + best_rep_len + 1))) {
 				*back_res = best_rep_idx;
 				*len_res = best_rep_len;
 				mf->last_match_dist = coder->reps[best_rep_idx];
 				mf_skip(mf, best_rep_len);
 				return UINT32_MAX;
+			}
+
+			// Clonal DNA mutation fast paths (ZERO mf_find / ZERO DRAM misses):
+			// Only fires when no rep[0..3] has a >=6 bp match at pos 0.
+			if (mf->use_dna_mf && best_rep_len < 6 && buf_pre[0] != b0[0]
+					&& max_len >= 28) {
+				// 1-bp, 2-bp, or 3-bp SNP followed by >=24 bp rep0 continuation
+				if ((read64ne(buf_pre + 1) == read64ne(b0 + 1)
+							&& read64ne(buf_pre + 9) == read64ne(b0 + 9)
+							&& read64ne(buf_pre + 17) == read64ne(b0 + 17))
+						|| (read64ne(buf_pre + 2) == read64ne(b0 + 2)
+							&& read64ne(buf_pre + 10) == read64ne(b0 + 10)
+							&& read64ne(buf_pre + 18) == read64ne(b0 + 18))
+						|| (read64ne(buf_pre + 3) == read64ne(b0 + 3)
+							&& read64ne(buf_pre + 11) == read64ne(b0 + 11)
+							&& read64ne(buf_pre + 19) == read64ne(b0 + 19))) {
+					*back_res = UINT32_MAX;
+					*len_res = 1;
+					mf->last_match_dist = coder->reps[0];
+					mf_skip(mf, 1);
+					return UINT32_MAX;
+				}
+				// 1-bp deletion (dist = reps[0] - 1)
+				if (coder->reps[0] >= 1
+						&& read64ne(buf_pre) == read64ne(b0 + 1)
+						&& read64ne(buf_pre + 8) == read64ne(b0 + 9)
+						&& read64ne(buf_pre + 16) == read64ne(b0 + 17)) {
+					const uint32_t dlen = lzma_memcmplen(
+							buf_pre, b0 + 1, 24, max_len);
+					const uint32_t ndist = coder->reps[0] - 1;
+					*back_res = ndist + REPS;
+					*len_res = dlen;
+					mf->last_match_dist = ndist;
+					mf_skip(mf, dlen);
+					return UINT32_MAX;
+				}
+				// 1-bp insertion landing (dist = reps[0] + 1)
+				if (coder->reps[0] + 2 <= mf->read_pos
+						&& coder->reps[0] + 2 < mf->cyclic_size) {
+					if (read64ne(buf_pre) == read64ne(b0 - 1)
+							&& read64ne(buf_pre + 8) == read64ne(b0 + 7)
+							&& read64ne(buf_pre + 16) == read64ne(b0 + 15)) {
+						const uint32_t dlen = lzma_memcmplen(
+								buf_pre, b0 - 1, 24, max_len);
+						const uint32_t ndist = coder->reps[0] + 1;
+						*back_res = ndist + REPS;
+						*len_res = dlen;
+						mf->last_match_dist = ndist;
+						mf_skip(mf, dlen);
+						return UINT32_MAX;
+					}
+					if (read64ne(buf_pre + 1) == read64ne(b0)
+							&& read64ne(buf_pre + 9) == read64ne(b0 + 8)
+							&& read64ne(buf_pre + 17) == read64ne(b0 + 16)) {
+						*back_res = UINT32_MAX;
+						*len_res = 1;
+						mf->last_match_dist = coder->reps[0] + 1;
+						mf_skip(mf, 1);
+						return UINT32_MAX;
+					}
+				}
 			}
 		}
 
@@ -353,7 +428,10 @@ helper1(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 			rep_max_index = i;
 	}
 
-	if (rep_lens[rep_max_index] >= nice_len) {
+	const uint32_t rep_accept = mf->use_dna_mf ? 16U : nice_len;
+	const uint32_t match_accept = nice_len;
+
+	if (rep_lens[rep_max_index] >= rep_accept) {
 		*back_res = rep_max_index;
 		*len_res = rep_lens[rep_max_index];
 		mf->last_match_dist = coder->reps[rep_max_index];
@@ -362,12 +440,104 @@ helper1(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 	}
 
 
-	if (len_main >= nice_len) {
+	if (len_main >= match_accept) {
 		const uint32_t dist_main = coder->matches[matches_count - 1].dist;
 		*back_res = dist_main + REPS;
 		*len_res = len_main;
 		mf->last_match_dist = dist_main;
 		mf_skip(mf, len_main - 1);
+		return UINT32_MAX;
+	}
+
+	// Medium match (16..63 bp) 1-byte lazy fast accept: breaks long DP cascades
+	// while preserving close reps, closer shorter matches, and full DP for <=15 bp!
+	if (mf->use_dna_mf && len_main >= 16
+			&& rep_lens[rep_max_index] + 4 < len_main
+			&& buf_avail > 2 && mf_avail(mf) >= 1) {
+		uint32_t mlen = len_main;
+		uint32_t dist_main = coder->matches[matches_count - 1].dist;
+		if (matches_count > 1 && mlen < nice_len
+				&& mlen == coder->matches[matches_count - 2].len + 1
+				&& coder->matches[matches_count - 2].dist < (dist_main >> 7)) {
+			mlen = coder->matches[matches_count - 2].len;
+			dist_main = coder->matches[matches_count - 2].dist;
+		}
+
+		bool pos0_has_snp_ext = false;
+		if (mlen + 10 <= buf_avail) {
+			const uint8_t *const bb0 = buf - dist_main - 1;
+			if (read64ne(buf + mlen + 1) == read64ne(bb0 + mlen + 1))
+				pos0_has_snp_ext = true;
+		}
+
+		uint32_t next_mc;
+		const uint32_t next_len = mf_find(mf, &next_mc, coder->matches);
+		coder->longest_match_length = next_len;
+		coder->matches_count = next_mc;
+
+		bool pos1_better = false;
+		if (!pos0_has_snp_ext) {
+			pos1_better = (next_len > mlen + 1)
+					|| (next_len == mlen + 1 && next_mc > 0
+						&& coder->matches[next_mc - 1].dist < dist_main)
+					|| (next_len == mlen && next_mc > 0
+						&& coder->matches[next_mc - 1].dist < (dist_main >> 7));
+
+			if (!pos1_better && next_len >= 10 && next_mc > 0
+					&& next_len + 11 <= buf_avail) {
+				const uint8_t *const buf1 = buf + 1;
+				const uint8_t *const bb1 = buf1
+						- coder->matches[next_mc - 1].dist - 1;
+				if (read64ne(buf1 + next_len + 1)
+						== read64ne(bb1 + next_len + 1))
+					pos1_better = true;
+			}
+		}
+
+		if (!pos1_better) {
+			const uint8_t *const buf1 = buf + 1;
+			const uint32_t b1_avail = buf_avail - 1;
+			for (uint32_t i = 0; i < REPS; ++i) {
+				const uint8_t *const bb = buf1 - coder->reps[i] - 1;
+				if (!not_equal_16(buf1, bb)) {
+					const uint32_t rl = lzma_memcmplen(
+							buf1, bb, 2, b1_avail);
+					if (rl + 4 >= mlen
+							|| (rl >= 8 && rl + 10 <= b1_avail
+								&& read64ne(buf1 + rl + 1)
+									== read64ne(bb + rl + 1))) {
+						pos1_better = true;
+						break;
+					}
+				}
+			}
+		}
+
+		if (pos1_better) {
+			const uint8_t cb = *buf;
+			const uint8_t mb = *(buf - coder->reps[0] - 1);
+			if (cb == mb) {
+				const uint32_t ps = position & coder->pos_mask;
+				const uint32_t lp = rc_bit_0_price(
+						coder->is_match[coder->state][ps])
+						+ get_literal_price(coder, position, buf[-1],
+							!is_literal_state(coder->state), mb, cb);
+				const uint32_t sp = rc_bit_1_price(
+						coder->is_match[coder->state][ps])
+						+ rc_bit_1_price(coder->is_rep[coder->state])
+						+ get_short_rep_price(coder, coder->state, ps);
+				*back_res = (sp < lp) ? 0 : UINT32_MAX;
+			} else {
+				*back_res = UINT32_MAX;
+			}
+			*len_res = 1;
+			return UINT32_MAX;
+		}
+
+		*back_res = dist_main + REPS;
+		*len_res = mlen;
+		mf->last_match_dist = dist_main;
+		mf_skip(mf, mlen - 2);
 		return UINT32_MAX;
 	}
 
@@ -680,12 +850,14 @@ helper2(lzma_lzma1_encoder *coder, uint32_t *reps, const uint8_t *buf,
 		uint32_t len_test_2 = len_test + 1;
 		const uint32_t limit = my_min(buf_avail_full,
 				len_test_2 + nice_len);
-		// NOTE: len_test_2 may be greater than limit so the call to
-		// lzma_memcmplen() must be done conditionally.
-		if (len_test_2 < limit)
-			len_test_2 = lzma_memcmplen(buf, buf_back, len_test_2, limit);
-
-		len_test_2 -= len_test + 1;
+		// Fast 2-byte guard avoids memcmplen when next bytes mismatch
+		if (len_test_2 + 1 < limit
+				&& !not_equal_16(buf + len_test_2, buf_back + len_test_2)) {
+			len_test_2 = lzma_memcmplen(buf, buf_back,
+					len_test_2 + 2, limit) - (len_test + 1);
+		} else {
+			len_test_2 = 0;
+		}
 
 		if (len_test_2 >= 2) {
 			lzma_lzma_state state_2 = state;
@@ -756,51 +928,75 @@ helper2(lzma_lzma1_encoder *coder, uint32_t *reps, const uint8_t *buf,
 		while (start_len > coder->matches[i].len)
 			++i;
 
-		for (uint32_t len_test = start_len; ; ++len_test) {
+		// Hoist distance price per match candidate (dist_state=3 is constant
+		// for all len_test >= 5, avoiding repeated get_dist_slot_2 lookups!)
+		const uint32_t *const mlen_prices
+				= coder->match_len_encoder.prices[pos_state];
+		uint32_t len_test = start_len;
+		for (; i < matches_count; ++i) {
 			const uint32_t cur_back = coder->matches[i].dist;
-			uint32_t cur_and_len_price = normal_match_price
-					+ get_dist_len_price(coder,
-						cur_back, len_test, pos_state);
+			const uint32_t cur_mlen = coder->matches[i].len;
+			const uint32_t dist_base_3 = normal_match_price
+					+ (cur_back < FULL_DISTANCES
+						? coder->dist_prices[DIST_STATES - 1][cur_back]
+						: (coder->dist_slot_prices[DIST_STATES - 1][
+								get_dist_slot_2(cur_back)]
+							+ coder->align_prices[cur_back & ALIGN_MASK]));
 
-			if (cur_and_len_price < coder->opts[cur + len_test].price) {
-				coder->opts[cur + len_test].price = cur_and_len_price;
-				coder->opts[cur + len_test].pos_prev = cur;
-				coder->opts[cur + len_test].back_prev
-						= cur_back + REPS;
-				coder->opts[cur + len_test].prev_1_is_literal = false;
+			// Skip futile len 2..4 when distance is large (>= 1024),
+			// and futile len 5..7 when distance >= 16 KiB!
+			if (len_test < 5 && cur_back >= 1024 && cur_mlen >= 5)
+				len_test = 5;
+			if (len_test < 8 && cur_back >= 16384 && cur_mlen >= 8)
+				len_test = 8;
+
+			uint32_t cur_and_len_price = 0;
+			for (; len_test <= cur_mlen; ++len_test) {
+				if (len_test < 5) {
+					cur_and_len_price = normal_match_price
+							+ get_dist_len_price(coder,
+								cur_back, len_test, pos_state);
+				} else {
+					cur_and_len_price = dist_base_3
+							+ mlen_prices[len_test - MATCH_LEN_MIN];
+				}
+
+				if (cur_and_len_price < coder->opts[cur + len_test].price) {
+					coder->opts[cur + len_test].price = cur_and_len_price;
+					coder->opts[cur + len_test].pos_prev = cur;
+					coder->opts[cur + len_test].back_prev
+							= cur_back + REPS;
+					coder->opts[cur + len_test].prev_1_is_literal = false;
+				}
 			}
 
-			if (len_test == coder->matches[i].len) {
-				// Try Match + Literal + Rep0
+			// Try Match + Literal + Rep0 at cur_mlen (fast 2-byte guard)
+			if (cur_mlen >= 6) {
 				const uint8_t *const buf_back = buf - cur_back - 1;
-				uint32_t len_test_2 = len_test + 1;
+				uint32_t len_test_2 = cur_mlen + 1;
 				const uint32_t limit = my_min(buf_avail_full,
 						len_test_2 + nice_len);
 
-				// NOTE: len_test_2 may be greater than limit
-				// so the call to lzma_memcmplen() must be
-				// done conditionally.
-				if (len_test_2 < limit)
+				if (len_test_2 + 1 < limit
+						&& !not_equal_16(buf + len_test_2,
+							buf_back + len_test_2)) {
 					len_test_2 = lzma_memcmplen(buf, buf_back,
-							len_test_2, limit);
+							len_test_2 + 2, limit) - (cur_mlen + 1);
 
-				len_test_2 -= len_test + 1;
-
-				if (len_test_2 >= 2) {
 					lzma_lzma_state state_2 = state;
 					update_match(state_2);
 					uint32_t pos_state_next
-							= (position + len_test) & coder->pos_mask;
+							= (position + cur_mlen) & coder->pos_mask;
 
 					const uint32_t cur_and_len_literal_price = cur_and_len_price
 							+ rc_bit_0_price(
 								coder->is_match[state_2][pos_state_next])
 							+ get_literal_price(coder,
-								position + len_test,
-								buf[len_test - 1],
+								position + cur_mlen,
+								buf[cur_mlen - 1],
 								true,
-								buf_back[len_test],
-								buf[len_test]);
+								buf_back[cur_mlen],
+								buf[cur_mlen]);
 
 					update_literal(state_2);
 					pos_state_next = (pos_state_next + 1) & coder->pos_mask;
@@ -811,19 +1007,18 @@ helper2(lzma_lzma1_encoder *coder, uint32_t *reps, const uint8_t *buf,
 								coder->is_match[state_2][pos_state_next])
 							+ rc_bit_1_price(coder->is_rep[state_2]);
 
-					// for(; len_test_2 >= 2; --len_test_2) {
-					const uint32_t offset = cur + len_test + 1 + len_test_2;
+					const uint32_t offset = cur + cur_mlen + 1 + len_test_2;
 
 					while (len_end < offset)
 						coder->opts[++len_end].price = RC_INFINITY_PRICE;
 
-					cur_and_len_price = next_rep_match_price
+					const uint32_t cand_price = next_rep_match_price
 							+ get_rep_price(coder, 0, len_test_2,
 								state_2, pos_state_next);
 
-					if (cur_and_len_price < coder->opts[offset].price) {
-						coder->opts[offset].price = cur_and_len_price;
-						coder->opts[offset].pos_prev = cur + len_test + 1;
+					if (cand_price < coder->opts[offset].price) {
+						coder->opts[offset].price = cand_price;
+						coder->opts[offset].pos_prev = cur + cur_mlen + 1;
 						coder->opts[offset].back_prev = 0;
 						coder->opts[offset].prev_1_is_literal = true;
 						coder->opts[offset].prev_2 = true;
@@ -831,327 +1026,12 @@ helper2(lzma_lzma1_encoder *coder, uint32_t *reps, const uint8_t *buf,
 						coder->opts[offset].back_prev_2
 								= cur_back + REPS;
 					}
-					//}
 				}
-
-				if (++i == matches_count)
-					break;
 			}
 		}
 	}
 
 	return len_end;
-}
-
-
-static inline bool
-is_dna_base(uint8_t c)
-{
-	return c == 'A' || c == 'C' || c == 'G' || c == 'T';
-}
-
-
-static void
-lzma_lzma_optimum_dna(lzma_lzma1_encoder *restrict coder,
-		lzma_mf *restrict mf,
-		uint32_t *restrict back_res, uint32_t *restrict len_res,
-		uint32_t position)
-{
-	const uint32_t nice_len = mf->nice_len;
-
-	if (mf->read_ahead == 0) {
-		if (coder->match_price_count >= (1 << 7))
-			fill_dist_prices(coder);
-
-		if (coder->align_price_count >= ALIGN_SIZE)
-			fill_align_prices(coder);
-
-		// Fast rep / 1-bp SNP path BEFORE mf_find()!
-		const uint32_t avail_pre = mf_avail(mf);
-		if (avail_pre >= 24) {
-			const uint32_t max_len = my_min(avail_pre, MATCH_LEN_MAX);
-			const uint8_t *const buf_pre = mf_ptr(mf);
-			const uint8_t *const b0 = buf_pre - coder->reps[0] - 1;
-			uint32_t best_rep_len = 0;
-			uint32_t best_rep_idx = 0;
-
-			if (!not_equal_16(buf_pre, b0)) {
-				best_rep_len = lzma_memcmplen(buf_pre, b0, 2, max_len);
-				if (best_rep_len == max_len) {
-					*back_res = 0;
-					*len_res = best_rep_len;
-					mf->last_match_dist = coder->reps[0];
-					mf_skip(mf, best_rep_len);
-					return;
-				}
-			} else if (buf_pre[0] != b0[0] && max_len >= 22
-					&& read64ne(buf_pre + 1) == read64ne(b0 + 1)
-					&& read64ne(buf_pre + 9) == read64ne(b0 + 9)) {
-				// Single-base SNP followed by >= 16 bp rep0 continuation
-				*back_res = UINT32_MAX;
-				*len_res = 1;
-				mf->last_match_dist = coder->reps[0];
-				mf_skip(mf, 1);
-				return;
-			}
-
-			for (uint32_t i = 1; i < REPS; ++i) {
-				const uint8_t *const bi = buf_pre - coder->reps[i] - 1;
-				if (not_equal_16(buf_pre, bi))
-					continue;
-				const uint32_t rlen = lzma_memcmplen(buf_pre, bi, 2, max_len);
-				if (rlen > best_rep_len) {
-					best_rep_len = rlen;
-					best_rep_idx = i;
-					if (rlen == max_len)
-						break;
-				}
-			}
-
-			if (best_rep_len >= 16 || (best_rep_len >= 6
-					&& best_rep_idx == 0
-					&& best_rep_len + 6 <= max_len
-					&& read32ne(buf_pre + best_rep_len + 1)
-						== read32ne(b0 + best_rep_len + 1))) {
-				*back_res = best_rep_idx;
-				*len_res = best_rep_len;
-				mf->last_match_dist = coder->reps[best_rep_idx];
-				mf_skip(mf, best_rep_len);
-				return;
-			}
-		}
-	}
-
-	uint32_t len_main;
-	uint32_t matches_count;
-	if (mf->read_ahead == 0) {
-		len_main = mf_find(mf, &matches_count, coder->matches);
-	} else {
-		assert(mf->read_ahead == 1);
-		len_main = coder->longest_match_length;
-		matches_count = coder->matches_count;
-	}
-
-	const uint32_t buf_avail = my_min(mf_avail(mf) + 1, MATCH_LEN_MAX);
-	if (buf_avail < 2) {
-		*back_res = UINT32_MAX;
-		*len_res = 1;
-		return;
-	}
-
-	const uint8_t *const buf = mf_ptr(mf) - 1;
-
-	uint32_t rep_lens[REPS];
-	uint32_t rep_max_index = 0;
-	for (uint32_t i = 0; i < REPS; ++i) {
-		const uint8_t *const buf_back = buf - coder->reps[i] - 1;
-		if (not_equal_16(buf, buf_back)) {
-			rep_lens[i] = 0;
-			continue;
-		}
-		rep_lens[i] = lzma_memcmplen(buf, buf_back, 2, buf_avail);
-		if (rep_lens[i] > rep_lens[rep_max_index])
-			rep_max_index = i;
-	}
-
-	if (rep_lens[rep_max_index] >= nice_len) {
-		*back_res = rep_max_index;
-		*len_res = rep_lens[rep_max_index];
-		mf->last_match_dist = coder->reps[rep_max_index];
-		mf_skip(mf, *len_res - 1);
-		return;
-	}
-
-	if (len_main >= nice_len) {
-		const uint32_t dist_main = coder->matches[matches_count - 1].dist;
-		*back_res = dist_main + REPS;
-		*len_res = len_main;
-		mf->last_match_dist = dist_main;
-		mf_skip(mf, len_main - 1);
-		return;
-	}
-
-	const uint8_t current_byte = *buf;
-	const uint8_t match_byte = *(buf - coder->reps[0] - 1);
-
-	if (len_main < 2 && current_byte != match_byte
-			&& rep_lens[rep_max_index] < 2) {
-		*back_res = UINT32_MAX;
-		*len_res = 1;
-		return;
-	}
-
-	// Exact LZMA bit-price evaluation at position 0
-	const lzma_lzma_state state = coder->state;
-	const uint32_t pos_state = position & coder->pos_mask;
-	const uint32_t lit_price = rc_bit_0_price(coder->is_match[state][pos_state])
-			+ get_literal_price(coder, position, buf[-1],
-				!is_literal_state(state), match_byte, current_byte);
-
-	const uint32_t match_price = rc_bit_1_price(coder->is_match[state][pos_state]);
-	const uint32_t rep_match_price = match_price
-			+ rc_bit_1_price(coder->is_rep[state]);
-	const uint32_t normal_match_price = match_price
-			+ rc_bit_0_price(coder->is_rep[state]);
-
-	uint32_t best_1_price = lit_price;
-	uint32_t best_1_back = UINT32_MAX;
-	if (match_byte == current_byte) {
-		const uint32_t srep_price = rep_match_price
-				+ get_short_rep_price(coder, state, pos_state);
-		if (srep_price < best_1_price) {
-			best_1_price = srep_price;
-			best_1_back = 0;
-		}
-	}
-
-	// Marginal bit cost of 1 literal byte (DNA ~2.1 bits vs ASCII header ~5.5 bits)
-	const uint32_t base_lit_cost = is_dna_base(current_byte) ? 35U : 84U;
-	const uint32_t unit_lit = rc_bit_0_price(
-			coder->is_match[STATE_LIT_LIT][pos_state]) + base_lit_cost;
-
-	int32_t best_score = (int32_t)unit_lit - (int32_t)best_1_price;
-	uint32_t best_len = 1;
-	uint32_t best_back = best_1_back;
-	uint32_t best_dist = UINT32_MAX;
-
-	// Score rep matches
-	for (uint32_t i = 0; i < REPS; ++i) {
-		const uint32_t rlen = rep_lens[i];
-		if (rlen < 2)
-			continue;
-		const uint32_t price = rep_match_price
-				+ get_rep_price(coder, i, rlen, state, pos_state);
-		int32_t score = (int32_t)(rlen * unit_lit) - (int32_t)price;
-		// Bonus if rep continues after a 1-bp SNP
-		if (rlen + 5 <= buf_avail) {
-			const uint8_t *const bb = buf - coder->reps[i] - 1;
-			if (read32ne(buf + rlen + 1) == read32ne(bb + rlen + 1))
-				score += 48;
-		}
-		if (score > best_score) {
-			best_score = score;
-			best_len = rlen;
-			best_back = i;
-			best_dist = coder->reps[i];
-		}
-	}
-
-	// Score normal matches
-	for (uint32_t i = 0; i < matches_count; ++i) {
-		const uint32_t mlen = coder->matches[i].len;
-		const uint32_t mdist = coder->matches[i].dist;
-		const uint32_t price = normal_match_price
-				+ get_dist_len_price(coder, mdist, mlen, pos_state);
-		int32_t score = (int32_t)(mlen * unit_lit) - (int32_t)price;
-		// Huge bonus for biological homolog continuing after 1-bp SNP
-		if (mlen >= 8 && mlen + 5 <= buf_avail) {
-			const uint8_t *const bb = buf - mdist - 1;
-			if (read32ne(buf + mlen + 1) == read32ne(bb + mlen + 1)) {
-				const uint32_t ext = lzma_memcmplen(buf, bb,
-						mlen + 1, buf_avail) - (mlen + 1);
-				score += (int32_t)(my_min(ext, 32U) * 16U);
-			}
-		}
-		if (score > best_score) {
-			best_score = score;
-			best_len = mlen;
-			best_back = mdist + REPS;
-			best_dist = mdist;
-		}
-	}
-
-	if (best_len < 2) {
-		*back_res = best_1_back;
-		*len_res = 1;
-		return;
-	}
-
-	// Accept strong matches immediately without 1-byte lazy peek
-	if (best_len >= 24 || (best_back < REPS && best_len >= 12)
-			|| buf_avail <= 2) {
-		*back_res = best_back;
-		*len_res = best_len;
-		mf->last_match_dist = best_dist;
-		mf_skip(mf, best_len - 1);
-		return;
-	}
-
-	// 1-byte lazy lookahead: peek position + 1 (zero waste if literal wins!)
-	uint32_t next_mc;
-	const uint32_t next_len_main = mf_find(mf, &next_mc, coder->matches);
-	coder->longest_match_length = next_len_main;
-	coder->matches_count = next_mc;
-
-	const uint8_t *const buf1 = buf + 1;
-	const uint32_t buf1_avail = buf_avail - 1;
-	lzma_lzma_state state1 = state;
-	if (best_1_back == 0)
-		update_short_rep(state1);
-	else
-		update_literal(state1);
-	const uint32_t pos_state1 = (position + 1) & coder->pos_mask;
-	const uint32_t match_price1 = rc_bit_1_price(
-			coder->is_match[state1][pos_state1]);
-	const uint32_t rep_match_price1 = match_price1
-			+ rc_bit_1_price(coder->is_rep[state1]);
-	const uint32_t normal_match_price1 = match_price1
-			+ rc_bit_0_price(coder->is_rep[state1]);
-
-	int32_t best_next_score = 0;
-
-	// Check reps at position + 1
-	for (uint32_t i = 0; i < REPS; ++i) {
-		const uint8_t *const bb = buf1 - coder->reps[i] - 1;
-		if (not_equal_16(buf1, bb))
-			continue;
-		const uint32_t rlen = lzma_memcmplen(buf1, bb, 2, buf1_avail);
-		const uint32_t price = rep_match_price1
-				+ get_rep_price(coder, i, rlen, state1, pos_state1);
-		int32_t sc = (int32_t)(rlen * unit_lit) - (int32_t)price;
-		if (rlen + 5 <= buf1_avail
-				&& read32ne(buf1 + rlen + 1) == read32ne(bb + rlen + 1))
-			sc += 48;
-		if (sc > best_next_score)
-			best_next_score = sc;
-	}
-
-	// Check normal matches at position + 1
-	for (uint32_t i = 0; i < next_mc; ++i) {
-		uint32_t mlen = coder->matches[i].len;
-		if (i == next_mc - 1 && next_len_main > mlen)
-			mlen = next_len_main;
-		const uint32_t mdist = coder->matches[i].dist;
-		const uint32_t price = normal_match_price1
-				+ get_dist_len_price(coder, mdist, mlen, pos_state1);
-		int32_t sc = (int32_t)(mlen * unit_lit) - (int32_t)price;
-		if (mlen >= 8 && mlen + 5 <= buf1_avail) {
-			const uint8_t *const bb = buf1 - mdist - 1;
-			if (read32ne(buf1 + mlen + 1) == read32ne(bb + mlen + 1)) {
-				const uint32_t ext = lzma_memcmplen(buf1, bb,
-						mlen + 1, buf1_avail) - (mlen + 1);
-				sc += (int32_t)(my_min(ext, 32U) * 16U);
-			}
-		}
-		if (sc > best_next_score)
-			best_next_score = sc;
-	}
-
-	const int32_t lazy_total = ((int32_t)unit_lit - (int32_t)best_1_price)
-			+ best_next_score;
-	if (lazy_total > best_score) {
-		// Emit 1 literal/short-rep; read_ahead stays 1 with pos+1 matches cached!
-		*back_res = best_1_back;
-		*len_res = 1;
-		return;
-	}
-
-	// Match at position 0 wins; we already consumed 2 bytes via mf_find!
-	*back_res = best_back;
-	*len_res = best_len;
-	mf->last_match_dist = best_dist;
-	mf_skip(mf, best_len - 2);
-	return;
 }
 
 
@@ -1161,11 +1041,6 @@ lzma_lzma_optimum_normal(lzma_lzma1_encoder *restrict coder,
 		uint32_t *restrict back_res, uint32_t *restrict len_res,
 		uint32_t position)
 {
-	if (mf->use_dna_mf) {
-		lzma_lzma_optimum_dna(coder, mf, back_res, len_res, position);
-		return;
-	}
-
 	// If we have symbols pending, return the next pending symbol.
 	if (coder->opts_end_index != coder->opts_current_index) {
 		assert(mf->read_ahead > 0);
@@ -1177,9 +1052,7 @@ lzma_lzma_optimum_normal(lzma_lzma1_encoder *restrict coder,
 		return;
 	}
 
-	// Update the price tables. In LZMA SDK <= 4.60 (and possibly later)
-	// this was done in both initialization function and in the main loop.
-	// In liblzma they were moved into this single place.
+	// Update the price tables.
 	if (mf->read_ahead == 0) {
 		if (coder->match_price_count >= (1 << 7))
 			fill_dist_prices(coder);
@@ -1188,16 +1061,14 @@ lzma_lzma_optimum_normal(lzma_lzma1_encoder *restrict coder,
 			fill_align_prices(coder);
 	}
 
-	// TODO: This needs quite a bit of cleaning still. But splitting
-	// the original function into two pieces makes it at least a little
-	// more readable, since those two parts don't share many variables.
-
 	uint32_t len_end = helper1(coder, mf, back_res, len_res, position);
 	if (len_end == UINT32_MAX)
 		return;
 
 	uint32_t reps[REPS];
 	memcpy(reps, coder->reps, sizeof(reps));
+
+	const uint32_t break_len = mf->use_dna_mf ? 24U : mf->nice_len;
 
 	uint32_t cur;
 	for (cur = 1; cur < len_end; ++cur) {
@@ -1206,7 +1077,7 @@ lzma_lzma_optimum_normal(lzma_lzma1_encoder *restrict coder,
 		coder->longest_match_length = mf_find(
 				mf, &coder->matches_count, coder->matches);
 
-		if (coder->longest_match_length >= mf->nice_len)
+		if (coder->longest_match_length >= break_len)
 			break;
 
 		len_end = helper2(coder, reps, mf_ptr(mf) - 1, len_end,
