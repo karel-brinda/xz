@@ -137,9 +137,7 @@ struct lzma_mf_s {
 	uint32_t *dna_h6;
 	uint32_t *dna_h8;
 	uint32_t *dna_h10;
-	uint32_t *dna_h12;
-	uint32_t *dna_prev;
-	uint32_t dna_dict_mask;
+	void *dna_b32;
 	uint32_t last_match_dist;
 };
 
@@ -371,7 +369,14 @@ extern void lzma_mf_dna_skip(lzma_mf *dict, uint32_t amount);
 #define DNA_H8_SIZE (UINT32_C(1) << DNA_H8_BITS)
 #define DNA_H10_BITS 20
 #define DNA_H10_SIZE (UINT32_C(1) << DNA_H10_BITS)
-#define DNA_H12_BITS 24
-#define DNA_H12_SIZE (UINT32_C(1) << DNA_H12_BITS)
+#define DNA_B32_BITS 24
+#define DNA_B32_COUNT (UINT32_C(1) << DNA_B32_BITS)
+#define DNA_B32_SLOTS 5
+
+typedef struct {
+	uint32_t pos[DNA_B32_SLOTS];
+	uint16_t tag[DNA_B32_SLOTS];
+	uint16_t head;
+} lzma_dna_b32;
 
 #endif

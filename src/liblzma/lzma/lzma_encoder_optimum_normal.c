@@ -311,7 +311,7 @@ helper1(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 				}
 			}
 
-			if (best_rep_len >= nice_len) {
+			if (best_rep_len >= 40) {
 				*back_res = best_rep_idx;
 				*len_res = best_rep_len;
 				mf->last_match_dist = coder->reps[best_rep_idx];
