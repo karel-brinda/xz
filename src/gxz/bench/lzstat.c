@@ -120,10 +120,14 @@ static struct { uint64_t n, bytes; double bits; } mh[2][10];
 int
 main(int argc, char **argv)
 {
-	if (argc != 2) {
-		fprintf(stderr, "usage: lzstat file.xz\n");
+	if (argc != 2 && argc != 4) {
+		fprintf(stderr, "usage: lzstat file.xz [dump_start dump_end]\n");
 		return 2;
 	}
+	const uint64_t dump0 = argc == 4 ? strtoull(argv[2], NULL, 10) : 0;
+	const uint64_t dump1 = argc == 4 ? strtoull(argv[3], NULL, 10) : 0;
+	uint64_t lit_run = 0;
+	double lit_bits = 0;
 	FILE *f = fopen(argv[1], "rb");
 	if (!f) {
 		perror(argv[1]);
@@ -300,6 +304,29 @@ main(int argc, char **argv)
 					in_header = 0;
 				} else if (b == 0) {
 					at_bol = 1;
+				}
+			}
+			if (pos >= dump0 && pos < dump1) {
+				if (type == T_LIT) {
+					++lit_run;
+					lit_bits += cur_bits;
+				} else {
+					if (lit_run)
+						printf("%12llu  lit x%llu  %.1f bits\n",
+							(unsigned long long)(pos - lit_run),
+							(unsigned long long)lit_run, lit_bits);
+					lit_run = 0;
+					lit_bits = 0;
+					char prev[25];
+					unsigned k = 0;
+					for (; k < 24 && k < len; ++k) {
+						unsigned ch = dict[(pos + k) & (DICT - 1)];
+						prev[k] = (ch >= 32 && ch < 127) ? (char)ch : '.';
+					}
+					prev[k] = 0;
+					printf("%12llu  %-8s len=%-4u dist=%-9u %.1f bits  %s\n",
+						(unsigned long long)pos, tname[type], len,
+						dist, cur_bits, prev);
 				}
 			}
 			pos += len;

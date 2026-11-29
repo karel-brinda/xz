@@ -418,6 +418,16 @@ typedef struct {
 	uint32_t *head;
 	uint32_t *chain;
 
+	// Contig-start index: one entry per sequence line, keyed by its
+	// first bases. Lets a contig start reuse the distance of a previous
+	// contig that begins with the same sequence, so that the header
+	// tail and the contig start share one match distance.
+	uint32_t *cs_head;
+	uint32_t *cs_pos;
+	uint32_t *cs_prev;
+	uint32_t cs_n;
+	uint32_t cs_cap;
+
 	// Text arena (encode stage only)
 	uint8_t *ta;
 	uint32_t ta_len;
@@ -1135,10 +1145,19 @@ encode_text_greedy(genc *e, size_t off, size_t n, size_t si)
 #define DP_CANDS 48
 
 GXZ_INLINE void
-dp_relax(dp_node *nd, uint32_t price, uint32_t len, uint32_t dist,
+dp_relax(dp_node *nodes, size_t j, size_t n, uint32_t next_d,
+		uint32_t next_pen, uint32_t price, uint32_t len, uint32_t dist,
 		uint32_t state, uint32_t r0, uint32_t r1, uint32_t r2,
 		uint32_t r3)
 {
+	dp_node *nd = &nodes[j];
+	if (j == n && next_d != 0) {
+		// The span is followed by a match at next_d: charge what
+		// that match will cost given the final rep distances.
+		if (r0 != next_d)
+			price += (r1 == next_d || r2 == next_d || r3 == next_d)
+				? (5U << PRICE_SHIFT) : next_pen;
+	}
 	if (price < nd->price) {
 		nd->price = price;
 		nd->len = (uint16_t)len;
@@ -1155,7 +1174,8 @@ dp_relax(dp_node *nd, uint32_t price, uint32_t len, uint32_t dist,
 /// Optimal parse of buf[off, off + n) (n <= DP_MAX); arena position of
 /// the first byte is a, the bytes belong to arena span si.
 static void
-dp_block(genc *e, size_t off, size_t n, uint32_t a, size_t si)
+dp_block(genc *e, size_t off, size_t n, uint32_t a, size_t si,
+		uint32_t next_d)
 {
 	dp_node *nodes = e->dp;
 	const uint8_t *const buf = e->buf;
@@ -1179,6 +1199,21 @@ dp_block(genc *e, size_t off, size_t n, uint32_t a, size_t si)
 	nodes[0].state = (uint8_t)e->state;
 	memcpy(nodes[0].reps, e->reps, sizeof(e->reps));
 
+	// If the following match (distance next_d) also covers the end of
+	// this span, tstart is where that shared tail begins: long matches
+	// committed before it must leave the parser a way to stop there.
+	size_t tstart = n;
+	// Extra cost of opening next_d as a new distance after the span
+	// instead of continuing it as rep0.
+	const uint32_t next_pen = next_d == 0 ? 0
+			: price_dist(e, next_d, 6) + (2U << PRICE_SHIFT);
+	if (next_d != 0 && next_d <= off) {
+		const size_t tb = mlen_back(buf + off + n,
+				buf + off + n - next_d, n);
+		if (tb >= 4)
+			tstart = n - tb;
+	}
+
 	size_t skip = 0;
 	for (size_t i = 0; i < n; ++i) {
 		const dp_node *nd = &nodes[i];
@@ -1195,7 +1230,7 @@ dp_block(genc *e, size_t off, size_t n, uint32_t a, size_t si)
 				avail = MATCH_MAX;
 
 			// Literal
-			dp_relax(&nodes[i + 1],
+			dp_relax(nodes, i + 1, n, next_d, next_pen,
 				nd->price + price_literal(e, cur, st, r0),
 				1, 0, st_lit(st), r0, r1, r2, r3);
 
@@ -1220,7 +1255,7 @@ dp_block(genc *e, size_t off, size_t n, uint32_t a, size_t si)
 						avail);
 				if (k == 0) {
 					if (l >= 1)
-						dp_relax(&nodes[i + 1], p_rep
+						dp_relax(nodes, i + 1, n, next_d, next_pen, p_rep
 							+ price0(e->m.is_rep0[st])
 							+ price0(e->m.is_rep0_long[st][ps]),
 							1, d, ST_SHORTREP(st),
@@ -1280,58 +1315,96 @@ dp_block(genc *e, size_t off, size_t n, uint32_t a, size_t si)
 					longest = best;
 			}
 
+			// The distance of the following DNA match is a candidate
+			// too: a header tail often continues into the contig.
+			uint32_t xlen = 0;
+			if (next_d != 0 && next_d <= cur && next_d != r0
+					&& next_d != r1 && next_d != r2
+					&& next_d != r3) {
+				xlen = (uint32_t)mlen(buf + cur, buf + cur - next_d,
+						avail);
+				if (xlen < 2)
+					xlen = 0;
+				else if (nm < DP_CANDS && (nm == 0
+						|| xlen > mlens[nm - 1])) {
+					// Longest so far: it joins the candidate list
+					// (the list stays sorted by length).
+					mlens[nm] = xlen;
+					mdist[nm] = next_d;
+					++nm;
+					if (xlen > longest)
+						longest = xlen;
+					xlen = 0;
+				}
+			}
+
 			if (longest >= nice) {
-				// Commit to one long match: the cheapest once the
-				// bytes it leaves uncovered are charged 3 bits each.
+				// Long match available: relax every candidate at its
+				// full length only, then skip the nodes inside the
+				// cheapest one (the bytes it leaves uncovered are
+				// charged 3 bits each for the comparison).
+				const bool cross = i < tstart && i + longest > tstart
+						&& tstart - i >= 2;
+				const uint32_t tl = (uint32_t)(tstart - i);
 				uint32_t bprice = DP_INF;
-				uint32_t blen = 0, bdist = 0;
-				int bk = -1;
+				uint32_t blen = 0;
 				for (unsigned k = 0; k < 4; ++k) {
-					if (rep_len[k] < 2)
+					const uint32_t l = rep_len[k];
+					if (l < 2)
 						continue;
+					uint32_t q[4] = { r0, r1, r2, r3 };
+					for (unsigned t = k; t > 0; --t)
+						q[t] = q[t - 1];
+					q[0] = nd->reps[k];
 					const uint32_t pr = rep_price[k]
-						+ price_len(&e->m.rep_len, ps, rep_len[k])
-						+ (uint32_t)(longest - rep_len[k])
+						+ price_len(&e->m.rep_len, ps, l);
+					dp_relax(nodes, i + l, n, next_d, next_pen, pr, l, q[0],
+						ST_LONGREP(st), q[0], q[1], q[2], q[3]);
+					if (cross && l > tl)
+						dp_relax(nodes, tstart, n, next_d, next_pen,
+							rep_price[k] + price_len(
+								&e->m.rep_len, ps, tl),
+							tl, q[0], ST_LONGREP(st),
+							q[0], q[1], q[2], q[3]);
+					const uint32_t cmp = pr + (uint32_t)(longest - l)
 							* (3U << PRICE_SHIFT);
-					if (pr < bprice) {
-						bprice = pr;
-						blen = rep_len[k];
-						bdist = nd->reps[k];
-						bk = (int)k;
+					if (cmp < bprice) {
+						bprice = cmp;
+						blen = l;
 					}
 				}
 				for (unsigned j = 0; j < nm; ++j) {
+					const uint32_t l = mlens[j];
+					const uint32_t dj = mdist[j];
 					const uint32_t pr = p_norm
-						+ price_len(&e->m.match_len, ps, mlens[j])
-						+ price_dist(e, mdist[j], mlens[j])
-						+ (uint32_t)(longest - mlens[j])
+						+ price_len(&e->m.match_len, ps, l)
+						+ price_dist(e, dj, l);
+					dp_relax(nodes, i + l, n, next_d, next_pen, pr, l, dj,
+						ST_MATCH(st), dj, r0, r1, r2);
+					if (cross && l > tl)
+						dp_relax(nodes, tstart, n, next_d, next_pen, p_norm
+							+ price_len(&e->m.match_len, ps, tl)
+							+ price_dist(e, dj, tl),
+							tl, dj, ST_MATCH(st), dj, r0, r1, r2);
+					const uint32_t cmp = pr + (uint32_t)(longest - l)
 							* (3U << PRICE_SHIFT);
-					if (pr < bprice) {
-						bprice = pr;
-						blen = mlens[j];
-						bdist = mdist[j];
-						bk = -1;
+					if (cmp < bprice) {
+						bprice = cmp;
+						blen = l;
 					}
 				}
-				// Recompute the true price of the chosen edge.
-				uint32_t pr;
-				if (bk >= 0) {
-					pr = rep_price[bk]
-						+ price_len(&e->m.rep_len, ps, blen);
-					uint32_t q[4] = { r0, r1, r2, r3 };
-					for (int t = bk; t > 0; --t)
-						q[t] = q[t - 1];
-					q[0] = bdist;
-					dp_relax(&nodes[i + blen], pr, blen, bdist,
-						ST_LONGREP(st), q[0], q[1], q[2], q[3]);
-				} else {
-					pr = p_norm
-						+ price_len(&e->m.match_len, ps, blen)
-						+ price_dist(e, bdist, blen);
-					dp_relax(&nodes[i + blen], pr, blen, bdist,
-						ST_MATCH(st), bdist, r0, r1, r2);
-				}
-				skip = i + blen;
+				if (xlen >= 2)
+					dp_relax(nodes, i + xlen, n, next_d, next_pen,
+						p_norm + price_len(&e->m.match_len, ps,
+							xlen) + price_dist(e, next_d, xlen),
+						xlen, next_d, ST_MATCH(st),
+						next_d, r0, r1, r2);
+				// Nodes before the shared tail stay open so that
+				// the parse can reach it through literals as well.
+				if (!cross && i + blen <= tstart)
+					skip = i + blen;
+				else if (!cross && i >= tstart)
+					skip = i + blen;
 			} else {
 				for (unsigned k = 0; k < 4; ++k) {
 					if (rep_len[k] < 2)
@@ -1341,10 +1414,21 @@ dp_block(genc *e, size_t off, size_t n, uint32_t a, size_t si)
 						q[t] = q[t - 1];
 					q[0] = nd->reps[k];
 					for (uint32_t l = 2; l <= rep_len[k]; ++l)
-						dp_relax(&nodes[i + l], rep_price[k]
+						dp_relax(nodes, i + l, n, next_d, next_pen, rep_price[k]
 							+ price_len(&e->m.rep_len, ps, l),
 							l, q[0], ST_LONGREP(st),
 							q[0], q[1], q[2], q[3]);
+				}
+				if (xlen >= 2) {
+					uint32_t pd[4];
+					for (uint32_t t = 0; t < 4; ++t)
+						pd[t] = price_dist(e, next_d, t + 2);
+					for (uint32_t l = 2; l <= xlen; ++l)
+						dp_relax(nodes, i + l, n, next_d, next_pen, p_norm
+							+ price_len(&e->m.match_len, ps, l)
+							+ pd[l < 6 ? l - 2 : 3],
+							l, next_d, ST_MATCH(st),
+							next_d, r0, r1, r2);
 				}
 				uint32_t l = 2;
 				for (unsigned j = 0; j < nm; ++j) {
@@ -1353,7 +1437,7 @@ dp_block(genc *e, size_t off, size_t n, uint32_t a, size_t si)
 					for (uint32_t t = 0; t < 4; ++t)
 						pd[t] = price_dist(e, d, t + 2);
 					for (; l <= mlens[j]; ++l)
-						dp_relax(&nodes[i + l], p_norm
+						dp_relax(nodes, i + l, n, next_d, next_pen, p_norm
 							+ price_len(&e->m.match_len, ps, l)
 							+ pd[l < 6 ? l - 2 : 3],
 							l, d, ST_MATCH(st), d, r0, r1, r2);
@@ -1387,7 +1471,7 @@ dp_block(genc *e, size_t off, size_t n, uint32_t a, size_t si)
 
 
 static void
-encode_text(genc *e, size_t off, size_t n)
+encode_text(genc *e, size_t off, size_t n, uint32_t next_d)
 {
 	const uint64_t out0 = out_position(e);
 	e->st.text_bytes += n;
@@ -1397,7 +1481,8 @@ encode_text(genc *e, size_t off, size_t n)
 		const uint32_t a0 = e->tspans[si].aoff;
 		for (size_t i = 0; i < n; ) {
 			const size_t take = n - i < DP_MAX ? n - i : DP_MAX;
-			dp_block(e, off + i, take, a0 + (uint32_t)i, si);
+			dp_block(e, off + i, take, a0 + (uint32_t)i, si,
+					i + take == n ? next_d : 0);
 			i += take;
 		}
 	} else {
@@ -1465,6 +1550,26 @@ index_piece(genc *e, size_t off, size_t len)
 		}
 		p = q;
 	}
+}
+
+
+#define CS_HBITS 14
+#define CS_K 16
+
+static void
+cs_insert(genc *e, size_t off)
+{
+	if (e->cs_n == e->cs_cap) {
+		e->cs_cap = e->cs_cap * 2 + 4096;
+		e->cs_pos = realloc(e->cs_pos, e->cs_cap * sizeof(uint32_t));
+		e->cs_prev = realloc(e->cs_prev, e->cs_cap * sizeof(uint32_t));
+		if (e->cs_pos == NULL || e->cs_prev == NULL)
+			gxz_die("out of memory");
+	}
+	const uint32_t h = kmer_hash(e->buf + off, CS_K, CS_HBITS);
+	e->cs_pos[e->cs_n] = (uint32_t)off + (uint32_t)e->base;
+	e->cs_prev[e->cs_n] = e->cs_head[h];
+	e->cs_head[h] = ++e->cs_n;
 }
 
 
@@ -1784,13 +1889,13 @@ probe(const genc *e, const uint8_t *D, size_t lo, size_t q, size_t pp,
 
 
 static void
-parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, stats_t *st)
+parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec,
+		stats_t *st)
 {
 	const uint8_t *const D = e->buf;
 	const unsigned k = e->k;
 	size_t p = a;
 	size_t lit = a;
-	uint32_t rec[4] = { 0, 0, 0, 0 };
 	uint32_t d = 0;
 	bool on = false;
 	uint64_t lookups = 0;
@@ -1880,8 +1985,45 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, stats_t *st)
 
 		cand_t best = { C_INF, 0, 0, 0 };
 		probe(e, D, lit, p, p, z, rec, 0, &best, &lookups, &ncands);
+		bool shared = false;
+		if (p == a && a > 0 && D[a - 1] == '\n'
+				&& z - a >= 2 * CS_K) {
+			// Start of a sequence line: previous contigs beginning
+			// with the same bases whose header tail also matches.
+			// The header parse can then use the same distance, so
+			// its entry cost is that of a repeated distance.
+			const uint32_t p32 = (uint32_t)a + (uint32_t)e->base;
+			const uint32_t maxd = a < GXZ_DICT_SIZE
+					? (uint32_t)a : GXZ_DICT_SIZE;
+			const uint64_t w = ld64(D + a);
+			uint32_t c = e->cs_head[kmer_hash(D + a, CS_K, CS_HBITS)];
+			unsigned left = 24;
+			const cand_t before = best;
+			while (c != 0 && left > 0) {
+				const uint32_t dd = p32 - e->cs_pos[c - 1];
+				c = e->cs_prev[c - 1];
+				if (dd - 1 >= maxd) {
+					if (dd - 1 < (UINT32_C(1) << 31))
+						break; // left the dictionary
+					continue;  // ahead of this piece in the wave
+				}
+				--left;
+				if (ld64(D + a - dd) != w
+						|| rec_index(rec, dd) != 4)
+					continue;
+				size_t tmax = a - dd < 48 ? a - dd : 48;
+				const size_t tb = mlen_back(D + a, D + a - dd,
+						tmax);
+				if (tb >= 12)
+					cand_eval(D, a, a, a, z, dd,
+						C_REPN + 16 - (int32_t)tb, e->horizon,
+						&best);
+			}
+			shared = best.d != before.d || best.ms != before.ms
+					|| best.len != before.len;
+		}
 		if (best.cost == C_INF || (best.len < e->min_match
-				&& rec_index(rec, best.d) == 4)) {
+				&& !shared && rec_index(rec, best.d) == 4)) {
 			++p;
 			continue;
 		}
@@ -1919,6 +2061,10 @@ static void
 parse_slice(const genc *e, slice_t *sl, stats_t *st)
 {
 	sl->ntoks = 0;
+	// Recent match distances survive header text: when the previous
+	// genome breaks its contigs at the same places, the diagonal is the
+	// same on both sides of a header.
+	uint32_t rec[4] = { 0, 0, 0, 0 };
 	for (size_t i = 0; i < sl->npieces; ++i) {
 		const piece_t *pc = &sl->pieces[i];
 		if (pc->type == SEG_TEXT) {
@@ -1931,7 +2077,7 @@ parse_slice(const genc *e, slice_t *sl, stats_t *st)
 				n -= l;
 			}
 		} else {
-			parse_dna(e, sl, pc->off, pc->off + pc->len, st);
+			parse_dna(e, sl, pc->off, pc->off + pc->len, rec, st);
 		}
 	}
 }
@@ -1981,7 +2127,7 @@ diag_continues(const genc *e, const slice_t *sl, size_t i)
 
 
 static void
-encode_slice(genc *e, slice_t *sl)
+encode_slice(genc *e, slice_t *sl, const slice_t *next)
 {
 	size_t off = sl->off;
 	for (size_t i = 0; i < sl->ntoks; ++i) {
@@ -2003,7 +2149,15 @@ encode_slice(genc *e, slice_t *sl)
 		if (t.dist == 0) {
 			enc_lit_run(e, off, t.len);
 		} else if (t.dist == TOK_TEXT) {
-			encode_text(e, off, t.len);
+			// Distance of the match that directly follows the span.
+			uint32_t nd = 0;
+			if (i + 1 < sl->ntoks)
+				nd = sl->toks[i + 1].dist;
+			else if (next != NULL && next->ntoks > 0)
+				nd = next->toks[0].dist;
+			if (nd == TOK_TEXT)
+				nd = 0;
+			encode_text(e, off, t.len, nd);
 		} else if (t.len < 2) {
 			enc_lit_run(e, off, t.len);
 		} else if (t.len <= e->demote_max && e->chunk_open
@@ -2087,10 +2241,15 @@ run_wave(genc *e)
 	// Stage 1: index
 	for (size_t j = 0; j < nsl; ++j) {
 		const slice_t *sl = &e->slices[j];
-		for (size_t i = 0; i < sl->npieces; ++i)
-			if (sl->pieces[i].type == SEG_DNA)
-				index_piece(e, sl->pieces[i].off,
-						sl->pieces[i].len);
+		for (size_t i = 0; i < sl->npieces; ++i) {
+			const piece_t *pc = &sl->pieces[i];
+			if (pc->type != SEG_DNA)
+				continue;
+			index_piece(e, pc->off, pc->len);
+			if (pc->len >= 2 * CS_K && pc->off > 0
+					&& e->buf[pc->off - 1] == '\n')
+				cs_insert(e, pc->off);
+		}
 	}
 	double t2 = now_sec();
 	e->st.t_index += t2 - t1;
@@ -2103,7 +2262,8 @@ run_wave(genc *e)
 
 	// Stage 3: encode
 	for (size_t j = 0; j < nsl; ++j)
-		encode_slice(e, &e->slices[j]);
+		encode_slice(e, &e->slices[j],
+				j + 1 < nsl ? &e->slices[j + 1] : NULL);
 	e->done = e->fill;
 	double t4 = now_sec();
 	e->st.t_encode += t4 - t3;
@@ -2312,6 +2472,9 @@ genc_finish(gxz_archive *a)
 	free(e->buf);
 	free(e->head);
 	free(e->chain);
+	free(e->cs_head);
+	free(e->cs_pos);
+	free(e->cs_prev);
 	free(e->ta);
 	free(e->tspans);
 	free(e->ta_blk);
@@ -2389,6 +2552,7 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->slices = xcalloc(e->nslices, sizeof(slice_t));
 	e->head = xcalloc((size_t)1 << e->hbits, sizeof(uint32_t));
 	e->chain = xcalloc((size_t)1 << e->ring_bits, sizeof(uint32_t));
+	e->cs_head = xcalloc((size_t)1 << CS_HBITS, sizeof(uint32_t));
 
 	e->ta_cap = 1U << 22;
 	e->ta = xmalloc(e->ta_cap);
