@@ -140,13 +140,13 @@ gxz_load_genome(const char *path, gxz_buf *g)
 {
 	const int fd = open(path, O_RDONLY);
 	if (fd < 0) {
-		fprintf(stderr, "gxz: %s: %s\n", path, strerror(errno));
+		fprintf(stderr, "bxz: %s: %s\n", path, strerror(errno));
 		return -1;
 	}
 
 	struct stat sb;
 	if (fstat(fd, &sb) != 0) {
-		fprintf(stderr, "gxz: %s: %s\n", path, strerror(errno));
+		fprintf(stderr, "bxz: %s: %s\n", path, strerror(errno));
 		close(fd);
 		return -1;
 	}
@@ -162,7 +162,7 @@ gxz_load_genome(const char *path, gxz_buf *g)
 		if (r < 0) {
 			if (errno == EINTR)
 				continue;
-			fprintf(stderr, "gxz: %s: %s\n", path, strerror(errno));
+			fprintf(stderr, "bxz: %s: %s\n", path, strerror(errno));
 			close(fd);
 			return -1;
 		}
@@ -206,14 +206,14 @@ gxz_load_genome(const char *path, gxz_buf *g)
 				break;
 			}
 			if (ret != Z_OK && !(ret == Z_BUF_ERROR && in_left > 0)) {
-				fprintf(stderr, "gxz: %s: corrupt gzip data (%s)\n",
+				fprintf(stderr, "bxz: %s: corrupt gzip data (%s)\n",
 						path, zs.msg ? zs.msg : "zlib error");
 				inflateEnd(&zs);
 				free(z.buf);
 				return -1;
 			}
 			if (ret == Z_BUF_ERROR && in_left == 0) {
-				fprintf(stderr, "gxz: %s: truncated gzip data\n",
+				fprintf(stderr, "bxz: %s: truncated gzip data\n",
 						path);
 				inflateEnd(&zs);
 				free(z.buf);

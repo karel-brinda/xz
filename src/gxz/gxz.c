@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: 0BSD
 //
-// gxz - bacterial genome archiver emitting MiniPhy-style .tar.xz
+// bxz ("bacterial xz"; called gxz until 2026-11-29) - bacterial genome
+// archiver emitting MiniPhy-style .tar.xz
 //
 // CLI, genome list handling, batching driver.
 
@@ -18,7 +19,7 @@ gxz_die(const char *fmt, ...)
 {
 	va_list ap;
 	va_start(ap, fmt);
-	fputs("gxz: ", stderr);
+	fputs("bxz: ", stderr);
 	vfprintf(stderr, fmt, ap);
 	fputc('\n', stderr);
 	va_end(ap);
@@ -30,9 +31,9 @@ static void
 usage(FILE *f)
 {
 	fputs(
-"Usage: gxz [options] <genome_list.txt> <output.tar.xz>\n"
-"       gxz [options] -i <genome.fa> [-i ...] <output.tar.xz>\n"
-"       gxz [options] -o <output.tar.xz> <genome.fa> [...]\n"
+"Usage: bxz [options] <genome_list.txt> <output.tar.xz>\n"
+"       bxz [options] -i <genome.fa> [-i ...] <output.tar.xz>\n"
+"       bxz [options] -o <output.tar.xz> <genome.fa> [...]\n"
 "\n"
 "Archive bacterial genome FASTA files (raw or .gz) as a MiniPhy-style\n"
 ".tar.xz (ustar members with single-line uppercase FASTA, LZMA2, CRC64)\n"

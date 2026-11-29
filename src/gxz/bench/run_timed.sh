@@ -1,8 +1,8 @@
 #!/bin/sh
-# Timed gxz runs through scripts/timed_run.sh (AGENTS.md Section 4.3):
+# Timed bxz runs through scripts/timed_run.sh (AGENTS.md Section 4.3):
 # one locked timing per dataset, then verification with stock xz + tar
 # outside the lock.
-# Usage: run_timed.sh <gxz-binary> <mode: fast|small|default> <threads> [datasets...]
+# Usage: run_timed.sh <bxz-binary> <mode: fast|small|default> <threads> [datasets...]
 # (run from the xz-bact root). Timings go to
 # benchmarking-files/stage1-claude-fable-5.2-high/timings.tsv; one line per
 # run is appended to .../verify.tsv: experiment, bytes, verify status.
@@ -29,7 +29,7 @@ for ds in "$@"; do
 	dustbin) list=dustbin_01; dir=dustbin__01;;
 	*) echo "unknown dataset $ds" >&2; continue;;
 	esac
-	exp=gxz.$mode.t$thr.$ds.c
+	exp=bxz.$mode.t$thr.$ds.c
 	ar=$OUT/opt_${mode}_t${thr}_$ds.tar.xz
 	scripts/timed_run.sh $A $exp $bin $flag -T$thr -d $dir benchmarking-files/$list.list $ar
 	if v=$(sh "$(dirname "$0")"/verify.sh $ds $ar 2>&1); then ok=OK; else ok=FAIL; fi

@@ -2054,17 +2054,17 @@ endif()
 
 
 #############################################################################
-# gxz - bacterial genome archiver (MiniPhy-style .tar.xz)
+# bxz ("bacterial xz", formerly gxz) - genome archiver (MiniPhy-style .tar.xz)
 #############################################################################
 
-option(XZ_TOOL_GXZ "Build the gxz bacterial genome archiver" ON)
+option(XZ_TOOL_BXZ "Build the bxz bacterial genome archiver" ON)
 
-if(XZ_TOOL_GXZ AND HAVE_ENCODERS)
+if(XZ_TOOL_BXZ AND HAVE_ENCODERS)
     find_package(ZLIB REQUIRED)
     set(THREADS_PREFER_PTHREAD_FLAG TRUE)
     find_package(Threads REQUIRED)
 
-    add_executable(gxz
+    add_executable(bxz
         src/gxz/gxz.c
         src/gxz/gxz.h
         src/gxz/gxz_enc.c
@@ -2072,13 +2072,13 @@ if(XZ_TOOL_GXZ AND HAVE_ENCODERS)
         src/gxz/gxz_stock.c
     )
 
-    target_include_directories(gxz PRIVATE src/liblzma/api)
-    target_compile_definitions(gxz PRIVATE GXZ_HAVE_GENOME_ENGINE)
-    target_link_libraries(gxz PRIVATE liblzma ZLIB::ZLIB Threads::Threads)
+    target_include_directories(bxz PRIVATE src/liblzma/api)
+    target_compile_definitions(bxz PRIVATE GXZ_HAVE_GENOME_ENGINE)
+    target_link_libraries(bxz PRIVATE liblzma ZLIB::ZLIB Threads::Threads)
 
-    install(TARGETS gxz
+    install(TARGETS bxz
             RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
-                    COMPONENT gxz_Runtime)
+                    COMPONENT bxz_Runtime)
 endif()
 
 

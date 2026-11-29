@@ -63,12 +63,16 @@ def main():
     print("| Collection | Mode | Commit | `ctime` (s) | n | `load1` | genomes/s "
           "| Speedup | Archive (B) | Δ size | `cmem` (MB) | SHA-256 |")
     print("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
-    for exp in sorted(runs, key=lambda e: (e.split(".")[1], e.split(".")[2],
-                                           ORDER.index(e.split(".")[3]))):
+    # The tool was called gxz until 2026-11-29: a bxz row supersedes the
+    # gxz row of the same mode, thread count and collection.
+    names = [e for e in runs if e.split(".")[0] in ("gxz", "bxz")
+             and not (e.startswith("gxz.") and "bxz." + e[4:] in runs)]
+    for exp in sorted(names, key=lambda e: (e.split(".")[1], e.split(".")[2],
+                                            ORDER.index(e.split(".")[3]))):
         if prefixes and not any(exp.startswith(p) for p in prefixes):
             continue
         tool, mode, thr, ds, kind = exp.split(".")
-        if kind != "c" or tool != "gxz":
+        if kind != "c" or tool not in ("gxz", "bxz"):
             continue
         rows = runs[exp]
         real = statistics.median(float(r["real_s"]) for r in rows)
