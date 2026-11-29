@@ -421,7 +421,7 @@ main(int argc, char **argv)
 		// Close the active batch at a genome boundary once the soft
 		// limit is reached (or at the end of the input).
 		if (ar != NULL && (k == inputs.n
-				|| (batching && ar->emitted(ar)
+				|| (batching && ar->emitted(ar, opts.batch_bytes)
 					>= opts.batch_bytes))) {
 			if (ar->finish(ar) != 0)
 				gxz_die("write error");

@@ -67,8 +67,9 @@ stock_add(gxz_archive *a, const char *name, const uint8_t *data, size_t len)
 
 
 static uint64_t
-stock_emitted(gxz_archive *a)
+stock_emitted(gxz_archive *a, uint64_t limit)
 {
+	(void)limit;
 	return ((stock_archive *)a)->emitted;
 }
 

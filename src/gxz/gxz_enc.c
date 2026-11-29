@@ -59,11 +59,9 @@ ld32(const uint8_t *p)
 #endif
 
 
-/// Length of the common prefix of a and b, at most max bytes.
 GXZ_INLINE size_t
-mlen(const uint8_t *a, const uint8_t *b, size_t max)
+mlen_tail(const uint8_t *a, const uint8_t *b, size_t i, size_t max)
 {
-	size_t i = 0;
 	while (i + 8 <= max) {
 		const uint64_t x = ld64(a + i) ^ ld64(b + i);
 		if (x != 0)
@@ -73,6 +71,105 @@ mlen(const uint8_t *a, const uint8_t *b, size_t max)
 	while (i < max && a[i] == b[i])
 		++i;
 	return i;
+}
+
+// Long extensions (multi-kb copies between clonal genomes) are compared
+// 16 or 32 bytes at a time; the variant is chosen once at start-up.
+#if defined(__x86_64__) || defined(_M_X64)
+#	include <immintrin.h>
+
+static size_t
+mlen_long_sse2(const uint8_t *a, const uint8_t *b, size_t i, size_t max)
+{
+	while (i + 16 <= max) {
+		const __m128i x = _mm_loadu_si128((const __m128i *)(a + i));
+		const __m128i y = _mm_loadu_si128((const __m128i *)(b + i));
+		const unsigned m = (unsigned)_mm_movemask_epi8(
+				_mm_cmpeq_epi8(x, y)) ^ 0xFFFFU;
+		if (m != 0)
+			return i + (unsigned)__builtin_ctz(m);
+		i += 16;
+	}
+	return mlen_tail(a, b, i, max);
+}
+
+__attribute__((target("avx2")))
+static size_t
+mlen_long_avx2(const uint8_t *a, const uint8_t *b, size_t i, size_t max)
+{
+	while (i + 32 <= max) {
+		const __m256i x = _mm256_loadu_si256((const __m256i *)(a + i));
+		const __m256i y = _mm256_loadu_si256((const __m256i *)(b + i));
+		const unsigned m = ~(unsigned)_mm256_movemask_epi8(
+				_mm256_cmpeq_epi8(x, y));
+		if (m != 0)
+			return i + (unsigned)__builtin_ctz(m);
+		i += 32;
+	}
+	return mlen_tail(a, b, i, max);
+}
+
+static size_t (*mlen_long)(const uint8_t *, const uint8_t *, size_t, size_t)
+		= &mlen_long_sse2;
+
+static void
+simd_init(void)
+{
+	__builtin_cpu_init();
+	if (__builtin_cpu_supports("avx2"))
+		mlen_long = &mlen_long_avx2;
+}
+
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+#	include <arm_neon.h>
+
+static size_t
+mlen_long(const uint8_t *a, const uint8_t *b, size_t i, size_t max)
+{
+	while (i + 16 <= max) {
+		const uint8x16_t eq = vceqq_u8(vld1q_u8(a + i), vld1q_u8(b + i));
+		// 4 bits per byte: narrow the comparison mask to 64 bits.
+		const uint64_t m = ~vget_lane_u64(vreinterpret_u64_u8(
+				vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)), 0);
+		if (m != 0)
+			return i + (ctz64(m) >> 2);
+		i += 16;
+	}
+	return mlen_tail(a, b, i, max);
+}
+
+static void simd_init(void) { }
+
+#else
+
+static size_t
+mlen_long(const uint8_t *a, const uint8_t *b, size_t i, size_t max)
+{
+	return mlen_tail(a, b, i, max);
+}
+
+static void simd_init(void) { }
+
+#endif
+
+
+/// Length of the common prefix of a and b, at most max bytes.
+GXZ_INLINE size_t
+mlen(const uint8_t *a, const uint8_t *b, size_t max)
+{
+	// Most comparisons end within a few words; only survivors pay the
+	// call into the wide loop.
+	size_t i = 0;
+	const size_t head = max < 32 ? max : 32;
+	while (i + 8 <= head) {
+		const uint64_t x = ld64(a + i) ^ ld64(b + i);
+		if (x != 0)
+			return i + (ctz64(x) >> 3);
+		i += 8;
+	}
+	if (max <= 32)
+		return mlen_tail(a, b, i, max);
+	return mlen_long(a, b, i, max);
 }
 
 
@@ -2129,7 +2226,12 @@ GXZ_INLINE void
 cand_eval(const uint8_t *D, size_t lo, size_t q, size_t pp, size_t z,
 		uint32_t d, int32_t entry, size_t horizon, cand_t *best)
 {
-	const size_t f = 8 + mlen(D + pp + 8, D + pp + 8 - d, z - (pp + 8));
+	// Candidates are ranked on a bounded window; the winner is extended
+	// to its full length afterwards (cand_finish).
+	size_t fmax = z - (pp + 8);
+	if (fmax > 64 * horizon)
+		fmax = 64 * horizon;
+	const size_t f = 8 + mlen(D + pp + 8, D + pp + 8 - d, fmax);
 	size_t bmax = pp - lo;
 	if (bmax > pp - d)
 		bmax = pp - d;
@@ -2147,6 +2249,16 @@ cand_eval(const uint8_t *D, size_t lo, size_t q, size_t pp, size_t z,
 		best->ms = ms;
 		best->len = b + f;
 	}
+}
+
+
+/// Extend the selected candidate to its full exact length.
+GXZ_INLINE void
+cand_finish(const uint8_t *D, size_t z, cand_t *c)
+{
+	const size_t e = c->ms + c->len;
+	if (e < z && D[e] == D[e - c->d])
+		c->len += mlen(D + e, D + e - c->d, z - e);
 }
 
 
@@ -2274,6 +2386,7 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec)
 					const bool acceptable = best.len >= e->min_match
 						|| rec_index(rec, best.d) < 4;
 					if (acceptable && best.cost + 16 < cost_a) {
+						cand_finish(D, z, &best);
 						tok_lits(sl, best.ms - p);
 						tok_match(sl, best.len, best.d);
 						d = best.d;
@@ -2403,6 +2516,7 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec)
 			// then emit: literals, left extension, anchor match.
 			tok_t tmp[DIAG_TMP];
 			unsigned ntmp = 0;
+			cand_finish(D, z, &best);
 			size_t y = best.ms;
 			if (best.ms > lit)
 				y = diag_back(e, D, lit, best.ms, best.d, tmp,
@@ -2753,10 +2867,25 @@ genc_add(gxz_archive *a, const char *name, const uint8_t *data, size_t len)
 
 
 static uint64_t
-genc_emitted(gxz_archive *a)
+genc_emitted(gxz_archive *a, uint64_t limit)
 {
-	const genc *e = (const genc *)a;
-	return e->emitted + e->olen;
+	genc *e = (genc *)a;
+	const uint64_t pending = e->fill - e->done;
+	if (pending > 0) {
+		// Estimate the compressed size of the buffered input from
+		// the ratio so far (2 bits per byte before any output) and
+		// encode it now if the batch limit may have been reached.
+		const uint64_t out = e->emitted + e->olen;
+		const uint64_t in = e->done;
+		const uint64_t est = in > 0 && out < in
+				? pending / (in / (out + 1) + 1) : pending / 4;
+		if (out + est + (64U << 10) >= limit) {
+			if (run_wave(e) != 0)
+				gxz_die("write error");
+		}
+	}
+	return e->emitted + e->olen + (e->chunk_open
+			? (size_t)(e->rc.out - e->cbuf) : 0);
 }
 
 
@@ -2893,6 +3022,7 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	static bool tables_ready = false;
 	if (!tables_ready) {
 		price_init();
+		simd_init();
 		tables_ready = true;
 	}
 
@@ -2952,8 +3082,8 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->pb_mask = (1U << e->pb) - 1;
 	e->lp_mask = (1U << e->lp) - 1;
 
-	e->cap = (size_t)GXZ_DICT_SIZE + e->slice_size * e->nslices
-			+ (GXZ_DICT_SIZE / 2);
+	// One slide (a 64 MiB memmove) per 128 MiB of input.
+	e->cap = (size_t)GXZ_DICT_SIZE * 3 + e->slice_size * e->nslices;
 	e->buf = xmalloc(e->cap + 64);
 	e->slices = xcalloc(e->nslices, sizeof(slice_t));
 	if (opts->threads > 1)

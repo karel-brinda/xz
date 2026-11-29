@@ -94,8 +94,12 @@ struct gxz_archive {
 	/// buffer is only valid during the call.
 	int (*add)(gxz_archive *a, const char *name,
 			const uint8_t *data, size_t len);
-	/// Compressed bytes emitted so far (lower bound; used by batching).
-	uint64_t (*emitted)(gxz_archive *a);
+	/// Compressed bytes produced so far, for soft size batching. Called
+	/// at genome boundaries with the batch limit: an engine that buffers
+	/// input encodes it first when the limit may have been reached, so
+	/// that the answer is exact near the limit and a lower bound
+	/// otherwise.
+	uint64_t (*emitted)(gxz_archive *a, uint64_t limit);
 	/// Write tar EOF, finish the .xz Stream, close the file, free.
 	int (*finish)(gxz_archive *a);
 };
