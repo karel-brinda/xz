@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: 0BSD
+//
+// gxz - bacterial genome archiver emitting MiniPhy-style .tar.xz
+//
+// Shared declarations: input normalization, ustar framing, engines.
+
+#ifndef GXZ_H
+#define GXZ_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#	define GXZ_LIKELY(x) __builtin_expect(!!(x), 1)
+#	define GXZ_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#	define GXZ_INLINE static inline __attribute__((always_inline))
+#	define GXZ_NOINLINE __attribute__((noinline))
+#else
+#	define GXZ_LIKELY(x) (x)
+#	define GXZ_UNLIKELY(x) (x)
+#	define GXZ_INLINE static inline
+#	define GXZ_NOINLINE
+#endif
+
+#define GXZ_DICT_SIZE (UINT32_C(1) << 26) // 64 MiB, preset -9
+
+////////////////////////////////////////////////////////////////////////
+// Input: FASTA loading + MiniPhy normalization, ustar headers
+////////////////////////////////////////////////////////////////////////
+
+typedef struct {
+	uint8_t *buf;
+	size_t len;
+	size_t cap;
+} gxz_buf;
+
+/// Normalize FASTA into ">header\nSEQUENCE\n" records: unwrap sequence
+/// lines, strip CR, skip blank lines, uppercase ASCII sequence letters,
+/// keep header lines verbatim. dst may equal src (in-place) provided the
+/// buffer has room for n + 1 bytes; returns SIZE_MAX if in-place output
+/// would overtake the input (records with empty sequences), in which case
+/// the caller must retry out-of-place with a buffer of 2 * n + 2 bytes.
+size_t gxz_normalize(uint8_t *dst, const uint8_t *src, size_t n);
+
+/// Load (raw or gzip) and normalize one genome. Returns 0 on success.
+int gxz_load_genome(const char *path, gxz_buf *g);
+
+/// Archive member name: [dir/]basename with a trailing ".gz" stripped.
+/// Returns malloc'd string.
+char *gxz_member_name(const char *path, const char *dir);
+
+/// Write the ustar header(s) for a regular file. Returns the number of
+/// bytes written (512, or more when a PAX extended header is required).
+/// out must have room for 2048 + 2 * strlen(name) bytes.
+size_t gxz_tar_header(uint8_t *out, const char *name, uint64_t size);
+
+////////////////////////////////////////////////////////////////////////
+// Options
+////////////////////////////////////////////////////////////////////////
+
+enum gxz_engine {
+	GXZ_ENGINE_GENOME = 0, // domain-specific LZMA2 encoder (default)
+	GXZ_ENGINE_STOCK = 1,  // liblzma preset encoder (reference path)
+};
+
+enum gxz_mode {
+	GXZ_MODE_DEFAULT = 0,
+	GXZ_MODE_SMALL = 1,
+	GXZ_MODE_FAST = 2,
+};
+
+typedef struct {
+	int threads;
+	int level; // 0..9
+	enum gxz_mode mode;
+	enum gxz_engine engine;
+	const char *dir;      // archive directory prefix or NULL
+	uint64_t batch_bytes; // 0 = disabled
+	int verbose;
+	// Tuning overrides (0 / negative = preset default); see gxz_enc.c.
+	int tune[16];
+} gxz_opts;
+
+////////////////////////////////////////////////////////////////////////
+// Archive writer interface (one .tar.xz per instance)
+////////////////////////////////////////////////////////////////////////
+
+typedef struct gxz_archive gxz_archive;
+
+struct gxz_archive {
+	/// Append one tar member (header + payload + padding). The payload
+	/// buffer is only valid during the call.
+	int (*add)(gxz_archive *a, const char *name,
+			const uint8_t *data, size_t len);
+	/// Compressed bytes emitted so far (lower bound; used by batching).
+	uint64_t (*emitted)(gxz_archive *a);
+	/// Write tar EOF, finish the .xz Stream, close the file, free.
+	int (*finish)(gxz_archive *a);
+};
+
+gxz_archive *gxz_stock_open(FILE *out, const gxz_opts *opts);
+
+void gxz_die(const char *fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+	__attribute__((format(printf, 1, 2), noreturn))
+#endif
+	;
+
+#endif

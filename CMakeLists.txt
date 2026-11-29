@@ -2054,6 +2054,33 @@ endif()
 
 
 #############################################################################
+# gxz - bacterial genome archiver (MiniPhy-style .tar.xz)
+#############################################################################
+
+option(XZ_TOOL_GXZ "Build the gxz bacterial genome archiver" ON)
+
+if(XZ_TOOL_GXZ AND HAVE_ENCODERS)
+    find_package(ZLIB REQUIRED)
+    set(THREADS_PREFER_PTHREAD_FLAG TRUE)
+    find_package(Threads REQUIRED)
+
+    add_executable(gxz
+        src/gxz/gxz.c
+        src/gxz/gxz.h
+        src/gxz/gxz_in.c
+        src/gxz/gxz_stock.c
+    )
+
+    target_include_directories(gxz PRIVATE src/liblzma/api)
+    target_link_libraries(gxz PRIVATE liblzma ZLIB::ZLIB Threads::Threads)
+
+    install(TARGETS gxz
+            RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+                    COMPONENT gxz_Runtime)
+endif()
+
+
+#############################################################################
 # lzmainfo
 #############################################################################
 

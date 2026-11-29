@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: 0BSD
+//
+// gxz - bacterial genome archiver emitting MiniPhy-style .tar.xz
+//
+// CLI, genome list handling, batching driver.
+
+#include "gxz.h"
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+
+void
+gxz_die(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	fputs("gxz: ", stderr);
+	vfprintf(stderr, fmt, ap);
+	fputc('\n', stderr);
+	va_end(ap);
+	exit(1);
+}
+
+
+static void
+usage(FILE *f)
+{
+	fputs(
+"Usage: gxz [options] <genome_list.txt> <output.tar.xz>\n"
+"       gxz [options] -i <genome.fa> [-i ...] <output.tar.xz>\n"
+"       gxz [options] -o <output.tar.xz> <genome.fa> [...]\n"
+"\n"
+"Archive bacterial genome FASTA files (raw or .gz) as a MiniPhy-style\n"
+".tar.xz (ustar members with single-line uppercase FASTA, LZMA2, CRC64)\n"
+"that decompresses with stock xz / tar.\n"
+"\n"
+"  -T, --threads=N     compute threads (default 1; 0 = all cores)\n"
+"  -d, --dir=DIR       directory prefix of archive members (--prefix)\n"
+"      --small         tightest ratio preset (64 MiB dictionary)\n"
+"      --fast          maximum throughput preset (64 MiB dictionary)\n"
+"  -0 ... -9           accepted for compatibility (-9 default)\n"
+"      --batch-size=S  soft compressed size per archive in MB\n"
+"                      (e.g. 50, 100M, 1G); writes <prefix>__NNNN.tar.xz\n"
+"  -i FILE             genome FASTA input (repeatable)\n"
+"  -o FILE             output archive; positional args are genomes\n"
+"      --stock         use the unmodified liblzma -9 encoder\n"
+"  -v, --verbose       print statistics to stderr\n"
+"  -h, --help          this help\n", f);
+}
+
+
+typedef struct {
+	char **v;
+	size_t n;
+	size_t cap;
+} strvec;
+
+
+static void
+strvec_push(strvec *sv, const char *s, size_t len)
+{
+	if (sv->n == sv->cap) {
+		sv->cap = sv->cap ? sv->cap * 2 : 256;
+		sv->v = realloc(sv->v, sv->cap * sizeof(char *));
+		if (sv->v == NULL)
+			gxz_die("out of memory");
+	}
+	char *c = malloc(len + 1);
+	if (c == NULL)
+		gxz_die("out of memory");
+	memcpy(c, s, len);
+	c[len] = '\0';
+	sv->v[sv->n++] = c;
+}
+
+
+static void
+read_list(const char *path, strvec *sv)
+{
+	FILE *f = strcmp(path, "-") == 0 ? stdin : fopen(path, "rb");
+	if (f == NULL)
+		gxz_die("%s: %s", path, strerror(errno));
+
+	size_t cap = 1 << 16;
+	size_t n = 0;
+	char *buf = malloc(cap);
+	if (buf == NULL)
+		gxz_die("out of memory");
+	for (;;) {
+		if (n == cap) {
+			cap *= 2;
+			buf = realloc(buf, cap);
+			if (buf == NULL)
+				gxz_die("out of memory");
+		}
+		const size_t r = fread(buf + n, 1, cap - n, f);
+		if (r == 0)
+			break;
+		n += r;
+	}
+	if (ferror(f))
+		gxz_die("%s: read error", path);
+	if (f != stdin)
+		fclose(f);
+
+	size_t i = 0;
+	while (i < n) {
+		size_t j = i;
+		while (j < n && buf[j] != '\n')
+			++j;
+		size_t e = j;
+		while (e > i && (buf[e - 1] == '\r' || buf[e - 1] == ' '
+				|| buf[e - 1] == '\t'))
+			--e;
+		size_t b = i;
+		while (b < e && (buf[b] == ' ' || buf[b] == '\t'))
+			++b;
+		if (e > b)
+			strvec_push(sv, buf + b, e - b);
+		i = j + 1;
+	}
+	free(buf);
+}
+
+
+static uint64_t
+parse_size_mb(const char *s)
+{
+	char *end;
+	errno = 0;
+	const double v = strtod(s, &end);
+	if (end == s || errno != 0 || v < 0)
+		gxz_die("invalid size: %s", s);
+	double mul = 1e6;
+	if (*end != '\0') {
+		switch (*end) {
+		case 'k': case 'K': mul = 1e3; break;
+		case 'm': case 'M': mul = 1e6; break;
+		case 'g': case 'G': mul = 1e9; break;
+		case 'b': case 'B': mul = 1; break;
+		default: gxz_die("invalid size suffix: %s", s);
+		}
+		++end;
+		// Accept "MB", "MiB"-style tails loosely (decimal semantics).
+		while (*end == 'i' || *end == 'b' || *end == 'B')
+			++end;
+		if (*end != '\0')
+			gxz_die("invalid size: %s", s);
+	}
+	const double b = v * mul;
+	if (b >= 1.8e19)
+		gxz_die("size too large: %s", s);
+	return (uint64_t)(b + 0.5);
+}
+
+
+// Returns the option argument for "-x VAL", "-xVAL", "--long VAL" or
+// "--long=VAL"; advances *i when the value is a separate argv element.
+static const char *
+opt_arg(int argc, char **argv, int *i, const char *inl)
+{
+	if (inl != NULL)
+		return inl;
+	if (*i + 1 >= argc)
+		gxz_die("option %s requires an argument", argv[*i]);
+	return argv[++*i];
+}
+
+
+static bool
+long_opt(const char *arg, const char *name, const char **inl)
+{
+	const size_t n = strlen(name);
+	if (strncmp(arg, name, n) != 0)
+		return false;
+	if (arg[n] == '\0') {
+		*inl = NULL;
+		return true;
+	}
+	if (arg[n] == '=') {
+		*inl = arg + n + 1;
+		return true;
+	}
+	return false;
+}
+
+
+extern gxz_archive *gxz_genome_open(FILE *out, const gxz_opts *opts);
+
+
+static gxz_archive *
+archive_open(FILE *out, const gxz_opts *opts)
+{
+#ifdef GXZ_HAVE_GENOME_ENGINE
+	if (opts->engine == GXZ_ENGINE_GENOME)
+		return gxz_genome_open(out, opts);
+#endif
+	return gxz_stock_open(out, opts);
+}
+
+
+static FILE *
+open_out(const char *path)
+{
+	if (strcmp(path, "-") == 0)
+		return stdout;
+	FILE *f = fopen(path, "wb");
+	if (f == NULL)
+		gxz_die("%s: %s", path, strerror(errno));
+	return f;
+}
+
+
+int
+main(int argc, char **argv)
+{
+	gxz_opts opts;
+	memset(&opts, 0, sizeof(opts));
+	opts.threads = 1;
+	opts.level = 9;
+#ifdef GXZ_HAVE_GENOME_ENGINE
+	opts.engine = GXZ_ENGINE_GENOME;
+#else
+	opts.engine = GXZ_ENGINE_STOCK;
+#endif
+
+	strvec inputs = { NULL, 0, 0 };
+	strvec pos = { NULL, 0, 0 };
+	const char *out_path = NULL;
+	bool have_i = false;
+	bool no_more_opts = false;
+
+	for (int i = 1; i < argc; ++i) {
+		const char *a = argv[i];
+		const char *inl = NULL;
+
+		if (no_more_opts || a[0] != '-' || a[1] == '\0') {
+			strvec_push(&pos, a, strlen(a));
+			continue;
+		}
+
+		if (a[1] == '-') {
+			if (a[2] == '\0') {
+				no_more_opts = true;
+			} else if (long_opt(a, "--threads", &inl)) {
+				opts.threads = atoi(opt_arg(argc, argv, &i, inl));
+			} else if (long_opt(a, "--dir", &inl)
+					|| long_opt(a, "--prefix", &inl)) {
+				opts.dir = opt_arg(argc, argv, &i, inl);
+			} else if (long_opt(a, "--batch-size", &inl)
+					|| long_opt(a, "--max-size", &inl)) {
+				opts.batch_bytes = parse_size_mb(
+						opt_arg(argc, argv, &i, inl));
+			} else if (strcmp(a, "--small") == 0) {
+				opts.mode = GXZ_MODE_SMALL;
+			} else if (strcmp(a, "--fast") == 0) {
+				opts.mode = GXZ_MODE_FAST;
+			} else if (strcmp(a, "--stock") == 0) {
+				opts.engine = GXZ_ENGINE_STOCK;
+			} else if (strcmp(a, "--verbose") == 0) {
+				++opts.verbose;
+			} else if (long_opt(a, "--tune", &inl)) {
+				// --tune=IDX:VALUE[,IDX:VALUE...] (development)
+				const char *t = opt_arg(argc, argv, &i, inl);
+				while (*t != '\0') {
+					char *e;
+					const long idx = strtol(t, &e, 10);
+					if (*e != ':' || idx < 0 || idx >= 16)
+						gxz_die("invalid --tune");
+					opts.tune[idx] = (int)strtol(e + 1, &e, 10);
+					t = (*e == ',') ? e + 1 : e;
+					if (*e != ',' && *e != '\0')
+						gxz_die("invalid --tune");
+				}
+			} else if (strcmp(a, "--help") == 0) {
+				usage(stdout);
+				return 0;
+			} else {
+				gxz_die("unknown option: %s (try --help)", a);
+			}
+			continue;
+		}
+
+		// Short options (possibly clustered: -9v, -T4, -dDIR).
+		for (const char *c = a + 1; *c != '\0'; ++c) {
+			if (*c >= '0' && *c <= '9') {
+				opts.level = *c - '0';
+			} else if (*c == 'v') {
+				++opts.verbose;
+			} else if (*c == 'h') {
+				usage(stdout);
+				return 0;
+			} else if (*c == 'T' || *c == 'd' || *c == 'i'
+					|| *c == 'o') {
+				const char *val = opt_arg(argc, argv, &i,
+						c[1] != '\0' ? c + 1 : NULL);
+				if (*c == 'T') {
+					opts.threads = atoi(val);
+				} else if (*c == 'd') {
+					opts.dir = val;
+				} else if (*c == 'i') {
+					strvec_push(&inputs, val, strlen(val));
+					have_i = true;
+				} else {
+					out_path = val;
+				}
+				break;
+			} else {
+				gxz_die("unknown option: -%c (try --help)", *c);
+			}
+		}
+	}
+
+	if (out_path != NULL) {
+		// -o OUT: every positional argument is a genome file.
+		for (size_t k = 0; k < pos.n; ++k)
+			strvec_push(&inputs, pos.v[k], strlen(pos.v[k]));
+	} else if (have_i) {
+		if (pos.n != 1)
+			gxz_die("expected exactly one output path with -i "
+					"(try --help)");
+		out_path = pos.v[0];
+	} else {
+		if (pos.n != 2) {
+			usage(stderr);
+			return 2;
+		}
+		read_list(pos.v[0], &inputs);
+		out_path = pos.v[1];
+	}
+
+	if (opts.threads < 0)
+		gxz_die("invalid thread count");
+	if (opts.threads == 0) {
+		const long nc = sysconf(_SC_NPROCESSORS_ONLN);
+		opts.threads = nc > 0 ? (int)nc : 1;
+	}
+	if (opts.threads > 64)
+		opts.threads = 64;
+
+	if (opts.dir != NULL && opts.dir[0] == '\0')
+		opts.dir = NULL;
+
+	const bool batching = opts.batch_bytes > 0;
+	char *prefix = NULL;
+	char *dir_base = NULL;
+	if (batching) {
+		if (strcmp(out_path, "-") == 0)
+			gxz_die("--batch-size cannot write to stdout");
+		size_t plen = strlen(out_path);
+		if (plen >= 7 && strcmp(out_path + plen - 7, ".tar.xz") == 0)
+			plen -= 7;
+		prefix = malloc(plen + 32);
+		if (prefix == NULL)
+			gxz_die("out of memory");
+		memcpy(prefix, out_path, plen);
+		prefix[plen] = '\0';
+		if (opts.dir != NULL) {
+			size_t dlen = strlen(opts.dir);
+			while (dlen > 0 && opts.dir[dlen - 1] == '/')
+				--dlen;
+			dir_base = malloc(dlen + 1);
+			if (dir_base == NULL)
+				gxz_die("out of memory");
+			memcpy(dir_base, opts.dir, dlen);
+			dir_base[dlen] = '\0';
+		}
+	}
+
+	gxz_buf g = { NULL, 0, 0 };
+	gxz_archive *ar = NULL;
+	FILE *out = NULL;
+	unsigned batch_no = 0;
+	char *batch_dir = NULL;
+	char *batch_path = NULL;
+	int ret = 0;
+
+	for (size_t k = 0; k <= inputs.n; ++k) {
+		// Close the active batch at a genome boundary once the soft
+		// limit is reached (or at the end of the input).
+		if (ar != NULL && (k == inputs.n
+				|| (batching && ar->emitted(ar)
+					>= opts.batch_bytes))) {
+			if (ar->finish(ar) != 0)
+				gxz_die("write error");
+			ar = NULL;
+			if (out != stdout && fclose(out) != 0)
+				gxz_die("write error: %s", strerror(errno));
+			if (out == stdout && fflush(out) != 0)
+				gxz_die("write error: %s", strerror(errno));
+			out = NULL;
+		}
+
+		if (ar == NULL && (k < inputs.n || batch_no == 0)) {
+			++batch_no;
+			if (batching) {
+				free(batch_path);
+				const size_t plen = strlen(prefix);
+				batch_path = malloc(plen + 32);
+				if (batch_path == NULL)
+					gxz_die("out of memory");
+				snprintf(batch_path, plen + 32, "%s__%04u.tar.xz",
+						prefix, batch_no);
+				out = open_out(batch_path);
+				if (dir_base != NULL) {
+					free(batch_dir);
+					const size_t dlen = strlen(dir_base);
+					batch_dir = malloc(dlen + 32);
+					if (batch_dir == NULL)
+						gxz_die("out of memory");
+					snprintf(batch_dir, dlen + 32, "%s__%04u",
+							dir_base, batch_no);
+				}
+			} else {
+				out = open_out(out_path);
+			}
+			ar = archive_open(out, &opts);
+			if (ar == NULL)
+				gxz_die("cannot initialize encoder");
+		}
+
+		if (k == inputs.n) {
+			if (ar != NULL) {
+				// Empty input list: emit an empty archive.
+				if (ar->finish(ar) != 0)
+					gxz_die("write error");
+				ar = NULL;
+				if (out != stdout && fclose(out) != 0)
+					gxz_die("write error: %s", strerror(errno));
+				if (out == stdout && fflush(out) != 0)
+					gxz_die("write error: %s", strerror(errno));
+			}
+			break;
+		}
+
+		if (gxz_load_genome(inputs.v[k], &g) != 0) {
+			ret = 1;
+			break;
+		}
+		char *name = gxz_member_name(inputs.v[k],
+				batching ? batch_dir : opts.dir);
+		if (ar->add(ar, name, g.buf, g.len) != 0)
+			gxz_die("write error");
+		free(name);
+	}
+
+	if (ret != 0) {
+		// Do not leave a truncated archive behind.
+		if (out != NULL && out != stdout) {
+			fclose(out);
+			remove(batching ? batch_path : out_path);
+		}
+		return ret;
+	}
+
+	free(g.buf);
+	return 0;
+}
