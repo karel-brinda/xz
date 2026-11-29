@@ -2355,30 +2355,30 @@ endif()
 
 
 #############################################################################
-# gxz (bacterial genome-to-.tar.xz archiver)
+# bxz (bacterial genome-to-.tar.xz archiver; renamed from gxz 2026-11-29)
 #############################################################################
 
-option(XZ_TOOL_GXZ "Build and install the gxz bacterial genome archiver" ON)
+option(XZ_TOOL_BXZ "Build and install the bxz bacterial genome archiver" ON)
 
-if(XZ_TOOL_GXZ AND HAVE_ENCODERS)
+if(XZ_TOOL_BXZ AND HAVE_ENCODERS)
     find_package(ZLIB REQUIRED)
 
-    add_executable(gxz
+    add_executable(bxz
         src/gxz/gxz.c
     )
 
-    target_include_directories(gxz PRIVATE
+    target_include_directories(bxz PRIVATE
         src/common
         src/liblzma/api
     )
 
-    target_link_libraries(gxz PRIVATE liblzma ZLIB::ZLIB)
+    target_link_libraries(bxz PRIVATE liblzma ZLIB::ZLIB)
 
     if(USE_POSIX_THREADS)
-        target_link_libraries(gxz PRIVATE Threads::Threads)
+        target_link_libraries(bxz PRIVATE Threads::Threads)
     endif()
 
-    install(TARGETS gxz
+    install(TARGETS bxz
             RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
                     COMPONENT xz_Runtime)
 endif()

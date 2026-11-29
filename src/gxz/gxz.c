@@ -72,7 +72,7 @@ write_all_fd(int fd, const uint8_t *buf, size_t size)
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
-			fprintf(stderr, "gxz: write error: %s\n",
+			fprintf(stderr, "bxz: write error: %s\n",
 					strerror(errno));
 			return false;
 		}
@@ -289,7 +289,7 @@ load_and_normalize_genome(const char *path, bool is_gz_ext, byte_buf *out)
 
 	int fd = open(path, O_RDONLY);
 	if (fd < 0) {
-		fprintf(stderr, "gxz: cannot open '%s': %s\n",
+		fprintf(stderr, "bxz: cannot open '%s': %s\n",
 				path, strerror(errno));
 		return false;
 	}
@@ -303,14 +303,14 @@ load_and_normalize_genome(const char *path, bool is_gz_ext, byte_buf *out)
 		gzFile gz = gzdopen(fd, "rb");
 		if (gz == NULL) {
 			close(fd);
-			fprintf(stderr, "gxz: gzdopen failed on '%s'\n", path);
+			fprintf(stderr, "bxz: gzdopen failed on '%s'\n", path);
 			return false;
 		}
 		(void)gzbuffer(gz, 256U << 10);
 
 		if (!buf_reserve(out, 2U << 20)) {
 			gzclose(gz);
-			fprintf(stderr, "gxz: out of memory reading '%s'\n", path);
+			fprintf(stderr, "bxz: out of memory reading '%s'\n", path);
 			return false;
 		}
 
@@ -319,7 +319,7 @@ load_and_normalize_genome(const char *path, bool is_gz_ext, byte_buf *out)
 				if (!buf_reserve(out, out->size + (1U << 20))) {
 					gzclose(gz);
 					fprintf(stderr,
-							"gxz: out of memory reading '%s'\n",
+							"bxz: out of memory reading '%s'\n",
 							path);
 					return false;
 				}
@@ -331,7 +331,7 @@ load_and_normalize_genome(const char *path, bool is_gz_ext, byte_buf *out)
 			if (got < 0) {
 				int errnum = 0;
 				const char *msg = gzerror(gz, &errnum);
-				fprintf(stderr, "gxz: gzip read error on '%s': %s\n",
+				fprintf(stderr, "bxz: gzip read error on '%s': %s\n",
 						path, msg ? msg : "unknown");
 				gzclose(gz);
 				return false;
@@ -341,13 +341,13 @@ load_and_normalize_genome(const char *path, bool is_gz_ext, byte_buf *out)
 			out->size += (size_t)got;
 		}
 		if (gzclose(gz) != Z_OK) {
-			fprintf(stderr, "gxz: gzip close error on '%s'\n", path);
+			fprintf(stderr, "bxz: gzip close error on '%s'\n", path);
 			return false;
 		}
 	} else {
 		struct stat st;
 		if (fstat(fd, &st) != 0) {
-			fprintf(stderr, "gxz: fstat failed on '%s': %s\n",
+			fprintf(stderr, "bxz: fstat failed on '%s': %s\n",
 					path, strerror(errno));
 			close(fd);
 			return false;
@@ -356,7 +356,7 @@ load_and_normalize_genome(const char *path, bool is_gz_ext, byte_buf *out)
 			size_t fsz = (size_t)st.st_size;
 			if (!buf_reserve(out, fsz + 4)) {
 				close(fd);
-				fprintf(stderr, "gxz: out of memory reading '%s'\n",
+				fprintf(stderr, "bxz: out of memory reading '%s'\n",
 						path);
 				return false;
 			}
@@ -367,7 +367,7 @@ load_and_normalize_genome(const char *path, bool is_gz_ext, byte_buf *out)
 				if (n < 0) {
 					if (errno == EINTR)
 						continue;
-					fprintf(stderr, "gxz: read error on '%s': %s\n",
+					fprintf(stderr, "bxz: read error on '%s': %s\n",
 							path, strerror(errno));
 					close(fd);
 					return false;
@@ -433,7 +433,7 @@ build_ustar_header(uint8_t hdr[512], const char *member_name, uint64_t size)
 		}
 		if (split == NULL) {
 			fprintf(stderr,
-					"gxz: member path too long for POSIX ustar: '%s'\n",
+					"bxz: member path too long for POSIX ustar: '%s'\n",
 					member_name);
 			return false;
 		}
@@ -444,7 +444,7 @@ build_ustar_header(uint8_t hdr[512], const char *member_name, uint64_t size)
 	}
 
 	if (size >= (UINT64_C(1) << 33)) {
-		fprintf(stderr, "gxz: genome exceeds 8 GiB ustar limit\n");
+		fprintf(stderr, "bxz: genome exceeds 8 GiB ustar limit\n");
 		return false;
 	}
 
@@ -582,13 +582,13 @@ stream_feed(lzma_stream *strm, int out_fd, uint8_t *out_buf, size_t out_cap,
 			if (ret == LZMA_STREAM_END)
 				return true;
 			if (ret != LZMA_OK) {
-				fprintf(stderr, "gxz: lzma_code finish error %d\n",
+				fprintf(stderr, "bxz: lzma_code finish error %d\n",
 						(int)ret);
 				return false;
 			}
 		} else {
 			if (ret != LZMA_OK) {
-				fprintf(stderr, "gxz: lzma_code error %d\n", (int)ret);
+				fprintf(stderr, "bxz: lzma_code error %d\n", (int)ret);
 				return false;
 			}
 			if (strm->avail_in == 0 && strm->avail_out > 0)
@@ -611,7 +611,7 @@ encode_single_thread(const genome_entry *genomes, size_t num_genomes,
 	lzma_stream strm = LZMA_STREAM_INIT;
 	lzma_ret ret = lzma_stream_encoder(&strm, filters, check);
 	if (ret != LZMA_OK) {
-		fprintf(stderr, "gxz: lzma_stream_encoder init failed (%d)\n",
+		fprintf(stderr, "bxz: lzma_stream_encoder init failed (%d)\n",
 				(int)ret);
 		return false;
 	}
@@ -1607,7 +1607,7 @@ read_genome_list_file(const char *list_path, const char *dir_prefix,
 {
 	FILE *fp = fopen(list_path, "r");
 	if (fp == NULL) {
-		fprintf(stderr, "gxz: cannot open genome list '%s': %s\n",
+		fprintf(stderr, "bxz: cannot open genome list '%s': %s\n",
 				list_path, strerror(errno));
 		return false;
 	}
@@ -1640,20 +1640,60 @@ read_genome_list_file(const char *list_path, const char *dir_prefix,
 }
 
 
+static int
+cmp_genome_member(const void *a, const void *b)
+{
+	const genome_entry *ga = *(const genome_entry *const *)a;
+	const genome_entry *gb = *(const genome_entry *const *)b;
+	return strcmp(ga->member_name, gb->member_name);
+}
+
+
+static bool
+check_duplicate_members(const genome_entry *genomes, size_t num_genomes)
+{
+	if (num_genomes < 2)
+		return true;
+
+	const genome_entry **ptrs = malloc(num_genomes * sizeof(*ptrs));
+	if (ptrs == NULL) {
+		fprintf(stderr, "bxz: out of memory checking duplicate member paths\n");
+		return false;
+	}
+	for (size_t i = 0; i < num_genomes; ++i)
+		ptrs[i] = &genomes[i];
+
+	qsort(ptrs, num_genomes, sizeof(*ptrs), cmp_genome_member);
+
+	bool ok = true;
+	for (size_t i = 1; i < num_genomes; ++i) {
+		if (strcmp(ptrs[i - 1]->member_name, ptrs[i]->member_name) == 0) {
+			fprintf(stderr,
+					"bxz: duplicate archive member path '%s' from '%s' and '%s'\n",
+					ptrs[i]->member_name,
+					ptrs[i - 1]->path,
+					ptrs[i]->path);
+			ok = false;
+			break;
+		}
+	}
+	free(ptrs);
+	return ok;
+}
+
+
 static void
 print_usage(FILE *fp)
 {
 	fprintf(fp,
 "Usage:\n"
-"  gxz [options] <genome_list.txt> <output.tar.xz>\n"
-"  gxz [options] -i <genome.fa> <output.tar.xz>\n"
-"  gxz [options] -o <output.tar.xz> <g1.fa> [g2.fa ...]\n"
+"  bxz [options] <genome_list.txt> <output.tar.xz>\n"
+"  bxz [options] -i <genome.fa> <output.tar.xz>\n"
+"  bxz [options] -o <output.tar.xz> <g1.fa> [g2.fa ...]\n"
 "\n"
 "Options:\n"
-"  -T, --threads=NUM       compute threads (default: 1; 0 = auto)\n"
+"  -T, --threads=NUM       compute threads (default: 1; 0 = half logical cores)\n"
 "  -d, --dir, --prefix DIR directory prefix inside the tar archive\n"
-"  -B                      genome-aligned equal-block parallel mode (--mt-mode=block)\n"
-"      --mt-mode=MODE      parallel mode: stream (default, Blocks: 1) or block\n"
 "      --small             ratio-focused Pareto preset (tightest size, <= baseline)\n"
 "      --fast              speed-focused Pareto preset (max speed, <= +10%% size)\n"
 "  -i FILE                 direct input genome FASTA file (may be repeated)\n"
@@ -1708,7 +1748,7 @@ main(int argc, char **argv)
 			char *end = NULL;
 			unsigned long v = strtoul(optarg, &end, 10);
 			if (end == optarg || *end != '\0') {
-				fprintf(stderr, "gxz: invalid thread count '%s'\n",
+				fprintf(stderr, "bxz: invalid thread count '%s'\n",
 						optarg);
 				return 1;
 			}
@@ -1740,7 +1780,7 @@ main(int argc, char **argv)
 				mt_mode = GXZ_MT_BLOCK;
 			} else {
 				fprintf(stderr,
-						"gxz: invalid --mt-mode '%s' (expected stream or block)\n",
+						"bxz: invalid --mt-mode '%s' (expected stream or block)\n",
 						optarg);
 				return 1;
 			}
@@ -1773,7 +1813,7 @@ main(int argc, char **argv)
 			free(direct_inputs);
 			return 0;
 		case 'V':
-			printf("gxz (XZ Utils %s bacterial genome archiver)\n",
+			printf("bxz (XZ Utils %s bacterial genome archiver)\n",
 					lzma_version_string());
 			free(dir_prefix);
 			free(direct_inputs);
@@ -1787,7 +1827,8 @@ main(int argc, char **argv)
 	}
 
 	if (threads == 0) {
-		threads = lzma_cputhreads();
+		uint32_t hw = lzma_cputhreads();
+		threads = hw / 2U;
 		if (threads == 0)
 			threads = 1;
 	}
@@ -1810,7 +1851,7 @@ main(int argc, char **argv)
 				out_path = pos_argv[0];
 			} else {
 				fprintf(stderr,
-						"gxz: expected output archive path with -i\n");
+						"bxz: expected output archive path with -i\n");
 				ok = false;
 			}
 		} else if (pos_argc > 0) {
@@ -1821,7 +1862,7 @@ main(int argc, char **argv)
 	} else if (out_path != NULL) {
 		// gxz [options] -o <output.tar.xz> g1.fa [g2.fa ...]
 		if (pos_argc < 1) {
-			fprintf(stderr, "gxz: no input genome files specified\n");
+			fprintf(stderr, "bxz: no input genome files specified\n");
 			ok = false;
 		}
 		for (int i = 0; ok && i < pos_argc; ++i)
@@ -1839,6 +1880,9 @@ main(int argc, char **argv)
 		}
 	}
 
+	if (ok && !check_duplicate_members(genomes, num_genomes))
+		ok = false;
+
 	uint64_t total_est_bytes = 0;
 	for (size_t i = 0; i < num_genomes; ++i)
 		total_est_bytes += genomes[i].est_size + 1024;
@@ -1851,7 +1895,7 @@ main(int argc, char **argv)
 		} else {
 			out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 			if (out_fd < 0) {
-				fprintf(stderr, "gxz: cannot open output '%s': %s\n",
+				fprintf(stderr, "bxz: cannot open output '%s': %s\n",
 						out_path, strerror(errno));
 				ok = false;
 			} else {
@@ -1866,7 +1910,7 @@ main(int argc, char **argv)
 		if (dna_preset_mode == 1)
 			lz_preset |= LZMA_PRESET_EXTREME;
 		if (lzma_lzma_preset(&lopt, lz_preset)) {
-			fprintf(stderr, "gxz: unsupported preset %u\n", preset);
+			fprintf(stderr, "bxz: unsupported preset %u\n", preset);
 			ok = false;
 		} else {
 			if (dna_preset_mode == 1)
@@ -1888,7 +1932,7 @@ main(int argc, char **argv)
 	}
 
 	if (close_out && close(out_fd) != 0) {
-		fprintf(stderr, "gxz: error closing output '%s': %s\n",
+		fprintf(stderr, "bxz: error closing output '%s': %s\n",
 				out_path, strerror(errno));
 		ok = false;
 	}
