@@ -707,8 +707,12 @@ typedef struct {
 	unsigned text_depth;
 
 	// Probabilities at the end of the previous wave: the price model of
-	// the parse stage (read-only while slices are parsed in parallel).
+	// the parse stage (read-only while slices are parsed in parallel),
+	// with length, distance-slot and align prices tabulated per wave.
 	lzma_model snap;
+	uint32_t pt_len[2][16][MATCH_MAX + 1]; // [match|rep][pos_state][len]
+	uint32_t pt_slot[4][64];
+	uint32_t pt_align[16];
 	unsigned cur_nslices; // slices of the next wave (ramps up to nslices)
 
 	// LZMA encoder state
@@ -2043,6 +2047,47 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec)
 // Text spans: arenas and price-driven optimal parse (parse stage)
 ////////////////////////////////////////////////////////////////////////
 
+/// Tabulate the prices that the text parse asks for most often.
+static void
+price_tables(genc *e)
+{
+	const lzma_model *m = &e->snap;
+	for (uint32_t ps = 0; ps <= e->pb_mask; ++ps)
+		for (uint32_t l = 2; l <= MATCH_MAX; ++l) {
+			e->pt_len[0][ps][l] = price_len(&m->match_len, ps, l);
+			e->pt_len[1][ps][l] = price_len(&m->rep_len, ps, l);
+		}
+	for (unsigned ls = 0; ls < 4; ++ls)
+		for (uint32_t slot = 0; slot < 64; ++slot)
+			e->pt_slot[ls][slot] = price_bittree(m->dist_slot[ls], 6,
+					slot);
+	for (uint32_t a = 0; a < 16; ++a)
+		e->pt_align[a] = price_bittree_rev(m->dist_align, 4, a);
+}
+
+
+/// price_dist() through the per-wave tables.
+GXZ_INLINE uint32_t
+pt_dist(const genc *e, uint32_t dist, uint32_t len)
+{
+	const uint32_t d0 = dist - 1;
+	const uint32_t slot = dist_slot_of(d0);
+	uint32_t price = e->pt_slot[len < 6 ? len - 2 : 3][slot];
+	if (slot >= 4) {
+		const uint32_t footer = (slot >> 1) - 1;
+		const uint32_t dbase = (2 | (slot & 1)) << footer;
+		const uint32_t red = d0 - dbase;
+		if (slot < 14)
+			price += price_bittree_rev(
+				e->snap.dist_special + dbase - slot - 1,
+				footer, red);
+		else
+			price += ((footer - 4) << PRICE_SHIFT)
+				+ e->pt_align[red & 15];
+	}
+	return price;
+}
+
 #define TA_BLK_SHIFT 5
 #define DP_MAX 1024
 #define DP_INF UINT32_C(0x3FFFFFFF)
@@ -2139,7 +2184,7 @@ static size_t
 ta_append(tarena *A, uint64_t abs, const uint8_t *src, size_t n,
 		bool expire)
 {
-	if ((uint64_t)A->len + n + 64 > A->cap) {
+	if ((uint64_t)A->len + n + 512 > A->cap) {
 		if (expire) {
 			size_t keep = 0;
 			while (keep < A->nspans && A->spans[keep].abs
@@ -2154,11 +2199,11 @@ ta_append(tarena *A, uint64_t abs, const uint8_t *src, size_t n,
 			A->nspans -= keep;
 			for (size_t k = 0; k < A->nspans; ++k)
 				A->spans[k].aoff -= shift;
-			if ((uint64_t)A->len + n + 64 > A->cap / 2)
-				ta_reserve(A, 2 * ((uint64_t)A->len + n + 64));
+			if ((uint64_t)A->len + n + 512 > A->cap / 2)
+				ta_reserve(A, 2 * ((uint64_t)A->len + n + 512));
 			ta_rebuild(A);
 		} else {
-			ta_reserve(A, (uint64_t)A->len + n + 64);
+			ta_reserve(A, (uint64_t)A->len + n + 512);
 		}
 	}
 
@@ -2174,7 +2219,7 @@ ta_append(tarena *A, uint64_t abs, const uint8_t *src, size_t n,
 	sp->aoff = A->len;
 	sp->len = (uint32_t)n;
 	memcpy(A->ta + sp->aoff, src, n);
-	memset(A->ta + sp->aoff + n, 0, 8);
+	memset(A->ta + sp->aoff + n, 0, 16);
 	A->len += (uint32_t)n;
 	ta_map_span(A, k);
 	return k;
@@ -2206,6 +2251,13 @@ ta_gather(const tarena *A, size_t self, const uint8_t *cp, uint64_t cur_abs,
 	uint32_t c = A->head[thash(cp, A->hbits)];
 	while (c != 0 && depth-- > 0) {
 		const uint32_t cand = c - 1;
+		// A candidate can only improve on *best if the byte at that
+		// offset matches: test it before resolving the span (the
+		// arena is padded, so the read is always in bounds).
+		if (A->ta[cand + *best] != cp[*best]) {
+			c = A->prev[cand];
+			continue;
+		}
 		const size_t ks = ta_span_of(A, cand);
 		const tspan_t *sp = &A->spans[ks];
 		const uint64_t dist = cur_abs - (sp->abs + (cand - sp->aoff));
@@ -2214,7 +2266,7 @@ ta_gather(const tarena *A, size_t self, const uint8_t *cp, uint64_t cur_abs,
 		size_t maxl = ks == self ? avail : sp->aoff + sp->len - cand;
 		if (maxl > avail)
 			maxl = avail;
-		if (maxl > *best && A->ta[cand + *best] == cp[*best]) {
+		if (maxl > *best) {
 			const size_t l = mlen(cp, A->ta + cand, maxl);
 			if (l > *best && dist != reps[0] && dist != reps[1]
 					&& dist != reps[2] && dist != reps[3]) {
@@ -2311,7 +2363,7 @@ dp_block(const genc *e, slice_t *sl, simctx *sim, size_t off, size_t n,
 	// Extra cost of opening next_d as a new distance after the span
 	// instead of continuing it as rep0.
 	const uint32_t next_pen = next_d == 0 ? 0
-			: price_dist(m, next_d, 6) + (2U << PRICE_SHIFT);
+			: pt_dist(e, next_d, 6) + (2U << PRICE_SHIFT);
 	if (next_d != 0 && next_d <= off) {
 		const size_t tb = mlen_back(buf + off + n,
 				buf + off + n - next_d, n);
@@ -2442,13 +2494,12 @@ dp_block(const genc *e, slice_t *sl, simctx *sim, size_t off, size_t n,
 						q[t] = q[t - 1];
 					q[0] = nd->reps[k];
 					const uint32_t pr = rep_price[k]
-						+ price_len(&m->rep_len, ps, l);
+						+ e->pt_len[1][ps][l];
 					dp_relax(nodes, i + l, n, next_d, next_pen, pr, l,
 						q[0], ST_LONGREP(st), q[0], q[1], q[2], q[3]);
 					if (cross && l > tl)
 						dp_relax(nodes, tstart, n, next_d, next_pen,
-							rep_price[k] + price_len(
-								&m->rep_len, ps, tl),
+							rep_price[k] + e->pt_len[1][ps][tl],
 							tl, q[0], ST_LONGREP(st),
 							q[0], q[1], q[2], q[3]);
 					const uint32_t cmp = pr + (uint32_t)(longest - l)
@@ -2462,15 +2513,15 @@ dp_block(const genc *e, slice_t *sl, simctx *sim, size_t off, size_t n,
 					const uint32_t l = mlens[j];
 					const uint32_t dj = mdist[j];
 					const uint32_t pr = p_norm
-						+ price_len(&m->match_len, ps, l)
-						+ price_dist(m, dj, l);
+						+ e->pt_len[0][ps][l]
+						+ pt_dist(e, dj, l);
 					dp_relax(nodes, i + l, n, next_d, next_pen, pr, l,
 						dj, ST_MATCH(st), dj, r0, r1, r2);
 					if (cross && l > tl)
 						dp_relax(nodes, tstart, n, next_d, next_pen,
 							p_norm
-							+ price_len(&m->match_len, ps, tl)
-							+ price_dist(m, dj, tl),
+							+ e->pt_len[0][ps][tl]
+							+ pt_dist(e, dj, tl),
 							tl, dj, ST_MATCH(st), dj, r0, r1, r2);
 					const uint32_t cmp = pr + (uint32_t)(longest - l)
 							* (3U << PRICE_SHIFT);
@@ -2481,8 +2532,7 @@ dp_block(const genc *e, slice_t *sl, simctx *sim, size_t off, size_t n,
 				}
 				if (xlen >= 2)
 					dp_relax(nodes, i + xlen, n, next_d, next_pen,
-						p_norm + price_len(&m->match_len, ps,
-							xlen) + price_dist(m, next_d, xlen),
+						p_norm + e->pt_len[0][ps][xlen] + pt_dist(e, next_d, xlen),
 						xlen, next_d, ST_MATCH(st),
 						next_d, r0, r1, r2);
 				// Nodes before the shared tail stay open so that
@@ -2500,18 +2550,18 @@ dp_block(const genc *e, slice_t *sl, simctx *sim, size_t off, size_t n,
 					for (uint32_t l = 2; l <= rep_len[k]; ++l)
 						dp_relax(nodes, i + l, n, next_d, next_pen,
 							rep_price[k]
-							+ price_len(&m->rep_len, ps, l),
+							+ e->pt_len[1][ps][l],
 							l, q[0], ST_LONGREP(st),
 							q[0], q[1], q[2], q[3]);
 				}
 				if (xlen >= 2) {
 					uint32_t pd[4];
 					for (uint32_t t = 0; t < 4; ++t)
-						pd[t] = price_dist(m, next_d, t + 2);
+						pd[t] = pt_dist(e, next_d, t + 2);
 					for (uint32_t l = 2; l <= xlen; ++l)
 						dp_relax(nodes, i + l, n, next_d, next_pen,
 							p_norm
-							+ price_len(&m->match_len, ps, l)
+							+ e->pt_len[0][ps][l]
 							+ pd[l < 6 ? l - 2 : 3],
 							l, next_d, ST_MATCH(st),
 							next_d, r0, r1, r2);
@@ -2521,11 +2571,11 @@ dp_block(const genc *e, slice_t *sl, simctx *sim, size_t off, size_t n,
 					const uint32_t d = mdist[j];
 					uint32_t pd[4];
 					for (uint32_t t = 0; t < 4; ++t)
-						pd[t] = price_dist(m, d, t + 2);
+						pd[t] = pt_dist(e, d, t + 2);
 					for (; l <= mlens[j]; ++l)
 						dp_relax(nodes, i + l, n, next_d, next_pen,
 							p_norm
-							+ price_len(&m->match_len, ps, l)
+							+ e->pt_len[0][ps][l]
 							+ pd[l < 6 ? l - 2 : 3],
 							l, d, ST_MATCH(st), d, r0, r1, r2);
 				}
@@ -2866,6 +2916,7 @@ run_wave(genc *e)
 	// Price model of the next wave; the first waves are short so that
 	// the model warms up before whole waves are parsed with it.
 	memcpy(&e->snap, &e->m, sizeof(e->snap));
+	price_tables(e);
 	if (e->cur_nslices < e->nslices)
 		e->cur_nslices = e->cur_nslices * 2 < e->nslices
 				? e->cur_nslices * 2 : e->nslices;
@@ -3146,9 +3197,11 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->fine_max = tune(opts, 19, 64);
 	e->hbits = tune(opts, 2, 24);
 	e->max_cands = tune(opts, 3, fast ? 2 : 8);
-	e->lc = tune(opts, 4, 3);
+	// DNA has no byte alignment (pb=0); lc=4 lets the literal coder see
+	// whether the previous base was T (A, C, G share the high nibble).
+	e->lc = tune(opts, 4, 4);
 	e->lp = tune(opts, 5, 0);
-	e->pb = tune(opts, 6, 2);
+	e->pb = tune(opts, 6, 0);
 	e->slice_size = (size_t)tune(opts, 7, 4) << 20;
 	e->min_match = tune(opts, 8, e->k);
 	e->diag_limit = tune(opts, 9, 24);
@@ -3198,6 +3251,8 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 		for (size_t i = 0; i < sizeof(e->snap) / sizeof(prob_t); ++i)
 			pr[i] = PROB_INIT;
 	}
+	e->pb_mask = (1U << e->pb) - 1;
+	price_tables(e);
 
 	e->cbuf = xmalloc(LZMA2_CMAX + 1024);
 	e->ocap = 1U << 20;
