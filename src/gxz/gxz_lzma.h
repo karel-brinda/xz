@@ -106,10 +106,37 @@ typedef struct {
 	uint32_t align_prices[LZ_ALIGN_SIZE];
 	uint32_t dist_price_count;
 
+	// Dry-run / recording mode (parallel slice parsers): no LZMA2 output is
+	// kept, symbols are appended to `rec` as (distance, length | kind << 16)
+	// pairs; distance 0 = literal run of `length` bytes; kind 0 = match,
+	// 1 + i = rep i (len 1 = short rep).
+	bool dry;
+	struct lz_rec *rec;
+
 	// Statistics.
 	uint64_t dbg_price;   // sum of coded bit prices (GXZ_DBG_STATS builds)
 	uint64_t n_lit, n_match, n_rep[4], n_shortrep;
 } lz_enc;
+
+typedef struct lz_rec {
+	uint32_t *v;          // pairs: dist, len
+	size_t n, cap;        // number of uint32 used / capacity
+} lz_rec;
+
+static inline void
+lz_rec_push(lz_rec *r, uint32_t dist, uint32_t len)
+{
+	if (dist == 0 && r->n >= 2 && r->v[r->n - 2] == 0) {
+		r->v[r->n - 1] += len;
+		return;
+	}
+	if (r->n + 2 > r->cap) {
+		r->cap = r->cap ? 2 * r->cap : 4096;
+		r->v = gxz_realloc(r->v, r->cap * sizeof(uint32_t));
+	}
+	r->v[r->n++] = dist;
+	r->v[r->n++] = len;
+}
 
 extern const uint8_t gxz_rc_prices[128];
 

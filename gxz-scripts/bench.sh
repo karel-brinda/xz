@@ -7,7 +7,7 @@
 set -u
 TAG=$1; LIST=$2; DIR=$3; shift 3
 ROOT=/Users/karel/git/xz-bact
-GXZ=${GXZ:-$ROOT/xz-stage1-claude-opus-5.5-extra/build/gxz}
+GXZ=${GXZ:-$ROOT/xz-stage1-claude-opus-5.5-extra/build/bxz}
 XZ=${XZ:-$ROOT/xz-baseline/build/xz}
 OUTDIR=${OUTDIR:-$ROOT/benchmarking-files/stage1-claude-opus-5.5-extra/bench}
 mkdir -p "$OUTDIR"

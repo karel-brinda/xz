@@ -42,6 +42,8 @@ typedef struct {
 	gxz_xzw w;
 	gx_segs dna;            // DNA intervals of the member being added
 	gx_segs segs;           // all segments of the member (text and DNA)
+	uint32_t members;
+	uint64_t n_hashed, n_inherited;
 } gc_comp;
 
 void gc_open(gc_comp *c, const gc_params *par, const char *path);

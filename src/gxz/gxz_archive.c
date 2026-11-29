@@ -3,6 +3,7 @@
 
 #include "gxz_enc.h"
 #include "gxz_comp.h"
+#include "gxz_mt.h"
 
 #include <errno.h>
 #include <lzma.h>
@@ -305,6 +306,10 @@ gxz_run(const gxz_options *opt, const char *const *genomes, size_t n,
 		return;
 	}
 
+	if (opt->threads > 1) {
+		gxz_run_mt(opt, genomes, n, st);
+		return;
+	}
 	gc_params par;
 	gc_params_default(&par, (int)opt->preset);
 	gxz_rawbuf rb = { 0 };

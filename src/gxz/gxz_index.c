@@ -18,13 +18,15 @@ xcalloc(size_t n, size_t sz)
 void
 gx_index_init(gx_index *ix, uint32_t samp_bits, uint32_t sample_ring_bits,
 		uint32_t sample_head_bits, uint32_t text_ring_bits,
-		uint32_t text_head_bits)
+		uint32_t text_head_bits, bool with_keys)
 {
 	memset(ix, 0, sizeof(*ix));
 	ix->samp_bits = samp_bits;
 	ix->s_mask = (1u << sample_ring_bits) - 1;
 	ix->s_pos = gxz_malloc(((size_t)1 << sample_ring_bits) * sizeof(uint32_t));
 	ix->s_prev = gxz_malloc(((size_t)1 << sample_ring_bits) * sizeof(uint32_t));
+	ix->s_key = with_keys ? gxz_malloc(((size_t)1 << sample_ring_bits)
+			* sizeof(uint32_t)) : NULL;
 	ix->s_head = xcalloc((size_t)1 << sample_head_bits, sizeof(uint32_t));
 	ix->s_hshift = 32 - sample_head_bits;
 	ix->t_mask = (1u << text_ring_bits) - 1;
@@ -39,6 +41,7 @@ gx_index_free(gx_index *ix)
 {
 	free(ix->s_pos);
 	free(ix->s_prev);
+	free(ix->s_key);
 	free(ix->s_head);
 	free(ix->t_pos);
 	free(ix->t_prev);
@@ -327,6 +330,94 @@ simd_level(void)
 	return lvl;
 }
 
+size_t
+gx_dna_sample(const uint8_t *s, size_t n, uint32_t sb, uint32_t *toff,
+		uint32_t *tk)
+{
+	if (n < 16)
+		return 0;
+	size_t ns = 0, q = 0;
+	switch (simd_level()) {
+#if defined(GXZ_X86_SIMD)
+	case 2:
+		ns = sample_avx2(s, n, sb, toff, tk, &q);
+		break;
+	case 1:
+		ns = sample_sse41(s, n, sb, toff, tk, &q);
+		break;
+#endif
+#if defined(GXZ_NEON_SIMD)
+	case 3:
+		ns = sample_neon(s, n, sb, toff, tk, &q);
+		break;
+#endif
+	default:
+		break;
+	}
+	ns = sample_scalar(s, n, q, sb, toff, tk, ns);
+	// Drop homopolymer 16-mers (incl. N runs).
+	size_t m = 0;
+	for (size_t j = 0; j < ns; ++j) {
+		const uint32_t km = tk[j];
+		if (km == 0 || km == 0x55555555u || km == 0xAAAAAAAAu
+				|| km == 0xFFFFFFFFu)
+			continue;
+		toff[m] = toff[j];
+		tk[m] = km;
+		++m;
+	}
+	return m;
+}
+
+uint32_t
+gx_dna_slot(const gx_index *ix, uint32_t key)
+{
+	return KSLOT(key, ix->s_hshift);
+}
+
+void
+gx_dna_link_part(gx_index *ix, uint64_t id0, uint64_t id1, const uint32_t *slots,
+		uint32_t part, uint32_t nparts)
+{
+	// Partition = contiguous range of head slots (no false sharing).
+	const uint32_t hbits = 32 - ix->s_hshift;
+	const uint64_t lo = ((uint64_t)part << hbits) / nparts;
+	const uint64_t hi = ((uint64_t)(part + 1) << hbits) / nparts;
+	const uint32_t mask = ix->s_mask;
+	uint32_t *head = ix->s_head;
+	// Collect this partition's samples, then link them with prefetching
+	// (latency- not compute-bound: one random head access per sample).
+	const size_t n = (size_t)(id1 - id0);
+	uint32_t *sel = gxz_malloc((n / nparts + n / 8 + 64) * sizeof(uint32_t));
+	size_t cap = n / nparts + n / 8 + 64, m = 0;
+	for (size_t j = 0; j < n; ++j) {
+		const uint32_t slot = slots[j];
+		if (slot >= lo && slot < hi) {
+			if (m == cap) {
+				cap *= 2;
+				sel = gxz_realloc(sel, cap * sizeof(uint32_t));
+			}
+			sel[m++] = (uint32_t)j;
+		}
+	}
+	for (size_t i = 0; i < m; ++i) {
+		if (i + 16 < m)
+			__builtin_prefetch(&head[slots[sel[i + 16]]], 1);
+		const uint32_t j = sel[i];
+		const uint32_t slot = slots[j];
+		const uint64_t id = id0 + j;
+		ix->s_prev[id & mask] = head[slot];
+		head[slot] = (uint32_t)id + 1;
+	}
+	free(sel);
+}
+
+void
+gx_dna_simd_init(void)
+{
+	(void)simd_level();
+}
+
 uint64_t
 gx_dna_add(gx_index *ix, const uint8_t *buf, uint64_t base, uint64_t a,
 		uint64_t b, uint64_t *end)
@@ -387,6 +478,8 @@ gx_dna_add(gx_index *ix, const uint8_t *buf, uint64_t base, uint64_t a,
 			continue;
 		uint32_t *h = &head[KSLOT(km, hsh)];
 		ix->s_pos[id & mask] = a32 + toff[j];
+		if (ix->s_key)
+			ix->s_key[id & mask] = km;
 		ix->s_prev[id & mask] = *h;
 		*h = (uint32_t)id + 1;
 		++id;
@@ -424,4 +517,159 @@ gx_text_add(gx_index *ix, const uint8_t *buf, uint64_t base, uint64_t a,
 	}
 	ix->t_count = id;
 	return first;
+}
+
+// ---------------------------------------------------------------------------
+// Lazy, copy-aware indexing (single-threaded parser)
+// ---------------------------------------------------------------------------
+
+void
+gx_lazy_begin(gx_index *ix, gx_lazy *lz, uint64_t a, uint64_t b,
+		uint32_t member, uint32_t refresh)
+{
+	memset(lz, 0, sizeof(*lz));
+	lz->a = a;
+	lz->b = b;
+	lz->until = a;
+	lz->id0 = ix->s_count;
+	lz->member = member;
+	lz->refresh = refresh;
+	lz->hint_id = UINT64_MAX;
+}
+
+static inline void
+link_one(gx_index *ix, uint64_t id, uint32_t pos32, uint32_t km)
+{
+	const uint32_t mask = ix->s_mask;
+	uint32_t *h = &ix->s_head[KSLOT(km, ix->s_hshift)];
+	ix->s_pos[id & mask] = pos32;
+	ix->s_key[id & mask] = km;
+	ix->s_prev[id & mask] = *h;
+	*h = (uint32_t)id + 1;
+}
+
+void
+gx_lazy_sample(gx_index *ix, gx_lazy *lz, const uint8_t *buf, uint64_t base,
+		uint64_t upto)
+{
+	// Samples are k-mer starts q with q + 16 <= b.
+	if (lz->b < lz->a + 16)
+		return;
+	const uint64_t qmax = lz->b - 16;          // last valid start
+	uint64_t end = upto < qmax + 1 ? upto : qmax + 1;
+	if (end <= lz->until)
+		return;
+	const uint64_t q0 = lz->until;
+	const size_t n = (size_t)(end - q0) + 15;  // bytes covering the k-mers
+	if (ix->tmp_cap < n + 64) {
+		free(ix->tmp_k);
+		free(ix->tmp_off);
+		ix->tmp_cap = n + n / 2 + 4096;
+		ix->tmp_k = gxz_malloc(ix->tmp_cap * sizeof(uint32_t));
+		ix->tmp_off = gxz_malloc(ix->tmp_cap * sizeof(uint32_t));
+	}
+	const size_t ns = gx_dna_sample(buf + (q0 - base), n, ix->samp_bits,
+			ix->tmp_off, ix->tmp_k);
+	const uint32_t hsh = ix->s_hshift;
+	uint64_t id = ix->s_count;
+	const uint32_t q32 = (uint32_t)q0;
+	for (size_t j = 0; j < ns; ++j) {
+		if (j + 16 < ns)
+			__builtin_prefetch(&ix->s_head[KSLOT(ix->tmp_k[j + 16], hsh)], 1);
+		link_one(ix, id++, q32 + ix->tmp_off[j], ix->tmp_k[j]);
+	}
+	ix->s_count = id;
+	lz->n_hashed += end - q0;
+	lz->until = end;
+}
+
+/// First sample id >= lo_id whose position is >= p (positions increase
+/// with ids). Linear from a hint when close, binary search otherwise.
+static uint64_t
+find_sample(const gx_index *ix, uint64_t p, uint64_t hint)
+{
+	const uint32_t mask = ix->s_mask;
+	const uint64_t hi_id = ix->s_count;
+	const uint64_t lo_id = hi_id > (uint64_t)mask ? hi_id - mask : 0;
+	if (hint != UINT64_MAX && hint >= lo_id && hint <= hi_id) {
+		uint64_t id = hint;
+		if (id < hi_id && gx_abs(p, ix->s_pos[id & mask]) >= p) {
+			// At or past the target: step back to the first >= p.
+			for (int step = 0; step < 64; ++step) {
+				if (id == lo_id || gx_abs(p, ix->s_pos[(id - 1) & mask]) < p)
+					return id;
+				--id;
+			}
+		} else {
+			for (int step = 0; step < 64; ++step, ++id)
+				if (id >= hi_id || gx_abs(p, ix->s_pos[id & mask]) >= p)
+					return id;
+		}
+	}
+	uint64_t lo = lo_id, hi = hi_id;
+	while (lo < hi) {
+		const uint64_t mid = lo + (hi - lo) / 2;
+		if (gx_abs(p, ix->s_pos[mid & mask]) < p)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+void
+gx_lazy_inherit(gx_index *ix, gx_lazy *lz, const uint8_t *buf, uint64_t base,
+		uint64_t x, uint64_t len, uint32_t d, uint64_t src_hint)
+{
+	if (lz->b < lz->a + 16)
+		return;
+	// Samples straddling the copy start must be hashed first.
+	gx_lazy_sample(ix, lz, buf, base, x);
+	const uint64_t qmax = lz->b - 16;
+	if (len < 16 || d < len)          // too short, or overlapping copy
+		return;
+	uint64_t q1 = x + len - 16;       // last inheritable start (inclusive)
+	if (q1 > qmax)
+		q1 = qmax;
+	const uint64_t q0 = lz->until > x ? lz->until : x;
+	if (q0 > q1)
+		return;
+	const uint32_t mask = ix->s_mask;
+	const uint64_t hint = (d == lz->hint_d) ? lz->hint_id : src_hint;
+	uint64_t sid = find_sample(ix, q0 - d, hint);
+	uint64_t id = ix->s_count;
+	// Refresh period rounded down to a power of two (mask, no division).
+	uint32_t rmask = 0;
+	if (lz->refresh > 1) {
+		rmask = 1;
+		while (rmask * 2 <= lz->refresh)
+			rmask *= 2;
+		rmask -= 1;
+	}
+	const uint32_t sched = lz->member & rmask;
+	const uint32_t hsh = ix->s_hshift;
+	uint32_t *spos = ix->s_pos, *skey = ix->s_key, *sprev = ix->s_prev;
+	const uint32_t lim32 = (uint32_t)(q1 - d);   // last source start
+	const uint32_t d32 = d;
+	// Source records are scanned in position order; positions are
+	// compared modulo 2^32 relative to the source start.
+	const uint32_t src0 = (uint32_t)(q0 - d);
+	while (sid < id) {
+		const uint32_t sp32 = spos[sid & mask];
+		if ((uint32_t)(sp32 - src0) > (uint32_t)(lim32 - src0))
+			break;
+		const uint32_t km = skey[sid & mask];
+		const uint64_t nid = id++;
+		spos[nid & mask] = sp32 + d32;
+		skey[nid & mask] = km;
+		sprev[nid & mask] = (uint32_t)sid + 1;
+		if (((KMIX(km) >> 8) & rmask) == sched)
+			ix->s_head[KSLOT(km, hsh)] = (uint32_t)nid + 1;
+		++sid;
+	}
+	ix->s_count = id;
+	lz->hint_d = d;
+	lz->hint_id = sid;
+	lz->n_inherited += q1 + 1 - q0;
+	lz->until = q1 + 1;
 }

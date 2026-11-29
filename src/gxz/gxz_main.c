@@ -13,9 +13,9 @@ static void
 usage(FILE *f)
 {
 	fputs(
-"Usage: gxz [options] <genome_list.txt> <output.tar.xz>\n"
-"       gxz [options] -i <genome.fa> [-i ...] <output.tar.xz>\n"
-"       gxz [options] -o <output.tar.xz> <genome1.fa> [genome2.fa ...]\n"
+"Usage: bxz [options] <genome_list.txt> <output.tar.xz>\n"
+"       bxz [options] -i <genome.fa> [-i ...] <output.tar.xz>\n"
+"       bxz [options] -o <output.tar.xz> <genome1.fa> [genome2.fa ...]\n"
 "\n"
 "Compress an ordered list of bacterial genome FASTA files (raw or .gz) into a\n"
 "deterministic POSIX ustar archive of normalized single-line uppercase FASTA\n"
@@ -203,7 +203,7 @@ main(int argc, char **argv)
 				usage(stdout);
 				return 0;
 			} else if (LONGOPT("version")) {
-				printf("gxz %s (liblzma %s)\n", GXZ_VERSION,
+				printf("bxz %s (liblzma %s)\n", GXZ_VERSION,
 						gxz_liblzma_version());
 				return 0;
 			} else if (LONGOPT("force") || LONGOPT("keep")
@@ -251,7 +251,7 @@ main(int argc, char **argv)
 				usage(stdout);
 				return 0;
 			case 'V':
-				printf("gxz %s (liblzma %s)\n", GXZ_VERSION,
+				printf("bxz %s (liblzma %s)\n", GXZ_VERSION,
 						gxz_liblzma_version());
 				return 0;
 			default:
@@ -330,7 +330,7 @@ main(int argc, char **argv)
 	gxz_run(&opt, (const char *const *)genomes.v, genomes.n, &st);
 	double t1 = gxz_now();
 	if (gxz_verbose) {
-		fprintf(stderr, "gxz: %zu genomes, %llu FASTA bytes -> %llu tar "
+		fprintf(stderr, "bxz: %zu genomes, %llu FASTA bytes -> %llu tar "
 				"bytes -> %llu xz bytes in %zu archive(s); "
 				"%.2f s, %.2f MB/s, ratio %.1fx\n",
 				genomes.n,

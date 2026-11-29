@@ -17,6 +17,7 @@ typedef struct {
 	// DNA samples
 	uint32_t *s_pos;       // ring: sample position (absolute mod 2^32)
 	uint32_t *s_prev;      // ring: previous sample id + 1 with same key (0 = none)
+	uint32_t *s_key;       // ring: 2-bit 16-mer of the sample
 	uint32_t s_mask;
 	uint64_t s_count;      // total samples appended
 	uint32_t *s_head;      // key slot -> latest sample id + 1
@@ -37,7 +38,7 @@ typedef struct {
 
 void gx_index_init(gx_index *ix, uint32_t samp_bits, uint32_t sample_ring_bits,
 		uint32_t sample_head_bits, uint32_t text_ring_bits,
-		uint32_t text_head_bits);
+		uint32_t text_head_bits, bool with_keys);
 void gx_index_free(gx_index *ix);
 
 /// Sample and link DNA interval [a, b) (data at buf[x - base]). Returns
@@ -45,10 +46,53 @@ void gx_index_free(gx_index *ix);
 uint64_t gx_dna_add(gx_index *ix, const uint8_t *buf, uint64_t base,
 		uint64_t a, uint64_t b, uint64_t *end);
 
+/// Thread-safe sampling of s[0..n): writes sampled offsets and 2-bit
+/// 16-mers (homopolymers removed); returns the count (<= n).
+size_t gx_dna_sample(const uint8_t *s, size_t n, uint32_t sb, uint32_t *toff,
+		uint32_t *tk);
+/// Head slot of a 16-mer key.
+uint32_t gx_dna_slot(const gx_index *ix, uint32_t key);
+/// Link sample ids [id0, id1) (slots[id - id0] = head slot) whose slot lies
+/// in partition `part` of `nparts` (contiguous slot ranges; independent).
+void gx_dna_link_part(gx_index *ix, uint64_t id0, uint64_t id1,
+		const uint32_t *slots, uint32_t part, uint32_t nparts);
+/// Resolve the SIMD level once (before spawning threads).
+void gx_dna_simd_init(void);
+
 /// Append and link text records for every position in [a, b). Returns the
 /// record id of position a (record id of x is that + (x - a)).
 uint64_t gx_text_add(gx_index *ix, const uint8_t *buf, uint64_t base,
 		uint64_t a, uint64_t b);
+
+/// Lazy, copy-aware DNA indexing for the single-threaded parser.
+/// Samples are created in position order just ahead of the parser
+/// (gx_lazy_sample) or, inside long copies, inherited from the copy source
+/// (gx_lazy_inherit): an inherited sample has the same 16-mer as its source
+/// sample, links to it (prev = source), and refreshes the head slot only on
+/// a fixed schedule (one member in `refresh`), which bounds head staleness.
+/// The resulting sample set equals that of eager sampling.
+typedef struct {
+	uint64_t a, b;          // DNA interval
+	uint64_t until;         // all samples with k-mer start q < until exist
+	uint64_t id0;           // first sample id of the interval
+	uint32_t hint_d;        // source cursor for consecutive copies
+	uint64_t hint_id;
+	uint32_t member;        // member index (head refresh schedule)
+	uint32_t refresh;       // refresh period in members (0 = always)
+	uint64_t n_hashed, n_inherited;
+} gx_lazy;
+
+void gx_lazy_begin(gx_index *ix, gx_lazy *lz, uint64_t a, uint64_t b,
+		uint32_t member, uint32_t refresh);
+/// Create (hash + link) all samples with k-mer start q < min(upto, b - 15).
+void gx_lazy_sample(gx_index *ix, gx_lazy *lz, const uint8_t *buf,
+		uint64_t base, uint64_t upto);
+/// The parser copied [x, x + len) from distance d: create the samples whose
+/// 16-mer lies inside the copy by inheritance. `src_hint` is a sample id
+/// at or before the source position (UINT64_MAX if unknown).
+void gx_lazy_inherit(gx_index *ix, gx_lazy *lz, const uint8_t *buf,
+		uint64_t base, uint64_t x, uint64_t len, uint32_t d,
+		uint64_t src_hint);
 
 /// Absolute position from a 32-bit stored position near `ref`.
 static inline uint64_t

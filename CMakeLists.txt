@@ -2528,20 +2528,20 @@ endif()
 
 
 #############################################################################
-# gxz: bacterial genome .tar.xz archiver (xz-bact benchmark)
+# bxz ("bacterial xz", formerly gxz): genome .tar.xz archiver (xz-bact)
 #############################################################################
 
-option(XZ_TOOL_GXZ "Build the gxz bacterial genome archiver" ON)
+option(XZ_TOOL_BXZ "Build the bxz bacterial genome archiver" ON)
 
-if(XZ_TOOL_GXZ AND HAVE_ENCODERS)
+if(XZ_TOOL_BXZ AND HAVE_ENCODERS)
     find_package(ZLIB REQUIRED)
     find_package(Threads REQUIRED)
-    file(GLOB GXZ_SOURCES CONFIGURE_DEPENDS src/gxz/*.c src/gxz/*.h)
-    add_executable(gxz ${GXZ_SOURCES})
-    target_include_directories(gxz PRIVATE src/liblzma/api)
-    target_link_libraries(gxz PRIVATE liblzma ZLIB::ZLIB Threads::Threads)
+    file(GLOB BXZ_SOURCES CONFIGURE_DEPENDS src/gxz/*.c src/gxz/*.h)
+    add_executable(bxz ${BXZ_SOURCES})
+    target_include_directories(bxz PRIVATE src/liblzma/api)
+    target_link_libraries(bxz PRIVATE liblzma ZLIB::ZLIB Threads::Threads)
     if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-        target_compile_options(gxz PRIVATE -O3 -Wall -Wextra
+        target_compile_options(bxz PRIVATE -O3 -Wall -Wextra
                                -Wno-unused-parameter)
     endif()
 endif()

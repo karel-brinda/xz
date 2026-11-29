@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: 0BSD
-// gxz: bacterial genome .tar.xz archiver (xz-bact benchmark, stage1-claude-opus-5.5-extra)
+// bxz ("bacterial xz", formerly gxz): genome .tar.xz archiver
+// (xz-bact benchmark, stage1-claude-opus-5.5-extra)
 
 #ifndef GXZ_H
 #define GXZ_H
@@ -9,7 +10,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 
-#define GXZ_VERSION "0.1.0"
+#define GXZ_VERSION "0.4.0"
 
 #define GXZ_TAR_BLOCK 512
 

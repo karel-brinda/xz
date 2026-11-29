@@ -189,6 +189,10 @@ chunk_close(lz_enc *e)
 {
 	if (!e->chunk_open)
 		return;
+	if (e->dry) {
+		e->chunk_open = false;
+		return;
+	}
 	for (int i = 0; i < 5; ++i)
 		rc_shift_low(e);
 	const uint32_t unc = (uint32_t)(e->pos - e->chunk_start);
@@ -233,7 +237,7 @@ void
 lz_finish(lz_enc *e, bool final)
 {
 	chunk_close(e);
-	if (final) {
+	if (final && !e->dry) {
 		out_reserve(e, 1);
 		e->out[e->out_len++] = 0x00;
 		e->out_total += 1;
@@ -284,6 +288,8 @@ lz_literal(lz_enc *e)
 		} while (sym < 0x10000);
 	}
 	e->state = LZ_UPDATE_LIT(e->state);
+	if (e->rec)
+		lz_rec_push(e->rec, 0, 1);
 	++e->pos;
 	++e->n_lit;
 }
@@ -339,6 +345,8 @@ lz_match(lz_enc *e, uint32_t dist, uint32_t len)
 	e->reps[1] = e->reps[0];
 	e->reps[0] = d;
 	e->state = LZ_UPDATE_MATCH(e->state);
+	if (e->rec)
+		lz_rec_push(e->rec, dist, len);
 	e->pos += len;
 	++e->n_match;
 	if (++e->dist_price_count >= 256)
@@ -373,6 +381,8 @@ lz_rep(lz_enc *e, uint32_t rep, uint32_t len)
 		e->reps[1] = e->reps[0];
 		e->reps[0] = d;
 	}
+	if (e->rec)
+		lz_rec_push(e->rec, e->reps[0] + 1, len | ((rep + 1) << 16));
 	if (len == 1) {
 		e->state = LZ_UPDATE_SHORTREP(s);
 		++e->n_shortrep;

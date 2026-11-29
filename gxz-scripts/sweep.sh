@@ -1,7 +1,7 @@
 #!/bin/sh
 # Parameter sweep: sweep.sh <list> <dir> <tag> "ENV=.. ENV=.." ...  (runs <=4 in parallel)
 # Prints: tag size seconds
-G=/Users/karel/git/xz-bact/xz-stage1-claude-opus-5.5-extra/build/gxz
+G=/Users/karel/git/xz-bact/xz-stage1-claude-opus-5.5-extra/build/bxz
 LIST=$1; DIR=$2; shift 2
 OUT=/Users/karel/git/xz-bact/benchmarking-files/stage1-claude-opus-5.5-extra/sweep
 cd /Users/karel/git/xz-bact

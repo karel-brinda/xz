@@ -17,9 +17,9 @@ fast) MARG=--fast ;;
 small) MARG=--small ;;
 *) MARG= ;;
 esac
-ARC=$OUT/gxz_${MODE}_t${T}_${TARGET}.tar.xz
-EXP=gxz.$MODE.t$T.$TARGET.c
-scripts/timed_run.sh "$A" "$EXP" ./xz-$A/build/gxz $MARG -T"$T" -d "$DIR" "$@" "$LIST" "$ARC" 2> "$OUT/.tbench.$$"
+ARC=$OUT/bxz_${MODE}_t${T}_${TARGET}.tar.xz
+EXP=bxz.$MODE.t$T.$TARGET.c
+scripts/timed_run.sh "$A" "$EXP" ./xz-$A/build/bxz $MARG -T"$T" -d "$DIR" "$@" "$LIST" "$ARC" 2> "$OUT/.tbench.$$"
 row=$(grep -F "	$EXP	" "$OUT/timings.tsv" | tail -n 1)
 rm -f "$OUT/.tbench.$$"
 load1=$(printf '%s\n' "$row" | cut -f 2)

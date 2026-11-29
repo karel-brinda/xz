@@ -44,11 +44,15 @@ gc_params_default(gc_params *p, int preset)
 	p->long_rep = 32;
 	p->snp_take = 256;
 	p->min_match = 16;
+	p->inherit_min = 64;
+	p->head_refresh = 4;
+	p->lazy_index = 0;
 	p->text_depth = 16;
 	p->text_nice = 64;
 	p->text_dp = 1;
 	if (preset == 2) {          // fast
 		p->samp_bits = 3;
+		p->head_bits = 22;
 		p->anchor_depth = 4;
 		p->fwd_cap = 1024;
 		p->snp_take = 32;
@@ -73,6 +77,9 @@ gc_params_default(gc_params *p, int preset)
 	p->long_rep = env_u32("GXZ_LONGREP", p->long_rep);
 	p->snp_take = env_u32("GXZ_SNP", p->snp_take);
 	p->min_match = env_u32("GXZ_MINM", p->min_match);
+	p->inherit_min = env_u32("GXZ_INHERIT", p->inherit_min);
+	p->head_refresh = env_u32("GXZ_REFRESH", p->head_refresh);
+	p->lazy_index = env_u32("GXZ_LAZY", p->lazy_index);
 	p->text_depth = env_u32("GXZ_TDEPTH", p->text_depth);
 	p->text_nice = env_u32("GXZ_TNICE", p->text_nice);
 	p->text_dp = env_u32("GXZ_TDP", p->text_dp);
@@ -180,7 +187,7 @@ struct gx_opt {
 typedef struct gx_opt opt_t;
 
 void
-gx_parse_init(gx_parse *ps, const gc_params *par, const gx_index *ix, lz_enc *e)
+gx_parse_init(gx_parse *ps, const gc_params *par, gx_index *ix, lz_enc *e)
 {
 	memset(ps, 0, sizeof(*ps));
 	ps->par = par;
@@ -385,7 +392,9 @@ text_parse_dp(gx_parse *ps, uint64_t y, uint64_t tid0)
 			const uint64_t x = s0 + k;
 			const uint32_t room = n - k;
 			const uint32_t maxl = room > LZ_MATCH_LEN_MAX ? LZ_MATCH_LEN_MAX : room;
+			const uint64_t c0 = __builtin_readcyclecounter();
 			const uint32_t nm = text_search(ps, x, tid0 + (x - x0), maxl, m);
+			ps->cyc_search += __builtin_readcyclecounter() - c0;
 			derive_state(opt, k);
 			const opt_t *o = &opt[k];
 			const uint32_t st = o->state;
@@ -538,6 +547,7 @@ void
 gx_parse_text(gx_parse *ps, uint64_t y, uint64_t tid)
 {
 	const double t0 = ps->timing ? gxz_now() : 0;
+	const uint64_t cy0 = __builtin_readcyclecounter();
 	const uint64_t o0 = out_now(ps), p0 = ps->e->pos, q0 = ps->e->dbg_price;
 	if (ps->par->text_dp)
 		text_parse_dp(ps, y, tid);
@@ -546,6 +556,7 @@ gx_parse_text(gx_parse *ps, uint64_t y, uint64_t tid)
 	ps->bytes_text += out_now(ps) - o0;
 	ps->price_text += ps->e->dbg_price - q0;
 	ps->raw_text += ps->e->pos - p0;
+	ps->cyc_text += __builtin_readcyclecounter() - cy0;
 	if (ps->timing)
 		ps->t_text += gxz_now() - t0;
 }
@@ -560,6 +571,8 @@ typedef struct {
 	uint64_t pm;          // match start
 	uint32_t pd;          // distance
 	uint64_t pl;          // length from pm
+	uint64_t pid;         // sample record id of the candidate (source hint)
+	uint64_t pq;          // anchor sample position
 } dna_cursor;
 
 /// Look for anchors at samples in [x, x + lookahead) not examined yet;
@@ -569,6 +582,8 @@ dna_anchor_search(gx_parse *ps, dna_cursor *cur, uint64_t x, uint64_t b,
 		uint64_t s1)
 {
 	const gx_index *ix = ps->ix;
+	if (s1 > ix->s_count)
+		s1 = ix->s_count;
 	const gc_params *par = ps->par;
 	const uint32_t smask = ix->s_mask;
 	const uint32_t ring = smask + 1u;
@@ -613,6 +628,8 @@ dna_anchor_search(gx_parse *ps, dna_cursor *cur, uint64_t x, uint64_t b,
 				cur->pm = start;
 				cur->pd = dist;
 				cur->pl = len;
+				cur->pid = id;
+				cur->pq = q;
 			}
 		}
 		if (cur->pend) {
@@ -625,7 +642,7 @@ dna_anchor_search(gx_parse *ps, dna_cursor *cur, uint64_t x, uint64_t b,
 }
 
 void
-gx_parse_dna(gx_parse *ps, uint64_t b, uint64_t s0, uint64_t s1)
+gx_parse_dna(gx_parse *ps, uint64_t b, uint64_t s0, uint64_t s1, gx_lazy *lz)
 {
 	const double t0 = ps->timing ? gxz_now() : 0;
 	lz_enc *e = ps->e;
@@ -645,6 +662,9 @@ gx_parse_dna(gx_parse *ps, uint64_t b, uint64_t s0, uint64_t s1)
 		if (L0 >= par->long_rep) {
 			lz_copy(e, r0, L0);
 			cur.pend = false;
+			if (lz && L0 >= par->inherit_min)
+				gx_lazy_inherit(ps->ix, lz, ps->sb, ps->base, x, L0, r0,
+						UINT64_MAX);
 			continue;
 		}
 		// SNP continuation: a literal at x after which rep0 resumes.
@@ -661,8 +681,14 @@ gx_parse_dna(gx_parse *ps, uint64_t b, uint64_t s0, uint64_t s1)
 		// Pending anchor no longer reachable?
 		if (cur.pend && cur.pm < x)
 			cur.pend = false;
-		if (!cur.pend)
+		if (!cur.pend) {
+			if (lz) {
+				gx_lazy_sample(ps->ix, lz, ps->sb, ps->base,
+						x + par->lookahead);
+				s1 = ps->ix->s_count;
+			}
 			dna_anchor_search(ps, &cur, x, b, s1);
+		}
 		// Rep candidates.
 		uint32_t best_rep_len = (uint32_t)L0, best_rep = 0;
 		const uint32_t cap = rem > LZ_MATCH_LEN_MAX ? LZ_MATCH_LEN_MAX : (uint32_t)rem;
@@ -699,6 +725,16 @@ gx_parse_dna(gx_parse *ps, uint64_t b, uint64_t s0, uint64_t s1)
 			const uint64_t L = mlen_long(px, px - dist, cur.pl, rem);
 			lz_copy(e, dist, L);
 			cur.pend = false;
+			if (lz && L >= par->inherit_min) {
+				// The candidate record sits at the anchor sample's source;
+				// step back to cover the copy start.
+				uint64_t hint = cur.pid;
+				const uint32_t mask = ps->ix->s_mask;
+				while (hint > 0 && (uint32_t)(ps->ix->s_count - (hint - 1)) <= mask
+						&& gx_abs(x, ps->ix->s_pos[(hint - 1) & mask]) >= x - dist)
+					--hint;
+				gx_lazy_inherit(ps->ix, lz, ps->sb, ps->base, x, L, dist, hint);
+			}
 			continue;
 		}
 		if (g_rep > 0 && g_rep >= g_snp) {
@@ -707,6 +743,8 @@ gx_parse_dna(gx_parse *ps, uint64_t b, uint64_t s0, uint64_t s1)
 		}
 		lz_literal(e);
 	}
+	if (lz)
+		gx_lazy_sample(ps->ix, lz, ps->sb, ps->base, b);
 	ps->bytes_dna += out_now(ps) - o0;
 	ps->price_dna += e->dbg_price - q0;
 	ps->raw_dna += e->pos - p0;

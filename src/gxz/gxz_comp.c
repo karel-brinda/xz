@@ -65,7 +65,8 @@ gc_open(gc_comp *c, const gc_params *par, const char *path)
 	uint32_t ring_bits = 26 - par->samp_bits + 1;
 	if (ring_bits < 16)
 		ring_bits = 16;
-	gx_index_init(&c->ix, par->samp_bits, ring_bits, par->head_bits, 22, 18);
+	gx_index_init(&c->ix, par->samp_bits, ring_bits, par->head_bits, 22, 18,
+			par->lazy_index != 0);
 	gx_parse_init(&c->ps, &c->par, &c->ix, &c->e);
 	c->ps.sb = c->sb;
 	c->ps.base = 0;
@@ -111,22 +112,36 @@ index_and_encode(gc_comp *c, uint64_t start, uint64_t end)
 	}
 	gx_segs_push(sg, x, end, 0);
 	c->dna.n = 0;
+	const bool lazy = c->par.lazy_index;
 	for (size_t i = 0; i < sg->n; ++i) {
 		gx_seg *g = &sg->v[i];
-		if (g->dna)
-			g->id0 = gx_dna_add(&c->ix, c->sb, c->base, g->a, g->b, &g->id1);
-		else
+		if (!g->dna)
 			g->id0 = gx_text_add(&c->ix, c->sb, c->base, g->a, g->b);
+		else if (!lazy)
+			g->id0 = gx_dna_add(&c->ix, c->sb, c->base, g->a, g->b, &g->id1);
 	}
 	for (size_t i = 0; i < sg->n; ++i) {
 		const gx_seg *g = &sg->v[i];
+		if (g->dna && lazy) {
+			gx_lazy lz;
+			gx_lazy_begin(&c->ix, &lz, g->a, g->b, c->members,
+					c->par.head_refresh);
+			if (c->e.pos < g->b)
+				gx_parse_dna(&c->ps, g->b, lz.id0, 0, &lz);
+			else
+				gx_lazy_sample(&c->ix, &lz, c->sb, c->base, g->b);
+			c->n_hashed += lz.n_hashed;
+			c->n_inherited += lz.n_inherited;
+			continue;
+		}
 		if (c->e.pos >= g->b)
 			continue;
 		if (g->dna)
-			gx_parse_dna(&c->ps, g->b, g->id0, g->id1);
+			gx_parse_dna(&c->ps, g->b, g->id0, g->id1, NULL);
 		else
 			gx_parse_text(&c->ps, g->b, g->id0 + (c->e.pos - g->a));
 	}
+	++c->members;
 	if (c->e.out_len) {
 		gxz_xzw_lzma2(&c->w, c->e.out, c->e.out_len);
 		lz_consume_out(&c->e);
@@ -224,7 +239,7 @@ gc_close(gc_comp *c)
 	if (gxz_verbose) {
 		const lz_enc *e = &c->e;
 		const gx_parse *ps = &c->ps;
-		fprintf(stderr, "gxz: symbols lit=%llu match=%llu rep0=%llu rep1=%llu "
+		fprintf(stderr, "bxz: symbols lit=%llu match=%llu rep0=%llu rep1=%llu "
 				"rep2=%llu rep3=%llu shortrep=%llu; anchors %llu/%llu; "
 				"text %.2f s, dna %.2f s; text %llu->%llu B, dna %llu->%llu B\n",
 				(unsigned long long)e->n_lit,
@@ -242,8 +257,16 @@ gc_close(gc_comp *c)
 				(unsigned long long)ps->raw_dna,
 				(unsigned long long)ps->bytes_dna);
 		if (gxz_verbose > 1)
-			fprintf(stderr, "gxz: dna index sampling %.2f s, linking %.2f s\n",
-					c->ix.t_pass1, c->ix.t_pass2);
+			fprintf(stderr, "bxz: text cycles %.3g (search %.3g = %.0f%%), %.1f cyc/byte\n",
+					(double)ps->cyc_text, (double)ps->cyc_search,
+					100.0 * (double)ps->cyc_search / (double)(ps->cyc_text + 1),
+					(double)ps->cyc_text / (double)(ps->raw_text + 1));
+		if (gxz_verbose > 1)
+			fprintf(stderr, "bxz: dna index sampling %.2f s, linking %.2f s; "
+					"lazy: hashed %llu, inherited %llu positions\n",
+					c->ix.t_pass1, c->ix.t_pass2,
+					(unsigned long long)c->n_hashed,
+					(unsigned long long)c->n_inherited);
 	}
 	gx_parse_free(&c->ps);
 	gx_index_free(&c->ix);
