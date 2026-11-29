@@ -602,6 +602,50 @@ typedef struct {
 } tarena;
 
 typedef struct {
+	uint64_t lits;
+	uint64_t matches;
+	uint64_t reps;
+	uint64_t match_bytes;
+	uint64_t text_bytes;
+	uint64_t text_out;
+	uint64_t lookups;
+	uint64_t cands;
+	uint64_t chunks;
+	uint64_t demoted;
+	uint64_t lit_hist[8][2];
+	uint64_t mat_hist[8][2];
+	double t_index;
+	double t_fine;
+	double t_collect;
+	double t_arena;
+	double t_parse;
+	double t_encode;
+	double t_crc;
+	double t_feed;
+} stats_t;
+
+/// One LZMA2 encoder: probability model, range coder, open chunk and
+/// output buffer. The stream has one main encoder; when a wave is range
+/// coded in parallel, every slice has its own (its first chunk resets
+/// the LZMA state, never the dictionary).
+typedef struct {
+	lzma_model m;
+	rc_t rc;
+	uint32_t state;
+	uint32_t reps[4]; // 1-based distances
+	uint8_t *cbuf;
+	size_t chunk_off;   // buffer offset where the open chunk started
+	bool chunk_open;
+	bool first_chunk;
+	bool need_state_reset;
+	uint8_t *obuf;
+	size_t olen;
+	size_t ocap;
+	uint64_t csize;     // LZMA2 payload bytes produced
+	stats_t *st;
+} lzenc;
+
+typedef struct {
 	size_t off;
 	size_t len;
 	piece_t *pieces;
@@ -622,28 +666,17 @@ typedef struct {
 	uint64_t text_bytes;
 	uint64_t text_price;
 	uint64_t demoted;
+	// Index entries collected for partitioned insertion (-T<N>): one
+	// list per bucket partition, each in position order.
+	uint64_t **ixp; // bucket << 32 | position with tag
+	size_t *nixp;
+	size_t *ixp_cap;
+	// Encoder of the slice when the wave is range coded in parallel
+	lzenc z;
+	stats_t zst;
 } slice_t;
 
 
-typedef struct {
-	uint64_t lits;
-	uint64_t matches;
-	uint64_t reps;
-	uint64_t match_bytes;
-	uint64_t text_bytes;
-	uint64_t text_out;
-	uint64_t lookups;
-	uint64_t cands;
-	uint64_t chunks;
-	uint64_t demoted;
-	uint64_t lit_hist[8][2];
-	uint64_t mat_hist[8][2];
-	double t_index;
-	double t_parse;
-	double t_encode;
-	double t_crc;
-	double t_feed;
-} stats_t;
 
 typedef struct {
 	gxz_archive base_iface;
@@ -686,6 +719,8 @@ typedef struct {
 
 	slice_t *slices;
 	pool_t *pool; // NULL when single-threaded
+	size_t ix_nsl;   // slices of the wave being indexed
+	bool ix_sorted;  // fine entries: keep chains sorted by position
 
 	// DNA index
 	uint32_t *head;
@@ -715,25 +750,15 @@ typedef struct {
 	uint32_t pt_align[16];
 	unsigned cur_nslices; // slices of the next wave (ramps up to nslices)
 
-	// LZMA encoder state
-	lzma_model m;
-	rc_t rc;
-	uint32_t state;
-	uint32_t reps[4]; // 1-based distances
+	// Main LZMA encoder
+	lzenc z0;
 	uint32_t pb_mask;
 	uint32_t lp_mask;
-	uint8_t *cbuf;
-	size_t chunk_off;   // buffer offset where the open chunk started
-	bool chunk_open;
-	bool first_chunk;
-	bool need_state_reset;
+	bool par_encode;    // range code the next wave in parallel
+	size_t par_min;     // compressed bytes per slice that justify it
 
 	// Output
-	uint8_t *obuf;
-	size_t olen;
-	size_t ocap;
 	uint64_t emitted;   // bytes written to the file
-	uint64_t csize;     // LZMA2 payload bytes
 	uint64_t usize;
 	uint64_t crc;
 	uint32_t block_header_size;
@@ -749,87 +774,89 @@ typedef struct {
 ////////////////////////////////////////////////////////////////////////
 
 static void
-out_reserve(genc *e, size_t n)
+out_reserve(genc *e, lzenc *z, size_t n)
 {
-	if (e->ocap - e->olen >= n)
+	(void)e;
+	if (z->ocap - z->olen >= n)
 		return;
-	size_t ncap = e->ocap * 2 + n;
-	e->obuf = realloc(e->obuf, ncap);
-	if (e->obuf == NULL)
+	size_t ncap = z->ocap * 2 + n;
+	z->obuf = realloc(z->obuf, ncap);
+	if (z->obuf == NULL)
 		gxz_die("out of memory");
-	e->ocap = ncap;
+	z->ocap = ncap;
 }
 
 
 static int
 out_flush(genc *e)
 {
-	if (e->olen > 0) {
-		if (fwrite(e->obuf, 1, e->olen, e->out) != e->olen)
+	lzenc *const z = &e->z0;
+	if (z->olen > 0) {
+		if (fwrite(z->obuf, 1, z->olen, e->out) != z->olen)
 			return -1;
-		e->emitted += e->olen;
-		e->olen = 0;
+		e->emitted += z->olen;
+		z->olen = 0;
 	}
 	return 0;
 }
 
 
 static void
-model_reset(genc *e)
+model_reset(genc *e, lzenc *z)
 {
-	prob_t *p = (prob_t *)&e->m;
-	const size_t n = (sizeof(e->m) - sizeof(e->m.literal)) / sizeof(prob_t)
+	prob_t *p = (prob_t *)&z->m;
+	const size_t n = (sizeof(z->m) - sizeof(z->m.literal)) / sizeof(prob_t)
 			+ ((size_t)0x300 << (e->lc + e->lp));
 	for (size_t i = 0; i < n; ++i)
 		p[i] = PROB_INIT;
-	e->state = 0;
-	e->reps[0] = e->reps[1] = e->reps[2] = e->reps[3] = 1;
+	z->state = 0;
+	z->reps[0] = z->reps[1] = z->reps[2] = z->reps[3] = 1;
 }
 
 
 GXZ_INLINE size_t
-chunk_csize(const genc *e)
+chunk_csize(const lzenc *z)
 {
-	return (size_t)(e->rc.out - e->cbuf) + (size_t)e->rc.cache_size + 4;
+	return (size_t)(z->rc.out - z->cbuf) + (size_t)z->rc.cache_size + 4;
 }
 
 
 static void
-chunk_begin(genc *e, size_t off)
+chunk_begin(genc *e, lzenc *z, size_t off)
 {
-	rc_reset(&e->rc, e->cbuf);
-	e->chunk_off = off;
-	e->chunk_open = true;
-	if (e->need_state_reset) {
-		model_reset(e);
+	rc_reset(&z->rc, z->cbuf);
+	z->chunk_off = off;
+	z->chunk_open = true;
+	if (z->need_state_reset) {
+		model_reset(e, z);
 	}
 }
 
 
 static void
-chunk_end(genc *e, size_t off)
+chunk_end(genc *e, lzenc *z, size_t off)
 {
-	if (!e->chunk_open)
+	if (!z->chunk_open)
 		return;
-	e->chunk_open = false;
-	const size_t usize = off - e->chunk_off;
+	z->chunk_open = false;
+	const size_t usize = off - z->chunk_off;
 	if (usize == 0)
 		return;
 
 	for (int i = 0; i < 5; ++i)
-		rc_shift_low(&e->rc);
-	const size_t csize = (size_t)(e->rc.out - e->cbuf);
+		rc_shift_low(&z->rc);
+	const size_t csize = (size_t)(z->rc.out - z->cbuf);
 	if (csize > LZMA2_CMAX || usize > LZMA2_UMAX)
 		gxz_die("internal error: LZMA2 chunk overflow (%zu, %zu)",
 				csize, usize);
 
-	out_reserve(e, csize + 8);
-	uint8_t *h = e->obuf + e->olen;
+	out_reserve(e, z, csize + 8);
+	uint8_t *h = z->obuf + z->olen;
 	size_t n = 0;
 	unsigned mode = 0;
-	if (e->first_chunk)
+	if (z->first_chunk)
 		mode = 3;
-	else if (e->need_state_reset)
+	else if (z->need_state_reset)
 		mode = 1;
 	h[n++] = (uint8_t)(0x80 | (mode << 5) | ((usize - 1) >> 16));
 	h[n++] = (uint8_t)((usize - 1) >> 8);
@@ -838,29 +865,29 @@ chunk_end(genc *e, size_t off)
 	h[n++] = (uint8_t)(csize - 1);
 	if (mode >= 2)
 		h[n++] = (uint8_t)((e->pb * 5 + e->lp) * 9 + e->lc);
-	memcpy(h + n, e->cbuf, csize);
-	e->olen += n + csize;
-	e->csize += n + csize;
-	e->first_chunk = false;
-	e->need_state_reset = false;
-	++e->st.chunks;
+	memcpy(h + n, z->cbuf, csize);
+	z->olen += n + csize;
+	z->csize += n + csize;
+	z->first_chunk = false;
+	z->need_state_reset = false;
+	++z->st->chunks;
 }
 
 
 /// Make sure the open chunk can take one more symbol; returns the
 /// uncompressed room left in the chunk.
 GXZ_INLINE size_t
-chunk_room(genc *e, size_t off)
+chunk_room(genc *e, lzenc *z, size_t off)
 {
-	if (GXZ_UNLIKELY(!e->chunk_open)) {
-		chunk_begin(e, off);
+	if (GXZ_UNLIKELY(!z->chunk_open)) {
+		chunk_begin(e, z, off);
 		return LZMA2_UMAX;
 	}
-	const size_t used = off - e->chunk_off;
+	const size_t used = off - z->chunk_off;
 	if (GXZ_UNLIKELY(used >= LZMA2_UMAX - 1
-			|| chunk_csize(e) >= CHUNK_CLIMIT)) {
-		chunk_end(e, off);
-		chunk_begin(e, off);
+			|| chunk_csize(z) >= CHUNK_CLIMIT)) {
+		chunk_end(e, z, off);
+		chunk_begin(e, z, off);
 		return LZMA2_UMAX;
 	}
 	return LZMA2_UMAX - used;
@@ -895,18 +922,18 @@ lit_ctx(const genc *e, size_t off)
 
 
 GXZ_INLINE void
-enc_literal(genc *e, size_t off)
+enc_literal(genc *e, lzenc *z, size_t off)
 {
 	const uint32_t ps = (uint32_t)(off + e->base) & e->pb_mask;
-	rc_t *rc = &e->rc;
-	rc_bit(rc, &e->m.is_match[e->state][ps], 0);
-	prob_t *probs = e->m.literal + lit_ctx(e, off);
+	rc_t *rc = &z->rc;
+	rc_bit(rc, &z->m.is_match[z->state][ps], 0);
+	prob_t *probs = z->m.literal + lit_ctx(e, off);
 	uint32_t sym = e->buf[off];
 
-	if (ST_IS_LIT(e->state)) {
+	if (ST_IS_LIT(z->state)) {
 		rc_bittree(rc, probs, 8, sym);
 	} else {
-		uint32_t mb = e->buf[off - e->reps[0]];
+		uint32_t mb = e->buf[off - z->reps[0]];
 		uint32_t offset = 0x100;
 		sym |= 0x100;
 		do {
@@ -919,7 +946,7 @@ enc_literal(genc *e, size_t off)
 			offset &= ~(mb ^ sym);
 		} while (sym < (UINT32_C(1) << 16));
 	}
-	e->state = st_lit(e->state);
+	z->state = st_lit(z->state);
 }
 
 
@@ -1023,79 +1050,79 @@ price_dist(const lzma_model *m, uint32_t dist, uint32_t len)
 /// Encode a match of len bytes (2..273, or 1 for a short rep0) at
 /// 1-based distance dist. Rep distances are detected here.
 GXZ_INLINE void
-enc_match(genc *e, size_t off, uint32_t dist, uint32_t len)
+enc_match(genc *e, lzenc *z, size_t off, uint32_t dist, uint32_t len)
 {
 	const uint32_t ps = (uint32_t)(off + e->base) & e->pb_mask;
-	rc_t *rc = &e->rc;
-	const uint32_t st = e->state;
-	rc_bit(rc, &e->m.is_match[st][ps], 1);
+	rc_t *rc = &z->rc;
+	const uint32_t st = z->state;
+	rc_bit(rc, &z->m.is_match[st][ps], 1);
 
-	if (dist == e->reps[0]) {
-		rc_bit(rc, &e->m.is_rep[st], 1);
-		rc_bit(rc, &e->m.is_rep0[st], 0);
-		rc_bit(rc, &e->m.is_rep0_long[st][ps], len != 1);
+	if (dist == z->reps[0]) {
+		rc_bit(rc, &z->m.is_rep[st], 1);
+		rc_bit(rc, &z->m.is_rep0[st], 0);
+		rc_bit(rc, &z->m.is_rep0_long[st][ps], len != 1);
 		if (len == 1) {
-			e->state = ST_SHORTREP(st);
+			z->state = ST_SHORTREP(st);
 			return;
 		}
-		enc_len(rc, &e->m.rep_len, ps, len);
-		e->state = ST_LONGREP(st);
-		++e->st.reps;
+		enc_len(rc, &z->m.rep_len, ps, len);
+		z->state = ST_LONGREP(st);
+		++z->st->reps;
 		return;
 	}
 
-	if (dist == e->reps[1]) {
-		rc_bit(rc, &e->m.is_rep[st], 1);
-		rc_bit(rc, &e->m.is_rep0[st], 1);
-		rc_bit(rc, &e->m.is_rep1[st], 0);
-		e->reps[1] = e->reps[0];
-	} else if (dist == e->reps[2]) {
-		rc_bit(rc, &e->m.is_rep[st], 1);
-		rc_bit(rc, &e->m.is_rep0[st], 1);
-		rc_bit(rc, &e->m.is_rep1[st], 1);
-		rc_bit(rc, &e->m.is_rep2[st], 0);
-		e->reps[2] = e->reps[1];
-		e->reps[1] = e->reps[0];
-	} else if (dist == e->reps[3]) {
-		rc_bit(rc, &e->m.is_rep[st], 1);
-		rc_bit(rc, &e->m.is_rep0[st], 1);
-		rc_bit(rc, &e->m.is_rep1[st], 1);
-		rc_bit(rc, &e->m.is_rep2[st], 1);
-		e->reps[3] = e->reps[2];
-		e->reps[2] = e->reps[1];
-		e->reps[1] = e->reps[0];
+	if (dist == z->reps[1]) {
+		rc_bit(rc, &z->m.is_rep[st], 1);
+		rc_bit(rc, &z->m.is_rep0[st], 1);
+		rc_bit(rc, &z->m.is_rep1[st], 0);
+		z->reps[1] = z->reps[0];
+	} else if (dist == z->reps[2]) {
+		rc_bit(rc, &z->m.is_rep[st], 1);
+		rc_bit(rc, &z->m.is_rep0[st], 1);
+		rc_bit(rc, &z->m.is_rep1[st], 1);
+		rc_bit(rc, &z->m.is_rep2[st], 0);
+		z->reps[2] = z->reps[1];
+		z->reps[1] = z->reps[0];
+	} else if (dist == z->reps[3]) {
+		rc_bit(rc, &z->m.is_rep[st], 1);
+		rc_bit(rc, &z->m.is_rep0[st], 1);
+		rc_bit(rc, &z->m.is_rep1[st], 1);
+		rc_bit(rc, &z->m.is_rep2[st], 1);
+		z->reps[3] = z->reps[2];
+		z->reps[2] = z->reps[1];
+		z->reps[1] = z->reps[0];
 	} else {
-		rc_bit(rc, &e->m.is_rep[st], 0);
-		enc_len(rc, &e->m.match_len, ps, len);
+		rc_bit(rc, &z->m.is_rep[st], 0);
+		enc_len(rc, &z->m.match_len, ps, len);
 		const uint32_t d0 = dist - 1;
 		const uint32_t slot = dist_slot_of(d0);
-		rc_bittree(rc, e->m.dist_slot[len < 6 ? len - 2 : 3], 6, slot);
+		rc_bittree(rc, z->m.dist_slot[len < 6 ? len - 2 : 3], 6, slot);
 		if (slot >= 4) {
 			const uint32_t footer = (slot >> 1) - 1;
 			const uint32_t dbase = (2 | (slot & 1)) << footer;
 			const uint32_t red = d0 - dbase;
 			if (slot < 14) {
 				rc_bittree_rev(rc,
-					e->m.dist_special + dbase - slot - 1,
+					z->m.dist_special + dbase - slot - 1,
 					footer, red);
 			} else {
 				rc_direct(rc, red >> 4, footer - 4);
-				rc_bittree_rev(rc, e->m.dist_align, 4, red & 15);
+				rc_bittree_rev(rc, z->m.dist_align, 4, red & 15);
 			}
 		}
-		e->reps[3] = e->reps[2];
-		e->reps[2] = e->reps[1];
-		e->reps[1] = e->reps[0];
-		e->reps[0] = dist;
-		e->state = ST_MATCH(st);
-		++e->st.matches;
+		z->reps[3] = z->reps[2];
+		z->reps[2] = z->reps[1];
+		z->reps[1] = z->reps[0];
+		z->reps[0] = dist;
+		z->state = ST_MATCH(st);
+		++z->st->matches;
 		return;
 	}
 
-	e->reps[0] = dist;
-	enc_len(rc, &e->m.rep_len, ps, len);
-	e->state = ST_LONGREP(st);
-	++e->st.reps;
+	z->reps[0] = dist;
+	enc_len(rc, &z->m.rep_len, ps, len);
+	z->state = ST_LONGREP(st);
+	++z->st->reps;
 }
 
 
@@ -1185,11 +1212,11 @@ price_match(const genc *e, const simctx *sim, size_t off, uint32_t dist,
 
 /// Encode n literals starting at off.
 static void
-enc_lit_run(genc *e, size_t off, size_t n)
+enc_lit_run(genc *e, lzenc *z, size_t off, size_t n)
 {
-	e->st.lits += n;
+	z->st->lits += n;
 	while (n > 0) {
-		size_t room = chunk_room(e, off);
+		size_t room = chunk_room(e, z, off);
 		// Encode a batch without re-checking the compressed limit
 		// for every byte: 32 literals take well under 128 bytes.
 		size_t batch = n < 32 ? n : 32;
@@ -1198,10 +1225,10 @@ enc_lit_run(genc *e, size_t off, size_t n)
 		// The first literal may follow a match (matched-literal
 		// coding); the others are plain literals. Their coding loop
 		// keeps the range coder in registers.
-		enc_literal(e, off);
+		enc_literal(e, z, off);
 		if (batch > 1) {
-			rc_t rc = e->rc;
-			uint32_t state = e->state;
+			rc_t rc = z->rc;
+			uint32_t state = z->state;
 			const uint8_t *const buf = e->buf;
 			const uint32_t delta = (uint32_t)e->base;
 			const uint32_t pb_mask = e->pb_mask;
@@ -1210,8 +1237,8 @@ enc_lit_run(genc *e, size_t off, size_t n)
 			uint32_t prev = buf[off];
 			for (size_t i = 1; i < batch; ++i) {
 				const uint32_t pos = (uint32_t)(off + i) + delta;
-				rc_bit(&rc, &e->m.is_match[state][pos & pb_mask], 0);
-				prob_t *probs = e->m.literal + (size_t)(
+				rc_bit(&rc, &z->m.is_match[state][pos & pb_mask], 0);
+				prob_t *probs = z->m.literal + (size_t)(
 					((pos & lp_mask) << lc) | (prev >> (8 - lc)))
 					* 0x300;
 				const uint32_t sym = buf[off + i];
@@ -1224,8 +1251,8 @@ enc_lit_run(genc *e, size_t off, size_t n)
 				prev = sym;
 				state = st_lit(state);
 			}
-			e->rc = rc;
-			e->state = state;
+			z->rc = rc;
+			z->state = state;
 		}
 		off += batch;
 		n -= batch;
@@ -1236,20 +1263,20 @@ enc_lit_run(genc *e, size_t off, size_t n)
 /// Encode a match of arbitrary length (>= 2), splitting into LZMA
 /// matches of at most 273 bytes and across LZMA2 chunk boundaries.
 static void
-enc_match_run(genc *e, size_t off, uint32_t dist, size_t len)
+enc_match_run(genc *e, lzenc *z, size_t off, uint32_t dist, size_t len)
 {
-	e->st.match_bytes += len;
+	z->st->match_bytes += len;
 	while (len > 0) {
 		if (len == 1) {
 			// Cannot happen through the splitting below, but keep
 			// the encoder total: a single byte goes out as literal.
-			enc_lit_run(e, off, 1);
+			enc_lit_run(e, z, off, 1);
 			return;
 		}
-		size_t room = chunk_room(e, off);
+		size_t room = chunk_room(e, z, off);
 		if (room < 2) {
-			chunk_end(e, off);
-			chunk_begin(e, off);
+			chunk_end(e, z, off);
+			chunk_begin(e, z, off);
 			room = LZMA2_UMAX;
 		}
 		size_t l = len < MATCH_MAX ? len : MATCH_MAX;
@@ -1259,11 +1286,11 @@ enc_match_run(genc *e, size_t off, uint32_t dist, size_t len)
 			--l;
 		if (l < 2) {
 			// room == 2 and len == 3: start a new chunk instead.
-			chunk_end(e, off);
-			chunk_begin(e, off);
+			chunk_end(e, z, off);
+			chunk_begin(e, z, off);
 			continue;
 		}
-		enc_match(e, off, dist, (uint32_t)l);
+		enc_match(e, z, off, dist, (uint32_t)l);
 		off += l;
 		len -= l;
 	}
@@ -1421,9 +1448,168 @@ index_fine(genc *e, size_t a, size_t b)
 /// Fine-index the parts of a parsed slice that are not covered by long
 /// matches: novel or divergent sequence, where later genomes need short
 /// anchors. Long copies stay on the coarse grid only.
+/// Collect the index entries of the k-mers starting in [a, b) on the
+/// given sampling grid (buffer offsets), for partitioned insertion.
 static void
-index_slice_fine(genc *e, const slice_t *sl)
+collect_range(const genc *e, slice_t *sl, size_t a, size_t b,
+		unsigned step_log, bool skip_coarse)
 {
+	const unsigned k = e->k;
+	const uint32_t step = UINT32_C(1) << step_log;
+	const uint32_t tmask = (UINT32_C(1) << e->s_log) - 1;
+	const uint32_t cmask = (UINT32_C(1) << e->c_log) - 1;
+	const uint8_t *buf = e->buf;
+	const uint32_t delta = (uint32_t)e->base;
+	const uint64_t nparts = e->pool->nthreads;
+	const uint64_t abs0 = (a + e->base + step - 1) & ~(uint64_t)(step - 1);
+
+	for (size_t q = (size_t)(abs0 - e->base); q < b; q += step) {
+		const uint32_t x = (uint32_t)q + delta;
+		if (skip_coarse && (x & cmask) == 0)
+			continue;
+		const uint64_t w = ld64(buf + q);
+		if (GXZ_UNLIKELY(w == ((w >> 8) | (w << 56))))
+			continue;
+		const uint64_t h64 = kmer_hash64(buf + q, k);
+		const uint64_t bucket = HASH_BUCKET(h64, e->hbits);
+		const size_t part = (size_t)((bucket * nparts) >> e->hbits);
+		if (GXZ_UNLIKELY(sl->nixp[part] == sl->ixp_cap[part])) {
+			sl->ixp_cap[part] = sl->ixp_cap[part] * 2 + (1U << 13);
+			sl->ixp[part] = realloc(sl->ixp[part],
+					sl->ixp_cap[part] * sizeof(uint64_t));
+			if (sl->ixp[part] == NULL)
+				gxz_die("out of memory");
+		}
+		sl->ixp[part][sl->nixp[part]++] = (bucket << 32) | x
+				| HASH_TAG(h64, tmask);
+	}
+}
+
+
+/// Reset the partition lists of a slice (allocated on first use).
+static void
+collect_begin(const genc *e, slice_t *sl)
+{
+	const size_t nparts = e->pool->nthreads;
+	if (sl->ixp == NULL) {
+		sl->ixp = xcalloc(nparts, sizeof(uint64_t *));
+		sl->nixp = xcalloc(nparts, sizeof(size_t));
+		sl->ixp_cap = xcalloc(nparts, sizeof(size_t));
+	}
+	for (size_t t = 0; t < nparts; ++t)
+		sl->nixp[t] = 0;
+}
+
+
+#define IX_DONE UINT64_C(0xFFFFFFFF)
+
+/// Phase 1 of partitioned insertion for one entry: update the bucket
+/// head and leave in the entry the value that its chain slot must get
+/// (written in phase 2 by the thread that owns the slice, so that no two
+/// threads write neighbouring chain slots). With sorted, an entry older
+/// than the head (a coarse entry of a later position) is linked behind
+/// the newer entries at once; this only reads chain slots of coarse
+/// entries, which are complete.
+GXZ_INLINE void
+ix_insert(genc *e, uint64_t *entp, bool sorted)
+{
+	const uint32_t tmask = (UINT32_C(1) << e->s_log) - 1;
+	const uint32_t ring_mask = (UINT32_C(1) << e->ring_bits) - 1;
+	uint32_t *head = e->head;
+	uint32_t *chain = e->chain;
+	const uint64_t ent = *entp;
+	const uint32_t b = (uint32_t)(ent >> 32);
+	const uint32_t xt = (uint32_t)ent;
+	const uint32_t x = xt & ~tmask;
+	uint32_t c = head[b] & ~tmask;
+	if (!sorted || c - x - 1 >= (UINT32_C(1) << 31)) {
+		*entp = ((uint64_t)head[b] << 32) | xt;
+		head[b] = xt;
+		return;
+	}
+	unsigned steps = 16;
+	for (;;) {
+		const uint32_t nx = chain[(c >> e->s_log) & ring_mask] & ~tmask;
+		if (nx - x - 1 >= (UINT32_C(1) << 31)
+				|| c - nx - 1 >= (UINT32_C(1) << 31)
+				|| --steps == 0)
+			break;
+		c = nx;
+	}
+	if (steps != 0) {
+		const uint32_t cs = (c >> e->s_log) & ring_mask;
+		chain[(x >> e->s_log) & ring_mask] = chain[cs];
+		chain[cs] = xt;
+	}
+	*entp = (IX_DONE << 32) | xt;
+}
+
+
+/// Phase 1 for bucket partition `part`: a bucket is owned by one thread
+/// and entries are visited in stream order, so the result equals serial
+/// insertion. A short ring delays each insertion until its bucket has
+/// been prefetched.
+static void
+index_apply_job(void *arg, size_t part, unsigned tid)
+{
+	(void)tid;
+	genc *e = arg;
+	const bool sorted = e->ix_sorted;
+	enum { Q = 16 };
+	uint64_t *ring[Q];
+	unsigned rn = 0, rh = 0;
+
+	for (size_t j = 0; j < e->ix_nsl; ++j) {
+		uint64_t *ix = e->slices[j].ixp[part];
+		const size_t n = e->slices[j].nixp[part];
+		for (size_t i = 0; i < n; ++i) {
+			prefetch_w(&e->head[ix[i] >> 32]);
+			if (rn == Q) {
+				ix_insert(e, ring[rh], sorted);
+				ring[rh] = &ix[i];
+				rh = (rh + 1) % Q;
+			} else {
+				ring[(rh + rn++) % Q] = &ix[i];
+			}
+		}
+	}
+	while (rn > 0) {
+		ix_insert(e, ring[rh], sorted);
+		rh = (rh + 1) % Q;
+		--rn;
+	}
+}
+
+
+/// Phase 2 for one slice: write the chain slots of its positions.
+static void
+index_chain_job(void *arg, size_t job, unsigned tid)
+{
+	(void)tid;
+	genc *e = arg;
+	const slice_t *sl = &e->slices[job];
+	const uint32_t tmask = (UINT32_C(1) << e->s_log) - 1;
+	const uint32_t ring_mask = (UINT32_C(1) << e->ring_bits) - 1;
+	uint32_t *chain = e->chain;
+	const size_t nparts = e->pool->nthreads;
+	for (size_t t = 0; t < nparts; ++t) {
+		const uint64_t *ix = sl->ixp[t];
+		const size_t n = sl->nixp[t];
+		for (size_t i = 0; i < n; ++i) {
+			const uint64_t old = ix[i] >> 32;
+			if (old != IX_DONE)
+				chain[(((uint32_t)ix[i] & ~tmask) >> e->s_log)
+					& ring_mask] = (uint32_t)old;
+		}
+	}
+}
+
+
+static void
+index_slice_fine(genc *e, slice_t *sl, bool collect)
+{
+	if (collect)
+		collect_begin(e, sl);
 	if (e->s_log >= e->c_log)
 		return;
 	const size_t k = e->k;
@@ -1449,7 +1635,13 @@ index_slice_fine(genc *e, const slice_t *sl)
 			} else if (ib != 0) {
 				const size_t lo = ia > pc->off + (k - 1)
 						? ia - (k - 1) : pc->off;
-				index_fine(e, lo, ib < kend ? ib : kend);
+				{
+				const size_t hi = ib < kend ? ib : kend;
+				if (collect)
+					collect_range(e, sl, lo, hi, e->s_log, true);
+				else
+					index_fine(e, lo, hi);
+			}
 				ib = 0;
 			}
 			off += t.len;
@@ -1457,7 +1649,13 @@ index_slice_fine(genc *e, const slice_t *sl)
 		if (ib != 0) {
 			const size_t lo = ia > pc->off + (k - 1)
 					? ia - (k - 1) : pc->off;
-			index_fine(e, lo, ib < kend ? ib : kend);
+			{
+				const size_t hi = ib < kend ? ib : kend;
+				if (collect)
+					collect_range(e, sl, lo, hi, e->s_log, true);
+				else
+					index_fine(e, lo, hi);
+			}
 		}
 	}
 }
@@ -2754,7 +2952,7 @@ parse_slice(const genc *e, slice_t *sl)
 ////////////////////////////////////////////////////////////////////////
 
 static void
-encode_slice(genc *e, slice_t *sl)
+encode_slice(genc *e, lzenc *z, slice_t *sl)
 {
 	size_t off = sl->off;
 	for (size_t i = 0; i < sl->nftoks; ++i) {
@@ -2766,22 +2964,22 @@ encode_slice(genc *e, slice_t *sl)
 			while (t.len > lim[b])
 				++b;
 			if (t.dist == 0) {
-				e->st.lit_hist[b][0] += 1;
-				e->st.lit_hist[b][1] += t.len;
-			} else if (t.dist != e->reps[0]) {
-				e->st.mat_hist[b][0] += 1;
-				e->st.mat_hist[b][1] += t.len;
+				z->st->lit_hist[b][0] += 1;
+				z->st->lit_hist[b][1] += t.len;
+			} else if (t.dist != z->reps[0]) {
+				z->st->mat_hist[b][0] += 1;
+				z->st->mat_hist[b][1] += t.len;
 			}
 		}
 		if (t.dist == 0) {
-			enc_lit_run(e, off, t.len);
+			enc_lit_run(e, z, off, t.len);
 		} else if (t.len >= 2) {
-			enc_match_run(e, off, t.dist, t.len);
-		} else if (t.dist == e->reps[0] && chunk_room(e, off) >= 1) {
-			enc_match(e, off, t.dist, 1); // short rep
-			++e->st.match_bytes;
+			enc_match_run(e, z, off, t.dist, t.len);
+		} else if (t.dist == z->reps[0] && chunk_room(e, z, off) >= 1) {
+			enc_match(e, z, off, t.dist, 1); // short rep
+			++z->st->match_bytes;
 		} else {
-			enc_lit_run(e, off, 1);
+			enc_lit_run(e, z, off, 1);
 		}
 		off += t.len;
 	}
@@ -2812,6 +3010,55 @@ piece_push(slice_t *sl, size_t off, size_t len, uint8_t type)
 
 
 static void
+encode_job(void *arg, size_t job, unsigned tid)
+{
+	(void)tid;
+	genc *e = arg;
+	slice_t *sl = &e->slices[job];
+	lzenc *z = &sl->z;
+	if (z->cbuf == NULL) {
+		z->cbuf = xmalloc(LZMA2_CMAX + 1024);
+		z->ocap = 1U << 18;
+		z->obuf = xmalloc(z->ocap);
+		z->st = &sl->zst;
+	}
+	memset(&sl->zst, 0, sizeof(sl->zst));
+	z->olen = 0;
+	z->csize = 0;
+	z->chunk_open = false;
+	z->first_chunk = false;
+	z->need_state_reset = true;
+	encode_slice(e, z, sl);
+	chunk_end(e, z, sl->off + sl->len);
+}
+
+
+static void
+collect_coarse_job(void *arg, size_t job, unsigned tid)
+{
+	(void)tid;
+	genc *e = arg;
+	slice_t *sl = &e->slices[job];
+	collect_begin(e, sl);
+	for (size_t i = 0; i < sl->npieces; ++i) {
+		const piece_t *pc = &sl->pieces[i];
+		if (pc->type == SEG_DNA && pc->len >= e->k)
+			collect_range(e, sl, pc->off, pc->off + pc->len - e->k + 1,
+					e->c_log, false);
+	}
+}
+
+
+static void
+collect_fine_job(void *arg, size_t job, unsigned tid)
+{
+	(void)tid;
+	genc *e = arg;
+	index_slice_fine(e, &e->slices[job], true);
+}
+
+
+static void
 parse_job(void *arg, size_t job, unsigned tid)
 {
 	(void)tid;
@@ -2823,6 +3070,7 @@ parse_job(void *arg, size_t job, unsigned tid)
 static int
 run_wave(genc *e)
 {
+	lzenc *const z = &e->z0;
 	const size_t w0 = (size_t)(e->done - e->base);
 	const size_t total = (size_t)(e->fill - e->done);
 	if (total == 0)
@@ -2863,13 +3111,26 @@ run_wave(genc *e)
 	}
 
 	// Stage 1: index
+	const bool par_index = e->pool != NULL && nsl > 1;
+	if (par_index) {
+		// Hash in parallel per slice, insert in parallel per bucket
+		// range.
+		e->ix_nsl = nsl;
+		e->ix_sorted = false;
+		const double tc0 = now_sec();
+		pool_run(e->pool, &collect_coarse_job, e, nsl);
+		e->st.t_collect += now_sec() - tc0;
+		pool_run(e->pool, &index_apply_job, e, e->pool->nthreads);
+		pool_run(e->pool, &index_chain_job, e, nsl);
+	}
 	for (size_t j = 0; j < nsl; ++j) {
 		const slice_t *sl = &e->slices[j];
 		for (size_t i = 0; i < sl->npieces; ++i) {
 			const piece_t *pc = &sl->pieces[i];
 			if (pc->type != SEG_DNA)
 				continue;
-			index_piece(e, pc->off, pc->len, e->c_log);
+			if (!par_index)
+				index_piece(e, pc->off, pc->len, e->c_log);
 			if (pc->len >= 2 * CS_K && pc->off > 0
 					&& e->buf[pc->off - 1] == '\n')
 				cs_insert(e, pc->off);
@@ -2885,37 +3146,85 @@ run_wave(genc *e)
 		e->st.cands += e->slices[j].cands;
 	}
 	double t2b = now_sec();
+	if (par_index) {
+		e->ix_sorted = true;
+		pool_run(e->pool, &collect_fine_job, e, nsl);
+		pool_run(e->pool, &index_apply_job, e, e->pool->nthreads);
+		pool_run(e->pool, &index_chain_job, e, nsl);
+	}
 	for (size_t j = 0; j < nsl; ++j) {
 		slice_t *sl = &e->slices[j];
 		e->st.text_bytes += sl->text_bytes;
 		e->st.text_out += sl->text_price >> (PRICE_SHIFT + 3);
 		e->st.demoted += sl->demoted;
-		index_slice_fine(e, sl);
-		// The text of the wave joins the global arena.
-		size_t off = sl->off;
-		for (size_t i = 0; i < sl->ntoks; ++i) {
-			const tok_t t = sl->toks[i];
-			if (t.dist == TOK_TEXT) {
-				const size_t si = ta_append(&e->gta, off + e->base,
-						e->buf + off, t.len, true);
+		if (!par_index)
+			index_slice_fine(e, sl, false);
+	}
+	double t2c = now_sec();
+	e->st.t_fine += t2c - t2b;
+	// The text of the wave joins the global arena (same spans as the
+	// text tokens: pieces cut at 1 MiB).
+	for (size_t j = 0; j < nsl; ++j) {
+		const slice_t *sl = &e->slices[j];
+		for (size_t i = 0; i < sl->npieces; ++i) {
+			const piece_t *pc = &sl->pieces[i];
+			if (pc->type != SEG_TEXT)
+				continue;
+			for (size_t o = 0; o < pc->len; ) {
+				const size_t n = pc->len - o > (1U << 20)
+						? (1U << 20) : pc->len - o;
+				const size_t si = ta_append(&e->gta,
+						pc->off + o + e->base,
+						e->buf + pc->off + o, n, true);
 				const uint32_t a0 = e->gta.spans[si].aoff;
-				for (uint32_t x = 0; x + 3 <= t.len; ++x)
+				for (uint32_t x = 0; x + 3 <= n; ++x)
 					ta_insert(&e->gta, a0 + x);
+				o += n;
 			}
-			off += t.len;
 		}
 	}
-	e->st.t_index += now_sec() - t2b;
 	double t3 = now_sec();
+	e->st.t_arena += t3 - t2c;
 	e->st.t_parse += t2b - t2;
 
 	// Stage 3: encode
-	for (size_t j = 0; j < nsl; ++j)
-		encode_slice(e, &e->slices[j]);
+	const uint64_t out_before = z->csize;
+	if (e->par_encode && e->pool != NULL && nsl > 1) {
+		// Every slice is range coded by its own encoder, starting
+		// with an LZMA state reset (the dictionary is never reset).
+		chunk_end(e, z, w0);
+		pool_run(e->pool, &encode_job, e, nsl);
+		for (size_t j = 0; j < nsl; ++j) {
+			slice_t *sl = &e->slices[j];
+			out_reserve(e, z, sl->z.olen);
+			memcpy(z->obuf + z->olen, sl->z.obuf, sl->z.olen);
+			z->olen += sl->z.olen;
+			z->csize += sl->z.olen;
+			e->st.lits += sl->zst.lits;
+			e->st.matches += sl->zst.matches;
+			e->st.reps += sl->zst.reps;
+			e->st.match_bytes += sl->zst.match_bytes;
+			e->st.chunks += sl->zst.chunks;
+		}
+		// The stream continues from the state of the last slice.
+		const lzenc *last = &e->slices[nsl - 1].z;
+		memcpy(&z->m, &last->m, sizeof(z->m));
+		z->state = last->state;
+		memcpy(z->reps, last->reps, sizeof(z->reps));
+		z->need_state_reset = false;
+	} else {
+		for (size_t j = 0; j < nsl; ++j)
+			encode_slice(e, z, &e->slices[j]);
+	}
 	e->done = e->fill;
+	// Parallel range coding costs one state reset per slice: use it
+	// for the next wave only if slices are large in compressed terms
+	// (deterministic for a given thread count).
+	e->par_encode = (z->csize - out_before + (z->chunk_open
+			? (size_t)(z->rc.out - z->cbuf) : 0)) / nsl >= e->par_min;
 	// Price model of the next wave; the first waves are short so that
 	// the model warms up before whole waves are parsed with it.
-	memcpy(&e->snap, &e->m, sizeof(e->snap));
+	memcpy(&e->snap, &z->m, sizeof(e->snap));
 	price_tables(e);
 	if (e->cur_nslices < e->nslices)
 		e->cur_nslices = e->cur_nslices * 2 < e->nslices
@@ -2930,6 +3239,7 @@ run_wave(genc *e)
 static int
 feed(genc *e, uint8_t type, const uint8_t *data, size_t n)
 {
+	lzenc *const z = &e->z0;
 	while (n > 0) {
 		const size_t wave = e->slice_size * e->cur_nslices;
 		size_t pending = (size_t)(e->fill - e->done);
@@ -2952,8 +3262,8 @@ feed(genc *e, uint8_t type, const uint8_t *data, size_t n)
 			memmove(e->buf, e->buf + keep_from, foff - keep_from);
 			e->base += keep_from;
 			foff -= keep_from;
-			if (e->chunk_open)
-				e->chunk_off -= keep_from;
+			if (z->chunk_open)
+				z->chunk_off -= keep_from;
 		}
 
 		memcpy(e->buf + foff, data, take);
@@ -3022,12 +3332,13 @@ static uint64_t
 genc_emitted(gxz_archive *a, uint64_t limit)
 {
 	genc *e = (genc *)a;
+	lzenc *const z = &e->z0;
 	const uint64_t pending = e->fill - e->done;
 	if (pending > 0) {
 		// Estimate the compressed size of the buffered input from
 		// the ratio so far (2 bits per byte before any output) and
 		// encode it now if the batch limit may have been reached.
-		const uint64_t out = e->emitted + e->olen;
+		const uint64_t out = e->emitted + z->olen;
 		const uint64_t in = e->done;
 		const uint64_t est = in > 0 && out < in
 				? pending / (in / (out + 1) + 1) : pending / 4;
@@ -3036,8 +3347,8 @@ genc_emitted(gxz_archive *a, uint64_t limit)
 				gxz_die("write error");
 		}
 	}
-	return e->emitted + e->olen + (e->chunk_open
-			? (size_t)(e->rc.out - e->cbuf) : 0);
+	return e->emitted + z->olen + (z->chunk_open
+			? (size_t)(z->rc.out - z->cbuf) : 0);
 }
 
 
@@ -3045,16 +3356,17 @@ static int
 genc_finish(gxz_archive *a)
 {
 	genc *e = (genc *)a;
+	lzenc *const z = &e->z0;
 	static const uint8_t zeros[1024];
 	int ret = feed(e, SEG_TEXT, zeros, sizeof(zeros));
 	if (ret == 0)
 		ret = run_wave(e);
 
 	if (ret == 0) {
-		chunk_end(e, (size_t)(e->done - e->base));
-		out_reserve(e, 64);
-		e->obuf[e->olen++] = 0x00; // LZMA2 end marker
-		++e->csize;
+		chunk_end(e, z, (size_t)(e->done - e->base));
+		out_reserve(e, z, 64);
+		z->obuf[z->olen++] = 0x00; // LZMA2 end marker
+		++z->csize;
 
 		// Block padding, check, index, stream footer.
 		lzma_block blk;
@@ -3063,12 +3375,12 @@ genc_finish(gxz_archive *a)
 		blk.check = LZMA_CHECK_CRC64;
 		blk.filters = e->filters;
 		blk.header_size = e->block_header_size;
-		blk.compressed_size = e->csize;
+		blk.compressed_size = z->csize;
 		blk.uncompressed_size = e->usize;
-		for (size_t pad = (4 - (e->csize & 3)) & 3; pad > 0; --pad)
-			e->obuf[e->olen++] = 0;
+		for (size_t pad = (4 - (z->csize & 3)) & 3; pad > 0; --pad)
+			z->obuf[z->olen++] = 0;
 		for (int i = 0; i < 8; ++i)
-			e->obuf[e->olen++] = (uint8_t)(e->crc >> (8 * i));
+			z->obuf[z->olen++] = (uint8_t)(e->crc >> (8 * i));
 
 		lzma_index *idx = lzma_index_init(NULL);
 		if (idx == NULL || lzma_index_append(idx, NULL,
@@ -3076,12 +3388,12 @@ genc_finish(gxz_archive *a)
 				e->usize) != LZMA_OK)
 			gxz_die("cannot build the .xz index");
 		const lzma_vli isize = lzma_index_size(idx);
-		out_reserve(e, (size_t)isize + 64);
+		out_reserve(e, z, (size_t)isize + 64);
 		size_t ipos = 0;
-		if (lzma_index_buffer_encode(idx, e->obuf + e->olen, &ipos,
+		if (lzma_index_buffer_encode(idx, z->obuf + z->olen, &ipos,
 				(size_t)isize) != LZMA_OK)
 			gxz_die("cannot encode the .xz index");
-		e->olen += ipos;
+		z->olen += ipos;
 		lzma_index_end(idx, NULL);
 
 		lzma_stream_flags sf;
@@ -3089,10 +3401,10 @@ genc_finish(gxz_archive *a)
 		sf.version = 0;
 		sf.check = LZMA_CHECK_CRC64;
 		sf.backward_size = isize;
-		if (lzma_stream_footer_encode(&sf, e->obuf + e->olen)
+		if (lzma_stream_footer_encode(&sf, z->obuf + z->olen)
 				!= LZMA_OK)
 			gxz_die("cannot encode the .xz stream footer");
-		e->olen += LZMA_STREAM_HEADER_SIZE;
+		z->olen += LZMA_STREAM_HEADER_SIZE;
 		ret = out_flush(e);
 	}
 
@@ -3104,7 +3416,7 @@ genc_finish(gxz_archive *a)
 			"bxz: text_in=%llu text_est=%llu lookups=%llu "
 			"cands=%llu\n"
 			"bxz: time feed(total)=%.2f crc=%.2f index=%.2f "
-			"parse=%.2f encode=%.2f s\n",
+			"parse=%.2f fine=%.2f arena=%.2f encode=%.2f collect=%.2f s\n",
 			(unsigned long long)e->usize,
 			(unsigned long long)e->emitted,
 			(unsigned long long)s->lits,
@@ -3117,8 +3429,9 @@ genc_finish(gxz_archive *a)
 			(unsigned long long)s->text_out,
 			(unsigned long long)s->lookups,
 			(unsigned long long)s->cands,
-			s->t_feed, s->t_crc, s->t_index, s->t_parse,
-			s->t_encode);
+			s->t_feed, s->t_crc, s->t_index, s->t_parse, s->t_fine,
+			s->t_arena,
+			s->t_encode, s->t_collect);
 	}
 
 	if (e->verbose > 1) {
@@ -3127,23 +3440,32 @@ genc_finish(gxz_archive *a)
 		for (int b = 0; b < 8; ++b)
 			fprintf(stderr, "bxz: len %-7s litruns=%llu (%llu B)  "
 				"non-rep0 matches=%llu (%llu B)\n", lab[b],
-				(unsigned long long)e->st.lit_hist[b][0],
-				(unsigned long long)e->st.lit_hist[b][1],
-				(unsigned long long)e->st.mat_hist[b][0],
-				(unsigned long long)e->st.mat_hist[b][1]);
+				(unsigned long long)z->st->lit_hist[b][0],
+				(unsigned long long)z->st->lit_hist[b][1],
+				(unsigned long long)z->st->mat_hist[b][0],
+				(unsigned long long)z->st->mat_hist[b][1]);
 	}
 
-	pool_destroy(e->pool);
 	for (unsigned j = 0; j < e->nslices; ++j) {
 		free(e->slices[j].pieces);
 		free(e->slices[j].toks);
 		free(e->slices[j].ftoks);
+		if (e->slices[j].ixp != NULL) {
+			for (unsigned t = 0; t < e->pool->nthreads; ++t)
+				free(e->slices[j].ixp[t]);
+			free(e->slices[j].ixp);
+			free(e->slices[j].nixp);
+			free(e->slices[j].ixp_cap);
+		}
+		free(e->slices[j].z.cbuf);
+		free(e->slices[j].z.obuf);
 		free(e->slices[j].dp);
 		free(e->slices[j].dp_edges);
 		if (e->slices[j].dp != NULL)
 			ta_free(&e->slices[j].lta);
 	}
 	free(e->slices);
+	pool_destroy(e->pool);
 	free(e->segs);
 	free(e->buf);
 	free(e->head);
@@ -3152,8 +3474,8 @@ genc_finish(gxz_archive *a)
 	free(e->cs_pos);
 	free(e->cs_prev);
 	ta_free(&e->gta);
-	free(e->cbuf);
-	free(e->obuf);
+	free(z->cbuf);
+	free(z->obuf);
 	free(e);
 	return ret;
 }
@@ -3178,6 +3500,8 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	}
 
 	genc *e = xcalloc(1, sizeof(*e));
+	lzenc *const z = &e->z0;
+	z->st = &e->st;
 	e->base_iface.add = &genc_add;
 	e->base_iface.emitted = &genc_emitted;
 	e->base_iface.finish = &genc_finish;
@@ -3216,6 +3540,7 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->sw_backoff = tune(opts, 21, fast ? 4 : small ? 0 : 2);
 	e->sw_probes = tune(opts, 22, 1U << e->s_log);
 	e->sw_probes_coarse = tune(opts, 23, 1U << e->c_log);
+	e->par_min = (size_t)tune(opts, 24, 96) << 10;
 	if (e->sw_probes < 1 || e->sw_probes > 64)
 		gxz_die("invalid tuning parameters");
 	e->text_nice = tune(opts, 13, fast ? 16 : 32);
@@ -3254,20 +3579,20 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->pb_mask = (1U << e->pb) - 1;
 	price_tables(e);
 
-	e->cbuf = xmalloc(LZMA2_CMAX + 1024);
-	e->ocap = 1U << 20;
-	e->obuf = xmalloc(e->ocap);
-	e->first_chunk = true;
-	e->need_state_reset = true;
+	z->cbuf = xmalloc(LZMA2_CMAX + 1024);
+	z->ocap = 1U << 20;
+	z->obuf = xmalloc(z->ocap);
+	z->first_chunk = true;
+	z->need_state_reset = true;
 
 	// .xz Stream Header and Block Header
 	lzma_stream_flags sf;
 	memset(&sf, 0, sizeof(sf));
 	sf.version = 0;
 	sf.check = LZMA_CHECK_CRC64;
-	if (lzma_stream_header_encode(&sf, e->obuf) != LZMA_OK)
+	if (lzma_stream_header_encode(&sf, z->obuf) != LZMA_OK)
 		gxz_die("cannot encode the .xz stream header");
-	e->olen = LZMA_STREAM_HEADER_SIZE;
+	z->olen = LZMA_STREAM_HEADER_SIZE;
 
 	if (lzma_lzma_preset(&e->opt_lzma, 9))
 		gxz_die("cannot initialize LZMA2 options");
@@ -3288,11 +3613,11 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	blk.compressed_size = LZMA_VLI_UNKNOWN;
 	blk.uncompressed_size = LZMA_VLI_UNKNOWN;
 	if (lzma_block_header_size(&blk) != LZMA_OK
-			|| lzma_block_header_encode(&blk, e->obuf + e->olen)
+			|| lzma_block_header_encode(&blk, z->obuf + z->olen)
 				!= LZMA_OK)
 		gxz_die("cannot encode the .xz block header");
 	e->block_header_size = blk.header_size;
-	e->olen += blk.header_size;
+	z->olen += blk.header_size;
 
 	return &e->base_iface;
 }
