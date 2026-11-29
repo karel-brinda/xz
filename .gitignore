@@ -111,3 +111,6 @@ coverage
 /*.gmo
 
 /.vscode/
+
+# gxz development
+/build/

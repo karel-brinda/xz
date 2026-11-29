@@ -189,9 +189,6 @@ long_opt(const char *arg, const char *name, const char **inl)
 }
 
 
-extern gxz_archive *gxz_genome_open(FILE *out, const gxz_opts *opts);
-
-
 static gxz_archive *
 archive_open(FILE *out, const gxz_opts *opts)
 {
@@ -269,9 +266,9 @@ main(int argc, char **argv)
 				while (*t != '\0') {
 					char *e;
 					const long idx = strtol(t, &e, 10);
-					if (*e != ':' || idx < 0 || idx >= 16)
+					if (*e != ':' || idx < 0 || idx >= 32)
 						gxz_die("invalid --tune");
-					opts.tune[idx] = (int)strtol(e + 1, &e, 10);
+					opts.tune[idx] = (int)strtol(e + 1, &e, 10) + 1;
 					t = (*e == ',') ? e + 1 : e;
 					if (*e != ',' && *e != '\0')
 						gxz_die("invalid --tune");

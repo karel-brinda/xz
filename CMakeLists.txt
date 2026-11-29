@@ -2067,11 +2067,13 @@ if(XZ_TOOL_GXZ AND HAVE_ENCODERS)
     add_executable(gxz
         src/gxz/gxz.c
         src/gxz/gxz.h
+        src/gxz/gxz_enc.c
         src/gxz/gxz_in.c
         src/gxz/gxz_stock.c
     )
 
     target_include_directories(gxz PRIVATE src/liblzma/api)
+    target_compile_definitions(gxz PRIVATE GXZ_HAVE_GENOME_ENGINE)
     target_link_libraries(gxz PRIVATE liblzma ZLIB::ZLIB Threads::Threads)
 
     install(TARGETS gxz

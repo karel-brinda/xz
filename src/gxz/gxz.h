@@ -80,7 +80,7 @@ typedef struct {
 	uint64_t batch_bytes; // 0 = disabled
 	int verbose;
 	// Tuning overrides (0 / negative = preset default); see gxz_enc.c.
-	int tune[16];
+	int tune[32];
 } gxz_opts;
 
 ////////////////////////////////////////////////////////////////////////
@@ -101,6 +101,7 @@ struct gxz_archive {
 };
 
 gxz_archive *gxz_stock_open(FILE *out, const gxz_opts *opts);
+gxz_archive *gxz_genome_open(FILE *out, const gxz_opts *opts);
 
 void gxz_die(const char *fmt, ...)
 #if defined(__GNUC__) || defined(__clang__)
