@@ -303,6 +303,14 @@ encode_eopm(lzma_lzma1_encoder *coder, uint32_t position)
 }
 
 
+#ifdef LZMA_DBG_PRICE_STATS
+// Developer instrumentation (gxz): per-symbol price accounting. Not built
+// by default; enabled only with -DLZMA_DBG_PRICE_STATS.
+uint64_t lzma_dbg_pos = 0;
+void (*lzma_dbg_account)(uint64_t pos, uint32_t len, uint32_t back,
+		uint64_t price) = NULL;
+#endif
+
 /// Number of bytes that a single encoding loop in lzma_lzma_encode() can
 /// consume from the dictionary. This limit comes from lzma_lzma_optimum()
 /// and may need to be updated if that function is significantly modified.
@@ -398,6 +406,30 @@ lzma_lzma_encode(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 
 		// This symbol will be encoded so update the uncompressed size.
 		coder->uncomp_size += len;
+
+#ifdef LZMA_DBG_PRICE_STATS
+		if (lzma_dbg_account != NULL) {
+			uint64_t pr = 0;
+			for (size_t i = coder->rc.pos; i < coder->rc.count; ++i) {
+				switch (coder->rc.symbols[i]) {
+				case RC_BIT_0:
+					pr += rc_bit_0_price(*coder->rc.probs[i]);
+					break;
+				case RC_BIT_1:
+					pr += rc_bit_1_price(*coder->rc.probs[i]);
+					break;
+				case RC_DIRECT_0:
+				case RC_DIRECT_1:
+					pr += 16;
+					break;
+				default:
+					break;
+				}
+			}
+			lzma_dbg_account(lzma_dbg_pos, len, back, pr);
+		}
+		lzma_dbg_pos += len;
+#endif
 
 		// Encode the LZMA symbol.
 		if (rc_encode(&coder->rc, out, out_pos, out_size)) {
