@@ -17,6 +17,7 @@
 
 #include "gxz.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -118,6 +119,139 @@ xcalloc(size_t n, size_t sz)
 	if (p == NULL)
 		gxz_die("out of memory (%zu bytes)", n * sz);
 	return p;
+}
+
+
+////////////////////////////////////////////////////////////////////////
+// Thread pool: fork-join over job indices (-T1 never creates threads)
+////////////////////////////////////////////////////////////////////////
+
+typedef void (*pool_fn)(void *arg, size_t job, unsigned tid);
+
+typedef struct {
+	pthread_mutex_t mu;
+	pthread_cond_t cv_work;
+	pthread_cond_t cv_done;
+	pthread_t *threads;
+	unsigned nthreads; // including the calling thread
+	pool_fn fn;
+	void *arg;
+	size_t njobs;
+	size_t next;
+	size_t running;
+	uint64_t epoch;
+	bool stop;
+} pool_t;
+
+typedef struct {
+	pool_t *pool;
+	unsigned tid;
+} pool_worker;
+
+
+static void
+pool_drain(pool_t *pl, unsigned tid)
+{
+	// Called with the mutex held.
+	while (pl->next < pl->njobs) {
+		const size_t job = pl->next++;
+		++pl->running;
+		pthread_mutex_unlock(&pl->mu);
+		pl->fn(pl->arg, job, tid);
+		pthread_mutex_lock(&pl->mu);
+		--pl->running;
+	}
+}
+
+
+static void *
+pool_main(void *vp)
+{
+	pool_worker *w = vp;
+	pool_t *pl = w->pool;
+	const unsigned tid = w->tid;
+	free(w);
+	uint64_t seen = 0;
+	pthread_mutex_lock(&pl->mu);
+	for (;;) {
+		while (!pl->stop && pl->epoch == seen)
+			pthread_cond_wait(&pl->cv_work, &pl->mu);
+		if (pl->stop)
+			break;
+		seen = pl->epoch;
+		pool_drain(pl, tid);
+		if (pl->running == 0)
+			pthread_cond_signal(&pl->cv_done);
+	}
+	pthread_mutex_unlock(&pl->mu);
+	return NULL;
+}
+
+
+static pool_t *
+pool_create(unsigned nthreads)
+{
+	pool_t *pl = xcalloc(1, sizeof(*pl));
+	pl->nthreads = nthreads;
+	pthread_mutex_init(&pl->mu, NULL);
+	pthread_cond_init(&pl->cv_work, NULL);
+	pthread_cond_init(&pl->cv_done, NULL);
+	if (nthreads > 1) {
+		pl->threads = xcalloc(nthreads - 1, sizeof(pthread_t));
+		for (unsigned i = 0; i + 1 < nthreads; ++i) {
+			pool_worker *w = xmalloc(sizeof(*w));
+			w->pool = pl;
+			w->tid = i + 1;
+			if (pthread_create(&pl->threads[i], NULL, &pool_main,
+					w) != 0)
+				gxz_die("cannot create thread");
+		}
+	}
+	return pl;
+}
+
+
+/// Run fn(arg, job, tid) for job = 0..njobs-1 on the pool, including
+/// the calling thread (tid 0); returns when all jobs are done.
+static void
+pool_run(pool_t *pl, pool_fn fn, void *arg, size_t njobs)
+{
+	if (pl == NULL || pl->nthreads == 1 || njobs <= 1) {
+		for (size_t j = 0; j < njobs; ++j)
+			fn(arg, j, 0);
+		return;
+	}
+	pthread_mutex_lock(&pl->mu);
+	pl->fn = fn;
+	pl->arg = arg;
+	pl->njobs = njobs;
+	pl->next = 0;
+	++pl->epoch;
+	pthread_cond_broadcast(&pl->cv_work);
+	pool_drain(pl, 0);
+	while (pl->running != 0)
+		pthread_cond_wait(&pl->cv_done, &pl->mu);
+	pl->njobs = 0;
+	pthread_mutex_unlock(&pl->mu);
+}
+
+
+static void
+pool_destroy(pool_t *pl)
+{
+	if (pl == NULL)
+		return;
+	pthread_mutex_lock(&pl->mu);
+	pl->stop = true;
+	pthread_cond_broadcast(&pl->cv_work);
+	pthread_mutex_unlock(&pl->mu);
+	for (unsigned i = 0; i + 1 < pl->nthreads; ++i)
+		pthread_join(pl->threads[i], NULL);
+	free(pl->threads);
+	pthread_mutex_destroy(&pl->mu);
+	pthread_cond_destroy(&pl->cv_work);
+	pthread_cond_destroy(&pl->cv_done);
+	free(pl);
 }
 
 
@@ -229,16 +363,22 @@ rc_shift_low(rc_t *rc)
 GXZ_INLINE void
 rc_bit(rc_t *rc, prob_t *prob, uint32_t bit)
 {
-	const uint32_t p = *prob;
+	// Branch-free form (as in the LZMA SDK encoder): data-dependent
+	// bits of DNA literals are unpredictable.
+	uint32_t p = *prob;
 	const uint32_t bound = (rc->range >> 11) * p;
-	if (bit == 0) {
-		rc->range = bound;
-		*prob = (prob_t)(p + ((2048 - p) >> 5));
-	} else {
-		rc->low += bound;
-		rc->range -= bound;
-		*prob = (prob_t)(p - (p >> 5));
-	}
+	uint32_t mask = 0U - bit;
+	uint32_t range = rc->range & mask;
+	mask &= bound;
+	range -= mask;
+	rc->low += mask;
+	mask = bit - 1;
+	range += bound & mask;
+	mask &= 2048 - 31;
+	mask += 31;
+	p += (uint32_t)((int32_t)(mask - p) >> 5);
+	*prob = (prob_t)p;
+	rc->range = range;
 	if (rc->range < (UINT32_C(1) << 24)) {
 		rc->range <<= 8;
 		rc_shift_low(rc);
@@ -343,6 +483,8 @@ typedef struct {
 	tok_t *toks;
 	size_t ntoks;
 	size_t toks_cap;
+	uint64_t lookups;
+	uint64_t cands;
 } slice_t;
 
 typedef struct {
@@ -386,7 +528,9 @@ typedef struct {
 
 	// Parameters
 	unsigned k;          // anchor k-mer length (bytes)
-	unsigned s_log;      // log2 of the reference sampling step
+	unsigned s_log;      // log2 of the fine reference sampling step
+	unsigned c_log;      // log2 of the coarse step (pre-parse index)
+	unsigned fine_max;   // matches shorter than this get fine sampling
 	unsigned hbits;      // hash table bits
 	unsigned ring_bits;  // chain ring bits
 	unsigned max_cands;  // chain candidates examined per lookup
@@ -400,6 +544,10 @@ typedef struct {
 	unsigned demote_max; // matches up to this length are price-checked
 	unsigned switch_len; // bridged runs below this trigger a re-probe
 	unsigned horizon;    // look-ahead of the candidate cost model
+	size_t accel_after;  // failed probes before probing gets sparser
+	unsigned sw_backoff; // max log2 of skipped re-probe checks
+	unsigned sw_probes;  // positions probed at a weak mismatch
+	unsigned sw_probes_coarse; // same, after a long (coarse-indexed) copy
 
 	// Window: buf[0] is absolute stream position `base`.
 	uint8_t *buf;
@@ -413,6 +561,7 @@ typedef struct {
 	size_t segs_cap;
 
 	slice_t *slices;
+	pool_t *pool; // NULL when single-threaded
 
 	// DNA index
 	uint32_t *head;
@@ -876,8 +1025,38 @@ enc_lit_run(genc *e, size_t off, size_t n)
 		size_t batch = n < 32 ? n : 32;
 		if (batch > room)
 			batch = room;
-		for (size_t i = 0; i < batch; ++i)
-			enc_literal(e, off + i);
+		// The first literal may follow a match (matched-literal
+		// coding); the others are plain literals. Their coding loop
+		// keeps the range coder in registers.
+		enc_literal(e, off);
+		if (batch > 1) {
+			rc_t rc = e->rc;
+			uint32_t state = e->state;
+			const uint8_t *const buf = e->buf;
+			const uint32_t delta = (uint32_t)e->base;
+			const uint32_t pb_mask = e->pb_mask;
+			const uint32_t lp_mask = e->lp_mask;
+			const unsigned lc = e->lc;
+			uint32_t prev = buf[off];
+			for (size_t i = 1; i < batch; ++i) {
+				const uint32_t pos = (uint32_t)(off + i) + delta;
+				rc_bit(&rc, &e->m.is_match[state][pos & pb_mask], 0);
+				prob_t *probs = e->m.literal + (size_t)(
+					((pos & lp_mask) << lc) | (prev >> (8 - lc)))
+					* 0x300;
+				const uint32_t sym = buf[off + i];
+				uint32_t m = 1;
+				for (int b = 7; b >= 0; --b) {
+					const uint32_t bit = (sym >> b) & 1;
+					rc_bit(&rc, &probs[m], bit);
+					m = (m << 1) | bit;
+				}
+				prev = sym;
+				state = st_lit(state);
+			}
+			e->rc = rc;
+			e->state = state;
+		}
 		off += batch;
 		n -= batch;
 	}
@@ -1497,26 +1676,39 @@ encode_text(genc *e, size_t off, size_t n, uint32_t next_d)
 // DNA index
 ////////////////////////////////////////////////////////////////////////
 
-GXZ_INLINE uint32_t
-kmer_hash(const uint8_t *p, unsigned k, unsigned hbits)
+GXZ_INLINE uint64_t
+kmer_hash64(const uint8_t *p, unsigned k)
 {
 	const uint64_t a = ld64(p);
 	const uint64_t b = ld64(p + k - 8);
 	uint64_t h = (a * UINT64_C(0x9E3779B185EBCA87))
 			^ (b * UINT64_C(0xC2B2AE3D27D4EB4F));
 	h = (h ^ (h >> 29)) * UINT64_C(0x165667B19E3779F9);
-	return (uint32_t)(h >> (64 - hbits));
+	return h;
 }
+
+GXZ_INLINE uint32_t
+kmer_hash(const uint8_t *p, unsigned k, unsigned hbits)
+{
+	return (uint32_t)(kmer_hash64(p, k) >> (64 - hbits));
+}
+
+// Index entries are absolute positions (mod 2^32) on the fine sampling
+// grid; their low s_log bits are free and hold a tag taken from the
+// k-mer hash, so that most entries of other k-mers sharing the bucket
+// are rejected without touching the window.
+#define HASH_BUCKET(h, hbits) ((uint32_t)((h) >> (64 - (hbits))))
+#define HASH_TAG(h, tmask) ((uint32_t)((h) >> 12) & (tmask))
 
 
 /// Insert the sampled k-mers of a DNA piece into the hash chains.
 static void
-index_piece(genc *e, size_t off, size_t len)
+index_piece(genc *e, size_t off, size_t len, unsigned step_log)
 {
 	const unsigned k = e->k;
 	if (len < k)
 		return;
-	const uint32_t step = UINT32_C(1) << e->s_log;
+	const uint32_t step = UINT32_C(1) << step_log;
 	const uint32_t ring_mask = (UINT32_C(1) << e->ring_bits) - 1;
 	const uint8_t *buf = e->buf;
 	uint32_t *head = e->head;
@@ -1530,12 +1722,16 @@ index_piece(genc *e, size_t off, size_t len)
 
 	enum { BATCH = 32 };
 	uint32_t hs[BATCH];
+	uint32_t tg[BATCH];
+	const uint32_t tmask = (UINT32_C(1) << e->s_log) - 1;
 	while (p <= end) {
 		unsigned nb = 0;
 		size_t q = p;
 		for (; nb < BATCH && q <= end; q += step) {
-			const uint32_t h = kmer_hash(buf + q, k, e->hbits);
-			hs[nb++] = h;
+			const uint64_t h64 = kmer_hash64(buf + q, k);
+			const uint32_t h = HASH_BUCKET(h64, e->hbits);
+			hs[nb] = h;
+			tg[nb++] = HASH_TAG(h64, tmask);
 			prefetch_w(&head[h]);
 		}
 		q = p;
@@ -1546,9 +1742,125 @@ index_piece(genc *e, size_t off, size_t len)
 				continue;
 			const uint32_t pos32 = (uint32_t)q + delta;
 			chain[(pos32 >> e->s_log) & ring_mask] = head[hs[i]];
-			head[hs[i]] = pos32;
+			head[hs[i]] = pos32 | tg[i];
 		}
 		p = q;
+	}
+}
+
+
+/// Fine sampling of [a, b) (buffer offsets; every k-mer starting there
+/// fits its piece), done after parsing: positions on the coarse grid are
+/// already indexed. Chains stay sorted by position, so an entry is
+/// linked behind newer entries of the same bucket (coarse entries of
+/// later positions in the wave).
+static void
+index_fine(genc *e, size_t a, size_t b)
+{
+	const unsigned k = e->k;
+	const uint32_t step = UINT32_C(1) << e->s_log;
+	const uint32_t cmask = (UINT32_C(1) << e->c_log) - 1;
+	const uint32_t ring_mask = (UINT32_C(1) << e->ring_bits) - 1;
+	const uint8_t *buf = e->buf;
+	uint32_t *head = e->head;
+	uint32_t *chain = e->chain;
+	const uint32_t delta = (uint32_t)e->base;
+
+	const uint64_t abs0 = (a + e->base + step - 1) & ~(uint64_t)(step - 1);
+	size_t p = (size_t)(abs0 - e->base);
+
+	enum { BATCH = 32 };
+	uint32_t hs[BATCH];
+	uint32_t tg[BATCH];
+	const uint32_t tmask = step - 1;
+	while (p < b) {
+		unsigned nb = 0;
+		size_t q = p;
+		for (; nb < BATCH && q < b; q += step) {
+			const uint64_t h64 = kmer_hash64(buf + q, k);
+			const uint32_t h = HASH_BUCKET(h64, e->hbits);
+			hs[nb] = h;
+			tg[nb++] = HASH_TAG(h64, tmask);
+			prefetch_w(&head[h]);
+		}
+		q = p;
+		for (unsigned i = 0; i < nb; ++i, q += step) {
+			const uint32_t x = (uint32_t)q + delta;
+			if ((x & cmask) == 0)
+				continue; // on the coarse grid
+			const uint64_t w = ld64(buf + q);
+			if (GXZ_UNLIKELY(w == ((w >> 8) | (w << 56))))
+				continue;
+			const uint32_t slot = (x >> e->s_log) & ring_mask;
+			uint32_t c = head[hs[i]] & ~tmask;
+			if (GXZ_LIKELY(c - x - 1 >= (UINT32_C(1) << 31))) {
+				chain[slot] = head[hs[i]];
+				head[hs[i]] = x | tg[i];
+				continue;
+			}
+			// c is newer than x: find the last entry newer than x.
+			unsigned steps = 16;
+			for (;;) {
+				const uint32_t nx = chain[(c >> e->s_log) & ring_mask]
+						& ~tmask;
+				if (nx - x - 1 >= (UINT32_C(1) << 31)
+						|| c - nx - 1 >= (UINT32_C(1) << 31)
+						|| --steps == 0)
+					break;
+				c = nx;
+			}
+			if (steps != 0) {
+				const uint32_t cs = (c >> e->s_log) & ring_mask;
+				chain[slot] = chain[cs];
+				chain[cs] = x | tg[i];
+			}
+		}
+		p = q;
+	}
+}
+
+
+/// Fine-index the parts of a parsed slice that are not covered by long
+/// matches: novel or divergent sequence, where later genomes need short
+/// anchors. Long copies stay on the coarse grid only.
+static void
+index_slice_fine(genc *e, const slice_t *sl)
+{
+	if (e->s_log >= e->c_log)
+		return;
+	const size_t k = e->k;
+	size_t off = sl->off;
+	size_t ti = 0;
+	for (size_t pi = 0; pi < sl->npieces; ++pi) {
+		const piece_t *pc = &sl->pieces[pi];
+		const size_t pend = pc->off + pc->len;
+		if (pc->type != SEG_DNA || pc->len < k) {
+			while (ti < sl->ntoks && off < pend)
+				off += sl->toks[ti++].len;
+			continue;
+		}
+		const size_t kend = pend - k + 1; // k-mer starts are < kend
+		size_t ia = 0, ib = 0;            // open interval of weak bytes
+		while (ti < sl->ntoks && off < pend) {
+			const tok_t t = sl->toks[ti++];
+			const bool weak = t.dist == 0 || t.len < e->fine_max;
+			if (weak) {
+				if (ib == 0)
+					ia = off;
+				ib = off + t.len;
+			} else if (ib != 0) {
+				const size_t lo = ia > pc->off + (k - 1)
+						? ia - (k - 1) : pc->off;
+				index_fine(e, lo, ib < kend ? ib : kend);
+				ib = 0;
+			}
+			off += t.len;
+		}
+		if (ib != 0) {
+			const size_t lo = ia > pc->off + (k - 1)
+					? ia - (k - 1) : pc->off;
+			index_fine(e, lo, ib < kend ? ib : kend);
+		}
 	}
 }
 
@@ -1861,36 +2173,41 @@ probe(const genc *e, const uint8_t *D, size_t lo, size_t q, size_t pp,
 	const uint32_t ring_mask = (UINT32_C(1) << e->ring_bits) - 1;
 	const uint32_t p32 = (uint32_t)pp + (uint32_t)e->base;
 	const uint32_t maxd = pp < GXZ_DICT_SIZE ? (uint32_t)pp : GXZ_DICT_SIZE;
-	uint32_t c = e->head[kmer_hash(D + pp, e->k, e->hbits)];
+	const uint32_t tmask = (UINT32_C(1) << e->s_log) - 1;
+	const uint64_t h64 = kmer_hash64(D + pp, e->k);
+	const uint32_t tag = HASH_TAG(h64, tmask);
+	uint32_t ct = e->head[HASH_BUCKET(h64, e->hbits)];
 	unsigned left = e->max_cands;
 	unsigned hops = 64;
 	for (;;) {
+		const uint32_t c = ct & ~tmask;
 		const uint32_t dd = p32 - c;
 		if (dd - 1 < maxd) {
-			++*ncands;
-			if (ld64(D + pp - dd) == w && dd != skip_d
-					&& rec_index(rec, dd) == 4)
-				cand_eval(D, lo, q, pp, z, dd, C_NEW, horizon,
-						best);
-			if (--left == 0)
-				break;
+			if ((ct & tmask) == tag) {
+				++*ncands;
+				if (ld64(D + pp - dd) == w && dd != skip_d
+						&& rec_index(rec, dd) == 4)
+					cand_eval(D, lo, q, pp, z, dd, C_NEW,
+							horizon, best);
+				if (--left == 0)
+					break;
+			}
 		} else if (dd - 1 < (UINT32_C(1) << 31)) {
 			break; // older than the dictionary
 		}
 		// (else: position ahead of pp within the wave)
 		if (--hops == 0)
 			break;
-		const uint32_t nx = e->chain[(c >> e->s_log) & ring_mask];
-		if (c - nx - 1 >= (UINT32_C(1) << 31))
+		const uint32_t nt = e->chain[(c >> e->s_log) & ring_mask];
+		if (c - (nt & ~tmask) - 1 >= (UINT32_C(1) << 31))
 			break; // not older: stale ring slot
-		c = nx;
+		ct = nt;
 	}
 }
 
 
 static void
-parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec,
-		stats_t *st)
+parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec)
 {
 	const uint8_t *const D = e->buf;
 	const unsigned k = e->k;
@@ -1900,6 +2217,10 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec,
 	bool on = false;
 	uint64_t lookups = 0;
 	uint64_t ncands = 0;
+	size_t misses = 0;     // consecutive failed literal-mode probes
+	unsigned sw_fail = 0;  // consecutive re-probe checks without switch
+	unsigned sw_skip = 0;  // weak mismatches to pass without a check
+	size_t run_before = 0; // length of the match that just ended
 
 	const size_t need_tail = k > 9 ? k : 9;
 	if (z - a < need_tail + 1) {
@@ -1907,7 +2228,6 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec,
 		return;
 	}
 	const size_t last = z - need_tail;
-	const size_t probes = (size_t)1 << e->s_log;
 
 	for (;;) {
 		if (on) {
@@ -1920,13 +2240,24 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec,
 			const bool alive = scan_fwd(e, D, p, z, d, tmp, &n, &x,
 					&r, &lits);
 
-			if (!(alive && r >= e->switch_len)) {
+			if (alive && r < e->switch_len && sw_skip > 0) {
+				// Recent checks on this diagonal found nothing
+				// better: back off.
+				--sw_skip;
+			} else if (!(alive && r >= e->switch_len)) {
 				// The diagonal continues only weakly: look for a
 				// better one around the mismatch.
+				// After a long copy the source was indexed on the
+				// coarse grid only: probe a full coarse step.
+				const size_t probes = run_before >= e->fine_max
+						? e->sw_probes_coarse : e->sw_probes;
 				cand_t best = { C_INF, 0, 0, 0 };
 				size_t pe = p + probes;
 				if (pe > last + 1)
 					pe = last + 1;
+				for (size_t pp = p; pp < pe; ++pp)
+					prefetch_r(&e->head[kmer_hash(D + pp, k,
+							e->hbits)]);
 				for (size_t pp = p; pp < pe; ++pp)
 					probe(e, D, p, p, pp, z, rec, d, &best,
 							&lookups, &ncands);
@@ -1949,8 +2280,16 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec,
 						rec_use(rec, d);
 						p = best.ms + best.len;
 						lit = p;
+						run_before = best.len;
+						sw_fail = 0;
+						sw_skip = 0;
 						continue;
 					}
+				}
+				if (alive && e->sw_backoff) {
+					if (sw_fail < e->sw_backoff)
+						++sw_fail;
+					sw_skip = (1U << sw_fail) - 1;
 				}
 			}
 
@@ -1962,6 +2301,7 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec,
 					tok_match(sl, r, d);
 				p = x + r;
 				lit = p;
+				run_before = r;
 				continue;
 			}
 			on = false;
@@ -1981,6 +2321,27 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec,
 			p += r;
 			lit = p;
 			continue;
+		}
+
+		// The probe of a later position will miss the cache on the
+		// hash table: request its bucket now.
+		// Two-stage software pipeline: bucket of position p + 24,
+		// then (bucket now cached) the candidate bytes and chain
+		// slot of position p + 12.
+		if (p + 24 <= last) {
+			prefetch_r(&e->head[kmer_hash(D + p + 24, k, e->hbits)]);
+			const uint32_t tm = (UINT32_C(1) << e->s_log) - 1;
+			const uint64_t h12 = kmer_hash64(D + p + 12, k);
+			const uint32_t ct = e->head[HASH_BUCKET(h12, e->hbits)];
+			const uint32_t c = ct & ~tm;
+			const uint32_t dd = (uint32_t)(p + 12)
+					+ (uint32_t)e->base - c;
+			if (dd - 1 < GXZ_DICT_SIZE && dd <= p + 12) {
+				if ((ct & tm) == HASH_TAG(h12, tm))
+					prefetch_r(D + p + 12 - dd);
+				prefetch_r(&e->chain[(c >> e->s_log)
+					& ((UINT32_C(1) << e->ring_bits) - 1)]);
+			}
 		}
 
 		cand_t best = { C_INF, 0, 0, 0 };
@@ -2024,9 +2385,18 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec,
 		}
 		if (best.cost == C_INF || (best.len < e->min_match
 				&& !shared && rec_index(rec, best.d) == 4)) {
-			++p;
+			// In a long run of novel sequence only long matches
+			// matter: probe every 3rd, then every 5th position (a
+			// probe step coprime to the sampling step still finds
+			// every sufficiently long match).
+			++misses;
+			p += misses < e->accel_after ? 1
+					: misses < 8 * e->accel_after ? 3 : 5;
 			continue;
 		}
+		misses = 0;
+		sw_fail = 0;
+		sw_skip = 0;
 
 		{
 			// Extend the diagonal to the left through mismatches,
@@ -2047,20 +2417,23 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec,
 			rec_use(rec, d);
 			p = best.ms + best.len;
 			lit = p;
+			run_before = best.len;
 			on = true;
 		}
 	}
 
 	tok_lits(sl, z - lit);
-	st->lookups += lookups;
-	st->cands += ncands;
+	sl->lookups += lookups;
+	sl->cands += ncands;
 }
 
 
 static void
-parse_slice(const genc *e, slice_t *sl, stats_t *st)
+parse_slice(const genc *e, slice_t *sl)
 {
 	sl->ntoks = 0;
+	sl->lookups = 0;
+	sl->cands = 0;
 	// Recent match distances survive header text: when the previous
 	// genome breaks its contigs at the same places, the diagonal is the
 	// same on both sides of a header.
@@ -2077,7 +2450,7 @@ parse_slice(const genc *e, slice_t *sl, stats_t *st)
 				n -= l;
 			}
 		} else {
-			parse_dna(e, sl, pc->off, pc->off + pc->len, rec, st);
+			parse_dna(e, sl, pc->off, pc->off + pc->len, rec);
 		}
 	}
 }
@@ -2196,6 +2569,15 @@ piece_push(slice_t *sl, size_t off, size_t len, uint8_t type)
 }
 
 
+static void
+parse_job(void *arg, size_t job, unsigned tid)
+{
+	(void)tid;
+	genc *e = arg;
+	parse_slice(e, &e->slices[job]);
+}
+
+
 static int
 run_wave(genc *e)
 {
@@ -2245,7 +2627,7 @@ run_wave(genc *e)
 			const piece_t *pc = &sl->pieces[i];
 			if (pc->type != SEG_DNA)
 				continue;
-			index_piece(e, pc->off, pc->len);
+			index_piece(e, pc->off, pc->len, e->c_log);
 			if (pc->len >= 2 * CS_K && pc->off > 0
 					&& e->buf[pc->off - 1] == '\n')
 				cs_insert(e, pc->off);
@@ -2255,10 +2637,17 @@ run_wave(genc *e)
 	e->st.t_index += t2 - t1;
 
 	// Stage 2: parse
+	pool_run(e->pool, &parse_job, e, nsl);
+	for (size_t j = 0; j < nsl; ++j) {
+		e->st.lookups += e->slices[j].lookups;
+		e->st.cands += e->slices[j].cands;
+	}
+	double t2b = now_sec();
 	for (size_t j = 0; j < nsl; ++j)
-		parse_slice(e, &e->slices[j], &e->st);
+		index_slice_fine(e, &e->slices[j]);
+	e->st.t_index += now_sec() - t2b;
 	double t3 = now_sec();
-	e->st.t_parse += t3 - t2;
+	e->st.t_parse += t2b - t2;
 
 	// Stage 3: encode
 	for (size_t j = 0; j < nsl; ++j)
@@ -2463,6 +2852,7 @@ genc_finish(gxz_archive *a)
 				(unsigned long long)e->st.mat_hist[b][1]);
 	}
 
+	pool_destroy(e->pool);
 	for (unsigned j = 0; j < e->nslices; ++j) {
 		free(e->slices[j].pieces);
 		free(e->slices[j].toks);
@@ -2513,9 +2903,17 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->out = out;
 	e->verbose = opts->verbose;
 
+	// Presets: --small = uniform fine sampling and exhaustive probing;
+	// default = adaptive index density; --fast = sparser sampling, fewer
+	// candidates, shorter text look-ahead, sparse probing of novel runs.
 	const bool fast = opts->mode == GXZ_MODE_FAST;
+	const bool small = opts->mode == GXZ_MODE_SMALL;
 	e->k = tune(opts, 0, 16);
 	e->s_log = tune(opts, 1, fast ? 3 : 2);
+	e->c_log = tune(opts, 18, small ? 2 : 4);
+	if (e->c_log < e->s_log)
+		e->c_log = e->s_log;
+	e->fine_max = tune(opts, 19, 64);
 	e->hbits = tune(opts, 2, 24);
 	e->max_cands = tune(opts, 3, fast ? 2 : 8);
 	e->lc = tune(opts, 4, 3);
@@ -2530,8 +2928,16 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->text_dp = tune(opts, 12, 1) != 0;
 	e->switch_len = tune(opts, 16, 64);
 	e->horizon = tune(opts, 17, 256);
-	e->text_nice = tune(opts, 13, 32);
-	e->text_depth = tune(opts, 14, 32);
+	e->accel_after = tune(opts, 20, fast ? 64 : small ? 0 : 1024);
+	if (e->accel_after == 0)
+		e->accel_after = SIZE_MAX / 16;
+	e->sw_backoff = tune(opts, 21, fast ? 4 : small ? 0 : 2);
+	e->sw_probes = tune(opts, 22, 1U << e->s_log);
+	e->sw_probes_coarse = tune(opts, 23, 1U << e->c_log);
+	if (e->sw_probes < 1 || e->sw_probes > 64)
+		gxz_die("invalid tuning parameters");
+	e->text_nice = tune(opts, 13, fast ? 16 : 32);
+	e->text_depth = tune(opts, 14, 8);
 	if (e->text_nice < 4)
 		e->text_nice = 4;
 	if (e->k < 8 || e->k > 16 || e->s_log > 6 || e->hbits < 16
@@ -2550,6 +2956,8 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 			+ (GXZ_DICT_SIZE / 2);
 	e->buf = xmalloc(e->cap + 64);
 	e->slices = xcalloc(e->nslices, sizeof(slice_t));
+	if (opts->threads > 1)
+		e->pool = pool_create((unsigned)opts->threads);
 	e->head = xcalloc((size_t)1 << e->hbits, sizeof(uint32_t));
 	e->chain = xcalloc((size_t)1 << e->ring_bits, sizeof(uint32_t));
 	e->cs_head = xcalloc((size_t)1 << CS_HBITS, sizeof(uint32_t));

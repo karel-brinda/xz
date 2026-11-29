@@ -38,7 +38,7 @@ usage(FILE *f)
 ".tar.xz (ustar members with single-line uppercase FASTA, LZMA2, CRC64)\n"
 "that decompresses with stock xz / tar.\n"
 "\n"
-"  -T, --threads=N     compute threads (default 1; 0 = all cores)\n"
+"  -T, --threads=N     compute threads (default 1; 0 = half of the cores)\n"
 "  -d, --dir=DIR       directory prefix of archive members (--prefix)\n"
 "      --small         tightest ratio preset (64 MiB dictionary)\n"
 "      --fast          maximum throughput preset (64 MiB dictionary)\n"
@@ -200,6 +200,20 @@ archive_open(FILE *out, const gxz_opts *opts)
 }
 
 
+static char **dup_names;
+
+static int
+dup_cmp(const void *a, const void *b)
+{
+	const size_t ia = *(const size_t *)a;
+	const size_t ib = *(const size_t *)b;
+	const int c = strcmp(dup_names[ia], dup_names[ib]);
+	if (c != 0)
+		return c;
+	return ia < ib ? -1 : ia > ib;
+}
+
+
 static FILE *
 open_out(const char *path)
 {
@@ -333,14 +347,41 @@ main(int argc, char **argv)
 	if (opts.threads < 0)
 		gxz_die("invalid thread count");
 	if (opts.threads == 0) {
+		// Auto-detect: half of the logical cores (never all of them).
 		const long nc = sysconf(_SC_NPROCESSORS_ONLN);
-		opts.threads = nc > 0 ? (int)nc : 1;
+		opts.threads = nc > 1 ? (int)(nc / 2) : 1;
 	}
 	if (opts.threads > 64)
 		opts.threads = 64;
 
 	if (opts.dir != NULL && opts.dir[0] == '\0')
 		opts.dir = NULL;
+
+	// Two inputs must not map to the same archive member (the batch
+	// number is not part of the comparison: order is global). Checked
+	// before any output is created.
+	{
+		char **names = malloc((inputs.n + 1) * sizeof(char *));
+		size_t *order = malloc((inputs.n + 1) * sizeof(size_t));
+		if (names == NULL || order == NULL)
+			gxz_die("out of memory");
+		for (size_t k = 0; k < inputs.n; ++k) {
+			names[k] = gxz_member_name(inputs.v[k], NULL);
+			order[k] = k;
+		}
+		dup_names = names;
+		qsort(order, inputs.n, sizeof(size_t), &dup_cmp);
+		for (size_t k = 1; k < inputs.n; ++k)
+			if (strcmp(names[order[k - 1]], names[order[k]]) == 0)
+				gxz_die("inputs '%s' and '%s' map to the same "
+					"archive member '%s'",
+					inputs.v[order[k - 1]], inputs.v[order[k]],
+					names[order[k]]);
+		for (size_t k = 0; k < inputs.n; ++k)
+			free(names[k]);
+		free(names);
+		free(order);
+	}
 
 	const bool batching = opts.batch_bytes > 0;
 	char *prefix = NULL;
