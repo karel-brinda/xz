@@ -210,6 +210,7 @@ chunk_close(lz_enc *e)
 	}
 	memcpy(h + hl, e->cbuf, comp);
 	e->out_len += hl + comp;
+	e->out_total += hl + comp;
 	e->next_ctrl = 0x80;
 	e->chunk_open = false;
 }
@@ -235,6 +236,7 @@ lz_finish(lz_enc *e, bool final)
 	if (final) {
 		out_reserve(e, 1);
 		e->out[e->out_len++] = 0x00;
+		e->out_total += 1;
 	}
 }
 

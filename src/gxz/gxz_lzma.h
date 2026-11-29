@@ -96,6 +96,7 @@ typedef struct {
 	// LZMA2 output (headers + payloads), appended by chunk flushes.
 	uint8_t *out;
 	size_t out_len, out_cap;
+	uint64_t out_total;           // LZMA2 bytes produced so far (all chunks)
 
 	// Price tables (refreshed periodically).
 	uint32_t len_prices[2][LZ_POS_STATES_MAX][LZ_MATCH_LEN_MAX + 1];

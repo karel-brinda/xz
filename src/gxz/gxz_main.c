@@ -23,8 +23,9 @@ usage(FILE *f)
 "Decompress with stock tools: xz -dc out.tar.xz | tar -xf -  (or tar -xJf).\n"
 "\n"
 "Options:\n"
-"  -T, --threads=N      compute threads (default 1; 0 = all cores). N > 1 keeps\n"
-"                       one .xz Block with a continuous 64 MiB dictionary\n"
+"  -T, --threads=N      compute threads (default 1; 0 = logical cores / 2).\n"
+"                       N > 1 keeps one .xz Block with a continuous\n"
+"                       64 MiB dictionary\n"
 "  -d, --dir=DIR        archive directory prefix (alias --prefix)\n"
 "      --small          tightest-ratio preset\n"
 "      --fast           maximum-throughput preset\n"
@@ -117,6 +118,16 @@ parse_size(const char *s)
 	return (uint64_t)r;
 }
 
+static char **g_names;
+
+static int
+cmp_name_idx(const void *a, const void *b)
+{
+	const size_t i = *(const size_t *)a, j = *(const size_t *)b;
+	const int c = strcmp(g_names[i], g_names[j]);
+	return c ? c : (i < j ? -1 : i > j);
+}
+
 static long
 parse_threads(const char *s)
 {
@@ -125,8 +136,9 @@ parse_threads(const char *s)
 	if (end == s || *end || t < 0 || t > 4096)
 		gxz_die("invalid thread count: %s", s);
 	if (t == 0) {
+		// AGENTS.md 2.3: -T0 resolves to J = logical cores / 2.
 		long n = sysconf(_SC_NPROCESSORS_ONLN);
-		t = n > 0 ? n : 1;
+		t = n > 1 ? n / 2 : 1;
 	}
 	return t;
 }
@@ -286,6 +298,29 @@ main(int argc, char **argv)
 	}
 	opt.dir = dirn;
 	opt.output = output;
+
+	// Reject duplicate member paths before writing any output
+	// (e.g. a/x.fa and b/x.fa, or x.fa and x.fa.gz).
+	{
+		char **names = gxz_malloc(genomes.n * sizeof(char *));
+		size_t *ord = gxz_malloc(genomes.n * sizeof(size_t));
+		for (size_t k = 0; k < genomes.n; ++k) {
+			names[k] = gxz_member_name(genomes.v[k], NULL);
+			ord[k] = k;
+		}
+		g_names = names;
+		qsort(ord, genomes.n, sizeof(size_t), cmp_name_idx);
+		for (size_t k = 1; k < genomes.n; ++k)
+			if (strcmp(names[ord[k - 1]], names[ord[k]]) == 0)
+				gxz_die("duplicate member name '%s' from inputs '%s' "
+						"and '%s'", names[ord[k]],
+						genomes.v[ord[k - 1] < ord[k] ? ord[k - 1] : ord[k]],
+						genomes.v[ord[k - 1] < ord[k] ? ord[k] : ord[k - 1]]);
+		for (size_t k = 0; k < genomes.n; ++k)
+			free(names[k]);
+		free(names);
+		free(ord);
+	}
 	if (opt.threads < 1)
 		opt.threads = 1;
 

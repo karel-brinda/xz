@@ -1,0 +1,715 @@
+// SPDX-License-Identifier: 0BSD
+// gxz: text (optimal) and DNA (anchor) parsers driving an lz_enc.
+//
+//   * text: hash chains over text bytes only + forward DP over LZMA prices
+//     (liblzma normal-mode semantics) with a nice-length cut;
+//   * DNA: content-defined sampled 16-mers chained to their previous
+//     occurrences; backward/forward anchor extension; explicit gain model
+//     over rep0, SNP (literal + rep0), reps 1-3 and anchors.
+
+#include "gxz_parse.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "gxz currently assumes a little-endian host"
+#endif
+
+#define OPT_MAX 4096
+#define LIT_EST 33   // estimated DNA literal price (1/16 bit units)
+
+static uint32_t
+env_u32(const char *name, uint32_t def)
+{
+	const char *v = getenv(name);
+	if (v == NULL || *v == '\0')
+		return def;
+	return (uint32_t)strtoul(v, NULL, 0);
+}
+
+void
+gc_params_default(gc_params *p, int preset)
+{
+	memset(p, 0, sizeof(*p));
+	p->dict = 64u << 20;
+	p->lc = 4;
+	p->lp = 0;
+	p->pb = 0;
+	p->samp_bits = 2;
+	p->head_bits = 24;
+	p->anchor_depth = 8;
+	p->lookahead = 64;
+	p->fwd_cap = 16384;
+	p->long_rep = 32;
+	p->snp_take = 256;
+	p->min_match = 16;
+	p->text_depth = 16;
+	p->text_nice = 64;
+	p->text_dp = 1;
+	if (preset == 2) {          // fast
+		p->samp_bits = 3;
+		p->anchor_depth = 4;
+		p->fwd_cap = 1024;
+		p->snp_take = 32;
+		p->text_depth = 4;
+		p->text_nice = 32;
+	} else if (preset == 1) {   // small
+		p->fwd_cap = 65536;
+		p->snp_take = 65536;
+		p->anchor_depth = 16;
+		p->text_depth = 64;
+		p->text_nice = 128;
+	}
+	// Developer overrides for parameter sweeps.
+	p->lc = env_u32("GXZ_LC", p->lc);
+	p->lp = env_u32("GXZ_LP", p->lp);
+	p->pb = env_u32("GXZ_PB", p->pb);
+	p->samp_bits = env_u32("GXZ_SAMP", p->samp_bits);
+	p->head_bits = env_u32("GXZ_HEAD", p->head_bits);
+	p->anchor_depth = env_u32("GXZ_ADEPTH", p->anchor_depth);
+	p->lookahead = env_u32("GXZ_LA", p->lookahead);
+	p->fwd_cap = env_u32("GXZ_FWD", p->fwd_cap);
+	p->long_rep = env_u32("GXZ_LONGREP", p->long_rep);
+	p->snp_take = env_u32("GXZ_SNP", p->snp_take);
+	p->min_match = env_u32("GXZ_MINM", p->min_match);
+	p->text_depth = env_u32("GXZ_TDEPTH", p->text_depth);
+	p->text_nice = env_u32("GXZ_TNICE", p->text_nice);
+	p->text_dp = env_u32("GXZ_TDP", p->text_dp);
+	p->text_lcap = env_u32("GXZ_TLCAP", p->text_lcap);
+	if (p->text_depth > 256)
+		p->text_depth = 256;
+	if (p->text_nice > LZ_MATCH_LEN_MAX)
+		p->text_nice = LZ_MATCH_LEN_MAX;
+	if (p->lc + p->lp > 4 || p->pb > 4 || p->samp_bits > 12
+			|| p->head_bits < 12 || p->head_bits > 28)
+		gxz_die("invalid LZMA/index parameters");
+}
+
+// ---------------------------------------------------------------------------
+// Byte helpers
+// ---------------------------------------------------------------------------
+
+static inline uint64_t
+ld64(const uint8_t *p)
+{
+	uint64_t v;
+	memcpy(&v, p, 8);
+	return v;
+}
+
+/// Forward common-prefix length of a[] and b[] (at most max).
+static inline uint32_t
+mlen(const uint8_t *a, const uint8_t *b, uint32_t max)
+{
+	uint32_t n = 0;
+	while (n + 8 <= max) {
+		const uint64_t d = ld64(a + n) ^ ld64(b + n);
+		if (d)
+			return n + ((uint32_t)__builtin_ctzll(d) >> 3);
+		n += 8;
+	}
+	while (n < max && a[n] == b[n])
+		++n;
+	return n;
+}
+
+/// Backward common-suffix length of a[-1..] and b[-1..] (at most max).
+static inline uint32_t
+mlen_back(const uint8_t *a, const uint8_t *b, uint32_t max)
+{
+	uint32_t n = 0;
+	while (n + 8 <= max) {
+		const uint64_t d = ld64(a - n - 8) ^ ld64(b - n - 8);
+		if (d)
+			return n + ((uint32_t)__builtin_clzll(d) >> 3);
+		n += 8;
+	}
+	while (n < max && a[-(int64_t)n - 1] == b[-(int64_t)n - 1])
+		++n;
+	return n;
+}
+
+/// Exact match length up to `rem` (may exceed 2^32 in principle).
+static inline uint64_t
+mlen_long(const uint8_t *a, const uint8_t *b, uint64_t from, uint64_t rem)
+{
+	uint64_t n = from;
+	while (n < rem) {
+		const uint64_t step = (rem - n) > (1u << 20) ? (1u << 20) : (rem - n);
+		const uint32_t l = mlen(a + n, b + n, (uint32_t)step);
+		n += l;
+		if (l < step)
+			break;
+	}
+	return n;
+}
+
+static inline const uint8_t *
+P(const gx_parse *ps, uint64_t x)
+{
+	return ps->sb + (x - ps->base);
+}
+
+static inline uint64_t
+out_now(const gx_parse *ps)
+{
+	return ps->e->out_total + ps->e->cpos + ps->e->cache_size;
+}
+
+// ---------------------------------------------------------------------------
+// Text parse
+// ---------------------------------------------------------------------------
+
+typedef struct {
+	uint32_t len;
+	uint32_t dist;
+} tmatch;
+
+enum { K_LIT = 0, K_SHORTREP = 1, K_REP = 2, K_MATCH = 3 };
+
+struct gx_opt {
+	uint32_t price;
+	uint32_t prev;
+	uint16_t kind;
+	uint16_t len;
+	uint32_t arg;        // rep index or actual distance
+	uint32_t state;
+	uint32_t reps[4];
+};
+typedef struct gx_opt opt_t;
+
+void
+gx_parse_init(gx_parse *ps, const gc_params *par, const gx_index *ix, lz_enc *e)
+{
+	memset(ps, 0, sizeof(*ps));
+	ps->par = par;
+	ps->ix = ix;
+	ps->e = e;
+	ps->opt = gxz_malloc((OPT_MAX + 2) * sizeof(opt_t));
+}
+
+void
+gx_parse_free(gx_parse *ps)
+{
+	free(ps->opt);
+	ps->opt = NULL;
+}
+
+/// Matches at x (strictly increasing lengths; for each length the most
+/// recent, i.e. shortest, distance). `tid` is the text record id of x.
+static uint32_t
+text_search(gx_parse *ps, uint64_t x, uint64_t tid, uint32_t maxlen, tmatch *m)
+{
+	if (maxlen < 2)
+		return 0;
+	const gx_index *ix = ps->ix;
+	const uint8_t *px = P(ps, x);
+	const uint32_t tmask = ix->t_mask;
+	uint32_t cand = ix->t_prev[tid & tmask];
+	uint32_t best = 1, n = 0;
+	const uint32_t dict = ps->par->dict;
+	for (uint32_t depth = ps->par->text_depth; depth && cand; --depth) {
+		const uint32_t id = cand - 1;
+		if ((uint32_t)((uint32_t)ix->t_count - id) > tmask + 1u)
+			break;
+		const uint32_t d = (uint32_t)x - ix->t_pos[id & tmask];
+		if (d == 0 || d > dict || d > x)
+			break;
+		const uint8_t *py = px - d;
+		if (py[best] == px[best]) {
+			const uint32_t l = mlen(px, py, maxlen);
+			if (l > best) {
+				best = l;
+				m[n].len = l;
+				m[n].dist = d;
+				++n;
+				if (l >= maxlen)
+					break;
+			}
+		}
+		cand = ix->t_prev[id & tmask];
+	}
+	return n;
+}
+
+static uint32_t
+price_lit_ex(const gx_parse *ps, uint64_t x, uint32_t state, uint32_t rep0)
+{
+	const lz_enc *e = ps->e;
+	const uint32_t pst = (uint32_t)x & e->pos_mask;
+	uint32_t price = price0(e->m.is_match[state][pst]);
+	const uint8_t *px = P(ps, x);
+	const uint32_t prev = x ? px[-1] : 0;
+	const uint32_t ctx = (((uint32_t)x & e->lit_pos_mask) << e->lc)
+			+ (prev >> (8 - e->lc));
+	const prob_t *probs = e->m.literal + 0x300 * ctx;
+	uint32_t sym = px[0];
+	if (state < LZ_LIT_STATES) {
+		sym += 0x100;
+		do {
+			price += price_bit(probs[sym >> 1], sym & 1);
+			sym >>= 1;
+		} while (sym != 1);
+	} else {
+		uint32_t match_byte = px[-(int64_t)rep0 - 1];
+		uint32_t offset = 0x100;
+		sym += 0x100;
+		do {
+			match_byte <<= 1;
+			const uint32_t match_bit = match_byte & offset;
+			const uint32_t idx = offset + match_bit + (sym >> 8);
+			const uint32_t bit = (sym >> 7) & 1;
+			price += price_bit(probs[idx], bit);
+			sym <<= 1;
+			offset &= ~(match_byte ^ sym);
+		} while (sym < 0x10000);
+	}
+	return price;
+}
+
+static void
+emit_rep_or_match(lz_enc *e, uint32_t dist, uint32_t len)
+{
+	for (uint32_t i = 0; i < LZ_REPS; ++i)
+		if (e->reps[i] == dist - 1) {
+			lz_rep(e, i, len);
+			return;
+		}
+	lz_match(e, dist, len);
+}
+
+static void
+text_emit_path(gx_parse *ps, uint32_t end)
+{
+	opt_t *opt = ps->opt;
+	uint32_t cur = end, next = UINT32_MAX;
+	while (cur != 0) {
+		const uint32_t pr = opt[cur].prev;
+		opt[cur].prev = next;   // now "next" pointer
+		next = cur;
+		cur = pr;
+	}
+	lz_enc *e = ps->e;
+	for (uint32_t k = next; k != UINT32_MAX; k = opt[k].prev) {
+		switch (opt[k].kind) {
+		case K_LIT:
+			lz_literal(e);
+			break;
+		case K_SHORTREP:
+		case K_REP: {
+			// The DP mirrors the encoder's rep state exactly; verify.
+			const uint32_t d = e->reps[opt[k].arg] + 1;
+			const uint32_t l = opt[k].len;
+			const uint8_t *px = P(ps, e->pos);
+			if (d > e->pos || mlen(px, px - d, l) != l)
+				gxz_die("internal error: DP rep state diverged");
+			lz_rep(e, opt[k].kind == K_SHORTREP ? 0 : opt[k].arg, l);
+			break;
+		}
+		default:
+			lz_match(e, opt[k].arg, opt[k].len);
+			break;
+		}
+	}
+}
+
+static inline void
+relax(opt_t *o, uint32_t price, uint32_t from, uint16_t kind, uint16_t len,
+		uint32_t arg)
+{
+	if (price < o->price) {
+		o->price = price;
+		o->prev = from;
+		o->kind = kind;
+		o->len = len;
+		o->arg = arg;
+		o->state = UINT32_MAX;   // derived lazily
+	}
+}
+
+static void
+derive_state(opt_t *opt, uint32_t k)
+{
+	opt_t *o = &opt[k];
+	if (o->state != UINT32_MAX)
+		return;
+	const opt_t *f = &opt[o->prev];
+	const uint32_t s = f->state;
+	memcpy(o->reps, f->reps, sizeof(o->reps));
+	switch (o->kind) {
+	case K_LIT:
+		o->state = LZ_UPDATE_LIT(s);
+		break;
+	case K_SHORTREP:
+		o->state = LZ_UPDATE_SHORTREP(s);
+		break;
+	case K_REP: {
+		const uint32_t i = o->arg;
+		const uint32_t d = f->reps[i];
+		for (uint32_t j = i; j > 0; --j)
+			o->reps[j] = f->reps[j - 1];
+		o->reps[0] = d;
+		o->state = LZ_UPDATE_REP(s);
+		break;
+	}
+	default:
+		o->reps[3] = f->reps[2];
+		o->reps[2] = f->reps[1];
+		o->reps[1] = f->reps[0];
+		o->reps[0] = o->arg - 1;
+		o->state = LZ_UPDATE_MATCH(s);
+		break;
+	}
+}
+
+static void
+text_parse_dp(gx_parse *ps, uint64_t y, uint64_t tid0)
+{
+	lz_enc *e = ps->e;
+	opt_t *opt = ps->opt;
+	tmatch m[256];
+	const gc_params *par = ps->par;
+	const uint32_t lcap = par->text_lcap ? par->text_lcap : LZ_MATCH_LEN_MAX;
+	const uint64_t x0 = e->pos;
+	while (e->pos < y) {
+		const uint64_t s0 = e->pos;
+		const uint32_t n = (y - s0) > OPT_MAX ? OPT_MAX : (uint32_t)(y - s0);
+		opt[0].price = 0;
+		opt[0].state = e->state;
+		memcpy(opt[0].reps, e->reps, sizeof(e->reps));
+		uint32_t inited = 0;   // opt[1..inited] initialized
+		uint32_t k;
+		bool forced = false;
+		for (k = 0; k < n; ++k) {
+			const uint64_t x = s0 + k;
+			const uint32_t room = n - k;
+			const uint32_t maxl = room > LZ_MATCH_LEN_MAX ? LZ_MATCH_LEN_MAX : room;
+			const uint32_t nm = text_search(ps, x, tid0 + (x - x0), maxl, m);
+			derive_state(opt, k);
+			const opt_t *o = &opt[k];
+			const uint32_t st = o->state;
+			const uint32_t pst = (uint32_t)x & e->pos_mask;
+			const uint8_t *px = P(ps, x);
+			uint32_t rl[4];
+			uint32_t longest = nm ? m[nm - 1].len : 0;
+			int longest_rep = -1;
+			for (uint32_t i = 0; i < 4; ++i) {
+				const uint32_t d = o->reps[i] + 1;
+				rl[i] = (d <= x && maxl >= 2) ? mlen(px, px - d, maxl) : 0;
+				if (rl[i] >= longest && rl[i] >= 2) {
+					if (rl[i] > longest || longest_rep < 0) {
+						longest = rl[i];
+						longest_rep = (int)i;
+					}
+				}
+			}
+			if (longest >= par->text_nice && k > 0) {
+				// Close the DP at k; the long match is taken next round.
+				forced = true;
+				break;
+			}
+			if (longest >= par->text_nice) {
+				// k == 0: emit the long match directly.
+				const uint32_t L = longest;
+				if (longest_rep >= 0 && rl[longest_rep] == L)
+					lz_rep(e, (uint32_t)longest_rep, L);
+				else
+					emit_rep_or_match(e, m[nm - 1].dist, L);
+				forced = true;
+				k = UINT32_MAX;
+				break;
+			}
+			{
+				uint32_t need = k + (longest > 1 ? longest : 1);
+				if (need > n)
+					need = n;
+				while (inited < need)
+					opt[++inited].price = PRICE_INF;
+			}
+			const uint32_t base_price = o->price;
+			// literal
+			relax(&opt[k + 1], base_price + price_lit_ex(ps, x, st, o->reps[0]),
+					k, K_LIT, 1, 0);
+			// short rep
+			if (o->reps[0] + 1 <= x && px[0] == px[-(int64_t)o->reps[0] - 1])
+				relax(&opt[k + 1], base_price
+						+ lz_price_shortrep(e, st, pst),
+						k, K_SHORTREP, 1, 0);
+			const uint32_t m1 = price1(e->m.is_match[st][pst]);
+			// reps
+			const uint32_t rbase = base_price + m1 + price1(e->m.is_rep[st]);
+			for (uint32_t i = 0; i < 4; ++i) {
+				if (rl[i] < 2)
+					continue;
+				uint32_t rp = rbase;
+				if (i == 0) {
+					rp += price0(e->m.is_rep0[st])
+						+ price1(e->m.is_rep0_long[st][pst]);
+				} else {
+					rp += price1(e->m.is_rep0[st]);
+					if (i == 1)
+						rp += price0(e->m.is_rep1[st]);
+					else
+						rp += price1(e->m.is_rep1[st])
+							+ price_bit(e->m.is_rep2[st], i - 2);
+				}
+				const uint32_t *lp = e->len_prices[1][pst];
+				const uint32_t lend = rl[i] > lcap ? lcap : rl[i];
+				for (uint32_t l = 2; l <= lend; ++l)
+					relax(&opt[k + l], rp + lp[l], k, K_REP,
+							(uint16_t)l, i);
+				if (rl[i] > lend)
+					relax(&opt[k + rl[i]], rp + lp[rl[i]], k, K_REP,
+							(uint16_t)rl[i], i);
+			}
+			// matches
+			if (nm) {
+				const uint32_t mb = base_price + m1 + price0(e->m.is_rep[st]);
+				const uint32_t *lp = e->len_prices[0][pst];
+				uint32_t l = 2;
+				for (uint32_t j = 0; j < nm; ++j) {
+					const uint32_t d = m[j].dist - 1;
+					uint32_t dp[4];
+					for (uint32_t ls = 0; ls < 4; ++ls)
+						dp[ls] = d < LZ_FULL_DISTANCES
+							? e->dist_prices[ls][d]
+							: e->slot_prices[ls][lz_dist_slot(d)]
+							  + e->align_prices[d & 15];
+					const uint32_t lend = m[j].len > lcap ? lcap : m[j].len;
+					for (; l <= lend; ++l)
+						relax(&opt[k + l], mb + lp[l]
+								+ dp[l < 5 ? l - 2 : 3],
+								k, K_MATCH, (uint16_t)l,
+								m[j].dist);
+					if (m[j].len > lend) {
+						const uint32_t L = m[j].len;
+						relax(&opt[k + L], mb + lp[L] + dp[3],
+								k, K_MATCH, (uint16_t)L,
+								m[j].dist);
+						l = L + 1;
+					}
+				}
+			}
+		}
+		if (k == UINT32_MAX)
+			continue;   // long match emitted at s0
+		text_emit_path(ps, forced ? k : n);
+	}
+}
+
+static void
+text_parse_greedy(gx_parse *ps, uint64_t y, uint64_t tid0)
+{
+	lz_enc *e = ps->e;
+	tmatch m[256];
+	const uint64_t x0 = e->pos;
+	while (e->pos < y) {
+		const uint64_t x = e->pos;
+		const uint32_t room = (uint32_t)((y - x) > LZ_MATCH_LEN_MAX
+				? LZ_MATCH_LEN_MAX : (y - x));
+		const uint32_t nm = text_search(ps, x, tid0 + (x - x0), room, m);
+		const uint8_t *px = P(ps, x);
+		uint32_t best_len = 0, best_rep = 0;
+		for (uint32_t i = 0; i < 4; ++i) {
+			const uint32_t d = e->reps[i] + 1;
+			if (d > x || room < 2)
+				continue;
+			const uint32_t l = mlen(px, px - d, room);
+			if (l > best_len) {
+				best_len = l;
+				best_rep = i;
+			}
+		}
+		const uint32_t pst = (uint32_t)x & e->pos_mask;
+		const uint32_t mlen_best = nm ? m[nm - 1].len : 0;
+		if (best_len >= 2 && best_len + 1 >= mlen_best) {
+			lz_rep(e, best_rep, best_len);
+		} else if (mlen_best >= 3 && lz_price_match(e, m[nm - 1].dist,
+				mlen_best, e->state, pst) < mlen_best * 6 * 16) {
+			lz_match(e, m[nm - 1].dist, mlen_best);
+		} else {
+			lz_literal(e);
+		}
+	}
+}
+
+void
+gx_parse_text(gx_parse *ps, uint64_t y, uint64_t tid)
+{
+	const double t0 = ps->timing ? gxz_now() : 0;
+	const uint64_t o0 = out_now(ps), p0 = ps->e->pos, q0 = ps->e->dbg_price;
+	if (ps->par->text_dp)
+		text_parse_dp(ps, y, tid);
+	else
+		text_parse_greedy(ps, y, tid);
+	ps->bytes_text += out_now(ps) - o0;
+	ps->price_text += ps->e->dbg_price - q0;
+	ps->raw_text += ps->e->pos - p0;
+	if (ps->timing)
+		ps->t_text += gxz_now() - t0;
+}
+
+// ---------------------------------------------------------------------------
+// DNA parse
+// ---------------------------------------------------------------------------
+
+typedef struct {
+	uint64_t lj;          // next sample id to look up
+	bool pend;            // pending anchor candidate
+	uint64_t pm;          // match start
+	uint32_t pd;          // distance
+	uint64_t pl;          // length from pm
+} dna_cursor;
+
+/// Look for anchors at samples in [x, x + lookahead) not examined yet;
+/// candidates are the previous occurrences of each sample's 16-mer.
+static void
+dna_anchor_search(gx_parse *ps, dna_cursor *cur, uint64_t x, uint64_t b,
+		uint64_t s1)
+{
+	const gx_index *ix = ps->ix;
+	const gc_params *par = ps->par;
+	const uint32_t smask = ix->s_mask;
+	const uint32_t ring = smask + 1u;
+	const uint32_t scount = (uint32_t)ix->s_count;
+	uint64_t j = cur->lj;
+	while (j < s1 && gx_abs(x, ix->s_pos[j & smask]) < x)
+		++j;
+	const uint64_t lim = x + par->lookahead;
+	int64_t best_score = INT64_MIN;
+	for (; j < s1; ++j) {
+		const uint64_t q = gx_abs(x, ix->s_pos[j & smask]);
+		if (q >= lim)
+			break;
+		++ps->n_anchor_lookups;
+		const uint8_t *pq = P(ps, q);
+		uint64_t fcap = b - q;
+		if (fcap > par->fwd_cap)
+			fcap = par->fwd_cap;
+		uint32_t cand = ix->s_prev[j & smask];
+		for (uint32_t depth = par->anchor_depth; depth && cand; --depth) {
+			const uint32_t id = cand - 1;
+			if ((uint32_t)(scount - id) > ring)
+				break;
+			const uint32_t dist = (uint32_t)q - ix->s_pos[id & smask];
+			cand = ix->s_prev[id & smask];
+			if (dist == 0 || dist > q)
+				continue;
+			if (dist > par->dict)
+				break;
+			const uint8_t *pr = pq - dist;
+			const uint32_t fw = mlen(pq, pr, (uint32_t)fcap);
+			if (fw < 16)
+				continue;
+			const uint32_t bw = mlen_back(pq, pr, (uint32_t)(q - x));
+			const uint64_t start = q - bw;
+			const uint64_t len = bw + fw;
+			const int64_t score = (int64_t)len - 2 * (int64_t)(start - x);
+			if (score > best_score || (score == best_score
+					&& dist < cur->pd)) {
+				best_score = score;
+				cur->pend = true;
+				cur->pm = start;
+				cur->pd = dist;
+				cur->pl = len;
+			}
+		}
+		if (cur->pend) {
+			++ps->n_anchor_hits;
+			++j;
+			break;
+		}
+	}
+	cur->lj = j;
+}
+
+void
+gx_parse_dna(gx_parse *ps, uint64_t b, uint64_t s0, uint64_t s1)
+{
+	const double t0 = ps->timing ? gxz_now() : 0;
+	lz_enc *e = ps->e;
+	const gc_params *par = ps->par;
+	const uint64_t o0 = out_now(ps), p0 = e->pos, q0 = e->dbg_price;
+	dna_cursor cur;
+	memset(&cur, 0, sizeof(cur));
+	cur.lj = s0;
+	while (e->pos < b) {
+		const uint64_t x = e->pos;
+		const uint64_t rem = b - x;
+		const uint8_t *px = P(ps, x);
+		const uint32_t r0 = e->reps[0] + 1;
+		uint64_t L0 = 0;
+		if (r0 <= x)
+			L0 = mlen_long(px, px - r0, 0, rem);
+		if (L0 >= par->long_rep) {
+			lz_copy(e, r0, L0);
+			cur.pend = false;
+			continue;
+		}
+		// SNP continuation: a literal at x after which rep0 resumes.
+		uint32_t L0s = 0;
+		if (L0 == 0 && r0 <= x && rem > 1) {
+			const uint64_t cap1 = (rem - 1) > par->fwd_cap
+					? par->fwd_cap : rem - 1;
+			L0s = mlen(px + 1, px + 1 - r0, (uint32_t)cap1);
+			if (L0s >= par->snp_take) {
+				lz_literal(e);
+				continue;
+			}
+		}
+		// Pending anchor no longer reachable?
+		if (cur.pend && cur.pm < x)
+			cur.pend = false;
+		if (!cur.pend)
+			dna_anchor_search(ps, &cur, x, b, s1);
+		// Rep candidates.
+		uint32_t best_rep_len = (uint32_t)L0, best_rep = 0;
+		const uint32_t cap = rem > LZ_MATCH_LEN_MAX ? LZ_MATCH_LEN_MAX : (uint32_t)rem;
+		for (uint32_t i = 1; i < 4; ++i) {
+			const uint32_t d = e->reps[i] + 1;
+			if (d > x)
+				continue;
+			const uint32_t l = mlen(px, px - d, cap);
+			if (l > best_rep_len) {
+				best_rep_len = l;
+				best_rep = i;
+			}
+		}
+		const uint32_t pst = (uint32_t)x & e->pos_mask;
+		// Gains (1/16 bit) relative to coding the covered bytes as
+		// literals: rep, SNP (literal + rep0) and anchor options.
+		int64_t g_rep = INT64_MIN, g_snp = INT64_MIN, g_anc = INT64_MIN;
+		if (best_rep_len >= 2)
+			g_rep = (int64_t)best_rep_len * LIT_EST
+				- lz_price_rep(e, best_rep, best_rep_len, e->state, pst);
+		if (L0s >= 2) {
+			const uint32_t l = L0s > LZ_MATCH_LEN_MAX ? LZ_MATCH_LEN_MAX : L0s;
+			g_snp = (int64_t)(L0s + 1) * LIT_EST - 3 * 16
+				- lz_price_rep(e, 0, l, LZ_UPDATE_LIT(e->state), pst);
+		}
+		if (cur.pend && cur.pm == x && cur.pl >= par->min_match) {
+			const uint32_t l = cur.pl > LZ_MATCH_LEN_MAX ? LZ_MATCH_LEN_MAX
+					: (uint32_t)cur.pl;
+			g_anc = (int64_t)cur.pl * LIT_EST
+				- lz_price_match(e, cur.pd, l, e->state, pst);
+		}
+		if (g_anc > 0 && g_anc >= g_rep && g_anc > g_snp) {
+			const uint32_t dist = cur.pd;
+			const uint64_t L = mlen_long(px, px - dist, cur.pl, rem);
+			lz_copy(e, dist, L);
+			cur.pend = false;
+			continue;
+		}
+		if (g_rep > 0 && g_rep >= g_snp) {
+			lz_rep(e, best_rep, best_rep_len);
+			continue;
+		}
+		lz_literal(e);
+	}
+	ps->bytes_dna += out_now(ps) - o0;
+	ps->price_dna += e->dbg_price - q0;
+	ps->raw_dna += e->pos - p0;
+	if (ps->timing)
+		ps->t_dna += gxz_now() - t0;
+}

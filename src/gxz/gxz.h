@@ -50,6 +50,18 @@ typedef void (*gxz_hdr_cb)(void *ctx, size_t start, size_t end);
 size_t gxz_normalize(const uint8_t *in, size_t in_len, uint8_t *out,
 		gxz_hdr_cb hdr_cb, void *ctx);
 
+/// True iff p[0..n) is already normalized (gxz_normalize would copy it
+/// verbatim); reports header spans via hdr_cb as gxz_normalize does.
+bool gxz_is_normalized(const uint8_t *p, size_t n, gxz_hdr_cb hdr_cb, void *ctx);
+
+/// Open a genome file: returns 1 if gzip-compressed (caller decompresses with
+/// gxz_read_file), 0 if plain; *size receives the file size.
+int gxz_probe_file(const char *path, uint64_t *size);
+/// Hint the kernel to read the file ahead asynchronously.
+void gxz_prefetch_file(const char *path);
+/// Read a plain file of known size into dst (exactly `size` bytes).
+void gxz_read_plain(const char *path, uint8_t *dst, uint64_t size);
+
 // ---------------------------------------------------------------------------
 // ustar framing
 // ---------------------------------------------------------------------------

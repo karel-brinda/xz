@@ -145,6 +145,68 @@ gxz_read_file(const char *path, gxz_rawbuf *rb)
 	close(fd);
 }
 
+void
+gxz_prefetch_file(const char *path)
+{
+	// Asynchronous kernel read-ahead (no user threads): lets the page cache
+	// fill the next genome while the current one is being compressed.
+	int fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return;
+#if defined(__APPLE__)
+	struct stat st;
+	if (fstat(fd, &st) == 0 && st.st_size > 0) {
+		struct radvisory ra;
+		ra.ra_offset = 0;
+		ra.ra_count = st.st_size > INT32_MAX ? INT32_MAX : (int)st.st_size;
+		(void)fcntl(fd, F_RDADVISE, &ra);
+	}
+#elif defined(POSIX_FADV_WILLNEED)
+	(void)posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED);
+#endif
+	close(fd);
+}
+
+int
+gxz_probe_file(const char *path, uint64_t *size)
+{
+	int fd = open(path, O_RDONLY);
+	if (fd < 0)
+		gxz_die("%s: %s", path, strerror(errno));
+	struct stat st;
+	if (fstat(fd, &st) != 0)
+		gxz_die("%s: %s", path, strerror(errno));
+	*size = (uint64_t)st.st_size;
+	uint8_t magic[2] = { 0, 0 };
+	const ssize_t m = pread(fd, magic, 2, 0);
+	close(fd);
+	return m == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
+}
+
+void
+gxz_read_plain(const char *path, uint8_t *dst, uint64_t size)
+{
+	int fd = open(path, O_RDONLY);
+	if (fd < 0)
+		gxz_die("%s: %s", path, strerror(errno));
+	uint64_t got = 0;
+	while (got < size) {
+		uint64_t want = size - got;
+		if (want > (1u << 30))
+			want = 1u << 30;
+		const ssize_t n = read(fd, dst + got, (size_t)want);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			gxz_die("%s: %s", path, strerror(errno));
+		}
+		if (n == 0)
+			gxz_die("%s: file shrank while reading", path);
+		got += (uint64_t)n;
+	}
+	close(fd);
+}
+
 // ---------------------------------------------------------------------------
 // FASTA normalization
 //
@@ -260,6 +322,59 @@ gxz_normalize(const uint8_t *in, size_t in_len, uint8_t *out,
 	if (have_seq || in_record)
 		out[o++] = '\n';
 	return o;
+}
+
+/// True iff `p` is already in normalized MiniPhy form, i.e.
+/// gxz_normalize(p) == p: records ">header\nSEQ\n" with a header line
+/// without trailing '\r', exactly one non-empty sequence line of bytes in
+/// 'A'..'Z', and a final '\n'. Calls hdr_cb for each header line (output
+/// coordinates equal input coordinates); on a false return the caller must
+/// discard the spans reported so far.
+bool
+gxz_is_normalized(const uint8_t *p, size_t n, gxz_hdr_cb hdr_cb, void *ctx)
+{
+	if (n == 0)
+		return true;
+	if (p[0] != '>' || p[n - 1] != '\n')
+		return false;
+	size_t x = 0;
+	while (x < n) {
+		// Header line.
+		if (p[x] != '>')
+			return false;
+		const uint8_t *nl = memchr(p + x, '\n', n - x);
+		if (nl == NULL)
+			return false;
+		const size_t he = (size_t)(nl - p);
+		if (he > x && p[he - 1] == '\r')
+			return false;
+		hdr_cb(ctx, x, he);
+		// Sequence line: non-empty, only 'A'..'Z', ends with '\n'.
+		size_t y = he + 1;
+		if (y >= n || p[y] == '\n' || p[y] == '>')
+			return false;
+		const uint64_t ones = 0x0101010101010101ULL;
+		const uint64_t high = 0x8080808080808080ULL;
+		for (;;) {
+			if (y + 8 <= n) {
+				uint64_t w;
+				memcpy(&w, p + y, 8);
+				const uint64_t lo = (w - ones * 0x41) & ~w;
+				const uint64_t hi = (w + ones * (127 - 0x5A)) | w;
+				if (((lo | hi) & high) == 0) {
+					y += 8;
+					continue;
+				}
+			}
+			while (y < n && p[y] >= 'A' && p[y] <= 'Z')
+				++y;
+			break;
+		}
+		if (y >= n || p[y] != '\n')
+			return false;
+		x = y + 1;
+	}
+	return true;
 }
 
 // ---------------------------------------------------------------------------

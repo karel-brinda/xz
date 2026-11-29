@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: 0BSD
+// gxz: position-ordered, pre-linked match indexes (see gxz_index.h).
+
+#include "gxz_index.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+static void *
+xcalloc(size_t n, size_t sz)
+{
+	void *p = calloc(n, sz);
+	if (p == NULL)
+		gxz_die("out of memory (index, %zu bytes)", n * sz);
+	return p;
+}
+
+void
+gx_index_init(gx_index *ix, uint32_t samp_bits, uint32_t sample_ring_bits,
+		uint32_t sample_head_bits, uint32_t text_ring_bits,
+		uint32_t text_head_bits)
+{
+	memset(ix, 0, sizeof(*ix));
+	ix->samp_bits = samp_bits;
+	ix->s_mask = (1u << sample_ring_bits) - 1;
+	ix->s_pos = gxz_malloc(((size_t)1 << sample_ring_bits) * sizeof(uint32_t));
+	ix->s_prev = gxz_malloc(((size_t)1 << sample_ring_bits) * sizeof(uint32_t));
+	ix->s_head = xcalloc((size_t)1 << sample_head_bits, sizeof(uint32_t));
+	ix->s_hshift = 32 - sample_head_bits;
+	ix->t_mask = (1u << text_ring_bits) - 1;
+	ix->t_pos = gxz_malloc(((size_t)1 << text_ring_bits) * sizeof(uint32_t));
+	ix->t_prev = gxz_malloc(((size_t)1 << text_ring_bits) * sizeof(uint32_t));
+	ix->t_head = xcalloc((size_t)1 << text_head_bits, sizeof(uint32_t));
+	ix->t_hbits = text_head_bits;
+}
+
+void
+gx_index_free(gx_index *ix)
+{
+	free(ix->s_pos);
+	free(ix->s_prev);
+	free(ix->s_head);
+	free(ix->t_pos);
+	free(ix->t_prev);
+	free(ix->t_head);
+	free(ix->tmp_k);
+	free(ix->tmp_off);
+	memset(ix, 0, sizeof(*ix));
+}
+
+// 2-bit nucleotide code without a table: A/a->0, C/c->1, G/g->2, T/t->3
+// (N and IUPAC codes alias onto these; candidates are byte-verified).
+#define NT2(ch) ((((uint32_t)(ch) >> 1) ^ ((uint32_t)(ch) >> 2)) & 3u)
+#define KMIX(k) ((uint32_t)(k) * 0x9E3779B1u)
+#define KSLOT(k, sh) (((uint32_t)(k) * 0xC2B2AE35u) >> (sh))
+
+// ---------------------------------------------------------------------------
+// Sampling kernels. Each scans positions q in [q0, n - 16] (k-mer s[q..q+15])
+// and appends sampled offsets/k-mers; they return the new sample count and
+// the first position not processed. All produce identical results.
+// ---------------------------------------------------------------------------
+
+static size_t
+sample_scalar(const uint8_t *s, size_t n, size_t q0, uint32_t sb,
+		uint32_t *toff, uint32_t *tk, size_t ns)
+{
+	if (q0 + 16 > n)
+		return ns;
+	uint32_t k = 0;
+	for (size_t i = q0; i < q0 + 15; ++i)
+		k = (k << 2) | NT2(s[i]);
+	if (sb == 0) {
+		for (size_t i = q0 + 15; i < n; ++i) {
+			k = (k << 2) | NT2(s[i]);
+			toff[ns] = (uint32_t)(i - 15);
+			tk[ns] = k;
+			++ns;
+		}
+	} else {
+		const uint32_t shift = 32 - sb;
+		for (size_t i = q0 + 15; i < n; ++i) {
+			k = (k << 2) | NT2(s[i]);
+			toff[ns] = (uint32_t)(i - 15);
+			tk[ns] = k;
+			ns += (KMIX(k) >> shift) == 0;
+		}
+	}
+	return ns;
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#define GXZ_X86_SIMD 1
+
+// 16 positions per iteration: 2-bit codes -> 4-mer bytes Q -> 16-mers via
+// pshufb on Q, Q+4, Q+8, Q+12 -> multiplicative mix -> sample mask.
+__attribute__((target("sse4.1")))
+static size_t
+sample_sse41(const uint8_t *s, size_t n, uint32_t sb, uint32_t *toff,
+		uint32_t *tk, size_t *qend)
+{
+	size_t ns = 0, q = 0;
+	const __m128i m3 = _mm_set1_epi8(3);
+	const __m128i shuf = _mm_setr_epi8(12, 8, 4, 0, 13, 9, 5, 1,
+			14, 10, 6, 2, 15, 11, 7, 3);
+	const __m128i mul = _mm_set1_epi32((int)0x9E3779B1u);
+	const __m128i zero = _mm_setzero_si128();
+	const int sh = (int)(32 - sb);
+	uint32_t kb[16] __attribute__((aligned(16)));
+	for (; q + 32 <= n; q += 16) {
+		const __m128i v0 = _mm_loadu_si128((const __m128i *)(s + q));
+		const __m128i v1 = _mm_loadu_si128((const __m128i *)(s + q + 16));
+		const __m128i c0 = _mm_and_si128(_mm_xor_si128(_mm_srli_epi16(v0, 1),
+				_mm_srli_epi16(v0, 2)), m3);
+		const __m128i c1 = _mm_and_si128(_mm_xor_si128(_mm_srli_epi16(v1, 1),
+				_mm_srli_epi16(v1, 2)), m3);
+		const __m128i qa = _mm_or_si128(
+				_mm_or_si128(_mm_slli_epi16(c0, 6),
+					_mm_slli_epi16(_mm_alignr_epi8(c1, c0, 1), 4)),
+				_mm_or_si128(_mm_slli_epi16(_mm_alignr_epi8(c1, c0, 2), 2),
+					_mm_alignr_epi8(c1, c0, 3)));
+		const __m128i qb = _mm_or_si128(
+				_mm_or_si128(_mm_slli_epi16(c1, 6),
+					_mm_slli_epi16(_mm_alignr_epi8(zero, c1, 1), 4)),
+				_mm_or_si128(_mm_slli_epi16(_mm_alignr_epi8(zero, c1, 2), 2),
+					_mm_alignr_epi8(zero, c1, 3)));
+		const __m128i k0 = _mm_shuffle_epi8(qa, shuf);
+		const __m128i k1 = _mm_shuffle_epi8(_mm_alignr_epi8(qb, qa, 4), shuf);
+		const __m128i k2 = _mm_shuffle_epi8(_mm_alignr_epi8(qb, qa, 8), shuf);
+		const __m128i k3 = _mm_shuffle_epi8(_mm_alignr_epi8(qb, qa, 12), shuf);
+		uint32_t m;
+		if (sb == 0) {
+			m = 0xFFFF;
+		} else {
+			const __m128i t0 = _mm_cmpeq_epi32(_mm_srli_epi32(_mm_mullo_epi32(k0, mul), sh), zero);
+			const __m128i t1 = _mm_cmpeq_epi32(_mm_srli_epi32(_mm_mullo_epi32(k1, mul), sh), zero);
+			const __m128i t2 = _mm_cmpeq_epi32(_mm_srli_epi32(_mm_mullo_epi32(k2, mul), sh), zero);
+			const __m128i t3 = _mm_cmpeq_epi32(_mm_srli_epi32(_mm_mullo_epi32(k3, mul), sh), zero);
+			m = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(t0))
+				| (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(t1)) << 4
+				| (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(t2)) << 8
+				| (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(t3)) << 12;
+		}
+		if (m) {
+			_mm_store_si128((__m128i *)kb, k0);
+			_mm_store_si128((__m128i *)(kb + 4), k1);
+			_mm_store_si128((__m128i *)(kb + 8), k2);
+			_mm_store_si128((__m128i *)(kb + 12), k3);
+			do {
+				const uint32_t bit = (uint32_t)__builtin_ctz(m);
+				toff[ns] = (uint32_t)(q + bit);
+				tk[ns] = kb[bit];
+				++ns;
+				m &= m - 1;
+			} while (m);
+		}
+	}
+	*qend = q;
+	return ns;
+}
+
+// 32 positions per iteration (two independent 16-position lanes).
+__attribute__((target("avx2")))
+static size_t
+sample_avx2(const uint8_t *s, size_t n, uint32_t sb, uint32_t *toff,
+		uint32_t *tk, size_t *qend)
+{
+	size_t ns = 0, q = 0;
+	const __m256i m3 = _mm256_set1_epi8(3);
+	const __m256i shuf = _mm256_setr_epi8(12, 8, 4, 0, 13, 9, 5, 1,
+			14, 10, 6, 2, 15, 11, 7, 3, 12, 8, 4, 0, 13, 9, 5, 1,
+			14, 10, 6, 2, 15, 11, 7, 3);
+	const __m256i mul = _mm256_set1_epi32((int)0x9E3779B1u);
+	const __m256i zero = _mm256_setzero_si256();
+	const int sh = (int)(32 - sb);
+	uint32_t kb[32] __attribute__((aligned(32)));
+	for (; q + 48 <= n; q += 32) {
+		// Lane 0 covers q..q+15 (bytes q..q+31), lane 1 covers
+		// q+16..q+31 (bytes q+16..q+47).
+		const __m256i va = _mm256_loadu_si256((const __m256i *)(s + q));
+		const __m256i vb = _mm256_loadu_si256((const __m256i *)(s + q + 16));
+		const __m256i c0 = _mm256_and_si256(_mm256_xor_si256(
+				_mm256_srli_epi16(va, 1), _mm256_srli_epi16(va, 2)), m3);
+		const __m256i c1 = _mm256_and_si256(_mm256_xor_si256(
+				_mm256_srli_epi16(vb, 1), _mm256_srli_epi16(vb, 2)), m3);
+		const __m256i qa = _mm256_or_si256(
+				_mm256_or_si256(_mm256_slli_epi16(c0, 6),
+					_mm256_slli_epi16(_mm256_alignr_epi8(c1, c0, 1), 4)),
+				_mm256_or_si256(_mm256_slli_epi16(_mm256_alignr_epi8(c1, c0, 2), 2),
+					_mm256_alignr_epi8(c1, c0, 3)));
+		const __m256i qb = _mm256_or_si256(
+				_mm256_or_si256(_mm256_slli_epi16(c1, 6),
+					_mm256_slli_epi16(_mm256_alignr_epi8(zero, c1, 1), 4)),
+				_mm256_or_si256(_mm256_slli_epi16(_mm256_alignr_epi8(zero, c1, 2), 2),
+					_mm256_alignr_epi8(zero, c1, 3)));
+		const __m256i k0 = _mm256_shuffle_epi8(qa, shuf);
+		const __m256i k1 = _mm256_shuffle_epi8(_mm256_alignr_epi8(qb, qa, 4), shuf);
+		const __m256i k2 = _mm256_shuffle_epi8(_mm256_alignr_epi8(qb, qa, 8), shuf);
+		const __m256i k3 = _mm256_shuffle_epi8(_mm256_alignr_epi8(qb, qa, 12), shuf);
+		uint32_t m0, m1, m2, m3m;
+		if (sb == 0) {
+			m0 = m1 = m2 = m3m = 0xFF;
+		} else {
+			m0 = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
+				_mm256_srli_epi32(_mm256_mullo_epi32(k0, mul), sh), zero)));
+			m1 = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
+				_mm256_srli_epi32(_mm256_mullo_epi32(k1, mul), sh), zero)));
+			m2 = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
+				_mm256_srli_epi32(_mm256_mullo_epi32(k2, mul), sh), zero)));
+			m3m = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
+				_mm256_srli_epi32(_mm256_mullo_epi32(k3, mul), sh), zero)));
+		}
+		// Position-ordered 32-bit mask: bit p <-> position q + p.
+		uint32_t m = (m0 & 15) | (m1 & 15) << 4 | (m2 & 15) << 8
+				| (m3m & 15) << 12 | (m0 >> 4) << 16 | (m1 >> 4) << 20
+				| (m2 >> 4) << 24 | (m3m >> 4) << 28;
+		if (m) {
+			_mm256_store_si256((__m256i *)kb, k0);
+			_mm256_store_si256((__m256i *)(kb + 8), k1);
+			_mm256_store_si256((__m256i *)(kb + 16), k2);
+			_mm256_store_si256((__m256i *)(kb + 24), k3);
+			do {
+				const uint32_t p = (uint32_t)__builtin_ctz(m);
+				const uint32_t lo = p & 15;
+				toff[ns] = (uint32_t)(q + p);
+				tk[ns] = kb[(lo >> 2) * 8 + (lo & 3) + ((p >> 4) << 2)];
+				++ns;
+				m &= m - 1;
+			} while (m);
+		}
+	}
+	*qend = q;
+	return ns;
+}
+#endif
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define GXZ_NEON_SIMD 1
+
+static size_t
+sample_neon(const uint8_t *s, size_t n, uint32_t sb, uint32_t *toff,
+		uint32_t *tk, size_t *qend)
+{
+	size_t ns = 0, q = 0;
+	const uint8x16_t m3 = vdupq_n_u8(3);
+	static const uint8_t shufb[16] = { 12, 8, 4, 0, 13, 9, 5, 1,
+			14, 10, 6, 2, 15, 11, 7, 3 };
+	const uint8x16_t shuf = vld1q_u8(shufb);
+	const uint8x16_t zero = vdupq_n_u8(0);
+	const uint32x4_t mul = vdupq_n_u32(0x9E3779B1u);
+	const int32x4_t nsh = vdupq_n_s32(-(int32_t)(32 - sb));
+	uint32_t kb[16];
+	for (; q + 32 <= n; q += 16) {
+		const uint8x16_t v0 = vld1q_u8(s + q);
+		const uint8x16_t v1 = vld1q_u8(s + q + 16);
+		const uint8x16_t c0 = vandq_u8(veorq_u8(vshrq_n_u8(v0, 1), vshrq_n_u8(v0, 2)), m3);
+		const uint8x16_t c1 = vandq_u8(veorq_u8(vshrq_n_u8(v1, 1), vshrq_n_u8(v1, 2)), m3);
+		const uint8x16_t qa = vorrq_u8(vorrq_u8(vshlq_n_u8(c0, 6),
+				vshlq_n_u8(vextq_u8(c0, c1, 1), 4)),
+				vorrq_u8(vshlq_n_u8(vextq_u8(c0, c1, 2), 2), vextq_u8(c0, c1, 3)));
+		const uint8x16_t qb = vorrq_u8(vorrq_u8(vshlq_n_u8(c1, 6),
+				vshlq_n_u8(vextq_u8(c1, zero, 1), 4)),
+				vorrq_u8(vshlq_n_u8(vextq_u8(c1, zero, 2), 2), vextq_u8(c1, zero, 3)));
+		const uint32x4_t k0 = vreinterpretq_u32_u8(vqtbl1q_u8(qa, shuf));
+		const uint32x4_t k1 = vreinterpretq_u32_u8(vqtbl1q_u8(vextq_u8(qa, qb, 4), shuf));
+		const uint32x4_t k2 = vreinterpretq_u32_u8(vqtbl1q_u8(vextq_u8(qa, qb, 8), shuf));
+		const uint32x4_t k3 = vreinterpretq_u32_u8(vqtbl1q_u8(vextq_u8(qa, qb, 12), shuf));
+		vst1q_u32(kb, k0);
+		vst1q_u32(kb + 4, k1);
+		vst1q_u32(kb + 8, k2);
+		vst1q_u32(kb + 12, k3);
+		if (sb == 0) {
+			for (uint32_t p = 0; p < 16; ++p) {
+				toff[ns] = (uint32_t)(q + p);
+				tk[ns] = kb[p];
+				++ns;
+			}
+			continue;
+		}
+		const uint32x4_t z = vdupq_n_u32(0);
+		const uint32x4_t t0 = vceqq_u32(vshlq_u32(vmulq_u32(k0, mul), nsh), z);
+		const uint32x4_t t1 = vceqq_u32(vshlq_u32(vmulq_u32(k1, mul), nsh), z);
+		const uint32x4_t t2 = vceqq_u32(vshlq_u32(vmulq_u32(k2, mul), nsh), z);
+		const uint32x4_t t3 = vceqq_u32(vshlq_u32(vmulq_u32(k3, mul), nsh), z);
+		// Narrow the 16 lane masks to bytes and test quickly.
+		const uint16x8_t n01 = vcombine_u16(vmovn_u32(t0), vmovn_u32(t1));
+		const uint16x8_t n23 = vcombine_u16(vmovn_u32(t2), vmovn_u32(t3));
+		const uint8x16_t nb = vcombine_u8(vmovn_u16(n01), vmovn_u16(n23));
+		if (vmaxvq_u8(nb) == 0)
+			continue;
+		uint8_t mb[16];
+		vst1q_u8(mb, nb);
+		for (uint32_t p = 0; p < 16; ++p)
+			if (mb[p]) {
+				toff[ns] = (uint32_t)(q + p);
+				tk[ns] = kb[p];
+				++ns;
+			}
+	}
+	*qend = q;
+	return ns;
+}
+#endif
+
+static int g_simd = -1;   // 0 scalar, 1 sse4.1, 2 avx2, 3 neon
+
+static int
+simd_level(void)
+{
+	if (g_simd >= 0)
+		return g_simd;
+	int lvl = 0;
+#if defined(GXZ_X86_SIMD)
+	__builtin_cpu_init();
+	if (__builtin_cpu_supports("avx2"))
+		lvl = 2;
+	else if (__builtin_cpu_supports("sse4.1"))
+		lvl = 1;
+#elif defined(GXZ_NEON_SIMD)
+	lvl = 3;
+#endif
+	const char *ev = getenv("GXZ_SIMD");
+	if (ev && *ev)
+		lvl = atoi(ev) < lvl ? atoi(ev) : lvl;
+	g_simd = lvl;
+	return lvl;
+}
+
+uint64_t
+gx_dna_add(gx_index *ix, const uint8_t *buf, uint64_t base, uint64_t a,
+		uint64_t b, uint64_t *end)
+{
+	const uint64_t first = ix->s_count;
+	*end = first;
+	if (b < a + 16)
+		return first;
+	const size_t n = (size_t)(b - a);
+	const uint8_t *s = buf + (a - base);
+	const uint32_t sb = ix->samp_bits;
+	const double tp0 = gxz_verbose > 1 ? gxz_now() : 0;
+	// Pass 1: content-defined sampling of 16-mers (rolling 2-bit k-mer).
+	// Positions go straight into the ring; k-mers into scratch.
+	if (ix->tmp_cap < n + 64) {
+		free(ix->tmp_k);
+		free(ix->tmp_off);
+		ix->tmp_cap = n + n / 2 + 64;
+		ix->tmp_k = gxz_malloc(ix->tmp_cap * sizeof(uint32_t));
+		ix->tmp_off = gxz_malloc(ix->tmp_cap * sizeof(uint32_t));
+	}
+	uint32_t *tk = ix->tmp_k;
+	uint32_t *toff = ix->tmp_off;
+	size_t ns = 0, q = 0;
+	switch (simd_level()) {
+#if defined(GXZ_X86_SIMD)
+	case 2:
+		ns = sample_avx2(s, n, sb, toff, tk, &q);
+		break;
+	case 1:
+		ns = sample_sse41(s, n, sb, toff, tk, &q);
+		break;
+#endif
+#if defined(GXZ_NEON_SIMD)
+	case 3:
+		ns = sample_neon(s, n, sb, toff, tk, &q);
+		break;
+#endif
+	default:
+		break;
+	}
+	ns = sample_scalar(s, n, q, sb, toff, tk, ns);
+	const double tq = gxz_verbose > 1 ? gxz_now() : 0;
+	if (gxz_verbose > 1)
+		ix->t_pass1 += tq - tp0;
+	// Pass 2: drop homopolymer 16-mers (incl. N runs), append and link.
+	uint64_t id = first;
+	const uint32_t mask = ix->s_mask;
+	const uint32_t hsh = ix->s_hshift;
+	uint32_t *head = ix->s_head;
+	const uint32_t a32 = (uint32_t)a;
+	for (size_t j = 0; j < ns; ++j) {
+		if (j + 16 < ns)
+			__builtin_prefetch(&head[KSLOT(tk[j + 16], hsh)], 1);
+		const uint32_t km = tk[j];
+		if (km == 0 || km == 0x55555555u || km == 0xAAAAAAAAu
+				|| km == 0xFFFFFFFFu)
+			continue;
+		uint32_t *h = &head[KSLOT(km, hsh)];
+		ix->s_pos[id & mask] = a32 + toff[j];
+		ix->s_prev[id & mask] = *h;
+		*h = (uint32_t)id + 1;
+		++id;
+	}
+	ix->s_count = id;
+	*end = id;
+	if (gxz_verbose > 1)
+		ix->t_pass2 += gxz_now() - tq;
+	return first;
+}
+
+static inline uint32_t
+ld32u(const uint8_t *p)
+{
+	uint32_t v;
+	memcpy(&v, p, 4);
+	return v;
+}
+
+uint64_t
+gx_text_add(gx_index *ix, const uint8_t *buf, uint64_t base, uint64_t a,
+		uint64_t b)
+{
+	const uint64_t first = ix->t_count;
+	const uint32_t mask = ix->t_mask;
+	const uint32_t hb = ix->t_hbits;
+	uint32_t *head = ix->t_head;
+	const uint8_t *s = buf + (a - base);
+	uint64_t id = first;
+	for (uint64_t x = a; x < b; ++x, ++s, ++id) {
+		const uint32_t h = (ld32u(s) * 2654435761u) >> (32 - hb);
+		ix->t_pos[id & mask] = (uint32_t)x;
+		ix->t_prev[id & mask] = head[h];
+		head[h] = (uint32_t)id + 1;
+	}
+	ix->t_count = id;
+	return first;
+}

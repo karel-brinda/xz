@@ -315,10 +315,12 @@ gxz_run(const gxz_options *opt, const char *const *genomes, size_t n,
 	gc_open(c, &par, path);
 	uint64_t tar0 = 0;
 	for (size_t i = 0; i < n; ++i) {
-		gxz_read_file(genomes[i], &rb);
-		st->fasta_bytes += rb.raw_len;
+		if (i == 0 && n > 1)
+			gxz_prefetch_file(genomes[1]);
+		if (i + 2 < n)
+			gxz_prefetch_file(genomes[i + 2]);
 		char *name = gxz_member_name(genomes[i], dir);
-		gc_add_member(c, name, rb.raw, rb.raw_len);
+		st->fasta_bytes += gc_add_member_file(c, name, genomes[i], &rb);
 		free(name);
 		if (batching && i + 1 < n && gc_out_bytes(c) >= opt->batch_size) {
 			const uint64_t tb = c->end + 1024 - tar0;
