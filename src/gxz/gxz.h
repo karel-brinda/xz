@@ -74,6 +74,7 @@ enum gxz_mode {
 
 typedef struct {
 	int threads;
+	int pool_threads; // threads of the engine's pool (calling thread included)
 	int level; // 0..9
 	enum gxz_mode mode;
 	enum gxz_engine engine;

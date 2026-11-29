@@ -755,6 +755,7 @@ typedef struct {
 	uint32_t pb_mask;
 	uint32_t lp_mask;
 	bool par_encode;    // range code the next wave in parallel
+	bool par_index;     // partitioned parallel index insertion
 	size_t par_min;     // compressed bytes per slice that justify it
 
 	// Output
@@ -3111,7 +3112,7 @@ run_wave(genc *e)
 	}
 
 	// Stage 1: index
-	const bool par_index = e->pool != NULL && nsl > 1;
+	const bool par_index = e->pool != NULL && nsl > 1 && e->par_index;
 	if (par_index) {
 		// Hash in parallel per slice, insert in parallel per bucket
 		// range.
@@ -3541,6 +3542,7 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->sw_probes = tune(opts, 22, 1U << e->s_log);
 	e->sw_probes_coarse = tune(opts, 23, 1U << e->c_log);
 	e->par_min = (size_t)tune(opts, 24, 96) << 10;
+	e->par_index = tune(opts, 25, 1) != 0;
 	if (e->sw_probes < 1 || e->sw_probes > 64)
 		gxz_die("invalid tuning parameters");
 	e->text_nice = tune(opts, 13, fast ? 16 : 32);
@@ -3563,8 +3565,8 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->cap = (size_t)GXZ_DICT_SIZE * 3 + e->slice_size * e->nslices;
 	e->buf = xmalloc(e->cap + 64);
 	e->slices = xcalloc(e->nslices, sizeof(slice_t));
-	if (opts->threads > 1)
-		e->pool = pool_create((unsigned)opts->threads);
+	if (opts->pool_threads > 1)
+		e->pool = pool_create((unsigned)opts->pool_threads);
 	e->head = xcalloc((size_t)1 << e->hbits, sizeof(uint32_t));
 	e->chain = xcalloc((size_t)1 << e->ring_bits, sizeof(uint32_t));
 	e->cs_head = xcalloc((size_t)1 << CS_HBITS, sizeof(uint32_t));

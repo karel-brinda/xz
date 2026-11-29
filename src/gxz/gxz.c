@@ -8,6 +8,7 @@
 #include "gxz.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -215,6 +216,54 @@ dup_cmp(const void *a, const void *b)
 }
 
 
+////////////////////////////////////////////////////////////////////////
+// Read-ahead loader (-T4 and above): one thread reads, decompresses and
+// normalizes the next genomes while the engine works. It takes one of
+// the N threads; -T1 never creates it.
+////////////////////////////////////////////////////////////////////////
+
+#define LOADER_SLOTS 8
+
+typedef struct {
+	pthread_t thread;
+	pthread_mutex_t mu;
+	pthread_cond_t cv;
+	char **paths;
+	size_t n;
+	size_t loaded; // genomes 0 .. loaded - 1 are ready or failed
+	size_t taken;  // genomes 0 .. taken - 1 have been consumed
+	bool stop;
+	gxz_buf buf[LOADER_SLOTS];
+	int status[LOADER_SLOTS];
+} loader_t;
+
+
+static void *
+loader_main(void *vp)
+{
+	loader_t *L = vp;
+	for (size_t k = 0; k < L->n; ++k) {
+		pthread_mutex_lock(&L->mu);
+		while (!L->stop && k - L->taken >= LOADER_SLOTS)
+			pthread_cond_wait(&L->cv, &L->mu);
+		const bool stop = L->stop;
+		pthread_mutex_unlock(&L->mu);
+		if (stop)
+			break;
+		const int st = gxz_load_genome(L->paths[k],
+				&L->buf[k % LOADER_SLOTS]);
+		pthread_mutex_lock(&L->mu);
+		L->status[k % LOADER_SLOTS] = st;
+		L->loaded = k + 1;
+		pthread_cond_broadcast(&L->cv);
+		pthread_mutex_unlock(&L->mu);
+		if (st != 0)
+			break;
+	}
+	return NULL;
+}
+
+
 static FILE *
 open_out(const char *path)
 {
@@ -411,6 +460,22 @@ main(int argc, char **argv)
 	}
 
 	gxz_buf g = { NULL, 0, 0 };
+
+	// Thread budget: with four or more threads one of them reads ahead.
+	const bool use_loader = opts.threads >= 4 && inputs.n > 1;
+	opts.pool_threads = use_loader ? opts.threads - 1 : opts.threads;
+	loader_t *L = NULL;
+	if (use_loader) {
+		L = calloc(1, sizeof(*L));
+		if (L == NULL)
+			gxz_die("out of memory");
+		L->paths = inputs.v;
+		L->n = inputs.n;
+		pthread_mutex_init(&L->mu, NULL);
+		pthread_cond_init(&L->cv, NULL);
+		if (pthread_create(&L->thread, NULL, &loader_main, L) != 0)
+			gxz_die("cannot create thread");
+	}
 	gxz_archive *ar = NULL;
 	FILE *out = NULL;
 	unsigned batch_no = 0;
@@ -476,15 +541,46 @@ main(int argc, char **argv)
 			break;
 		}
 
-		if (gxz_load_genome(inputs.v[k], &g) != 0) {
+		const gxz_buf *gp = &g;
+		if (L != NULL) {
+			pthread_mutex_lock(&L->mu);
+			while (L->loaded <= k)
+				pthread_cond_wait(&L->cv, &L->mu);
+			const int st = L->status[k % LOADER_SLOTS];
+			pthread_mutex_unlock(&L->mu);
+			if (st != 0) {
+				ret = 1;
+				break;
+			}
+			gp = &L->buf[k % LOADER_SLOTS];
+		} else if (gxz_load_genome(inputs.v[k], &g) != 0) {
 			ret = 1;
 			break;
 		}
 		char *name = gxz_member_name(inputs.v[k],
 				batching ? batch_dir : opts.dir);
-		if (ar->add(ar, name, g.buf, g.len) != 0)
+		if (ar->add(ar, name, gp->buf, gp->len) != 0)
 			gxz_die("write error");
 		free(name);
+		if (L != NULL) {
+			pthread_mutex_lock(&L->mu);
+			L->taken = k + 1;
+			pthread_cond_broadcast(&L->cv);
+			pthread_mutex_unlock(&L->mu);
+		}
+	}
+
+	if (L != NULL) {
+		pthread_mutex_lock(&L->mu);
+		L->stop = true;
+		pthread_cond_broadcast(&L->cv);
+		pthread_mutex_unlock(&L->mu);
+		pthread_join(L->thread, NULL);
+		for (int i = 0; i < LOADER_SLOTS; ++i)
+			free(L->buf[i].buf);
+		pthread_mutex_destroy(&L->mu);
+		pthread_cond_destroy(&L->cv);
+		free(L);
 	}
 
 	if (ret != 0) {
