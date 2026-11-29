@@ -2528,6 +2528,26 @@ endif()
 
 
 #############################################################################
+# gxz: bacterial genome .tar.xz archiver (xz-bact benchmark)
+#############################################################################
+
+option(XZ_TOOL_GXZ "Build the gxz bacterial genome archiver" ON)
+
+if(XZ_TOOL_GXZ AND HAVE_ENCODERS)
+    find_package(ZLIB REQUIRED)
+    find_package(Threads REQUIRED)
+    file(GLOB GXZ_SOURCES CONFIGURE_DEPENDS src/gxz/*.c src/gxz/*.h)
+    add_executable(gxz ${GXZ_SOURCES})
+    target_include_directories(gxz PRIVATE src/liblzma/api)
+    target_link_libraries(gxz PRIVATE liblzma ZLIB::ZLIB Threads::Threads)
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(gxz PRIVATE -O3 -Wall -Wextra
+                               -Wno-unused-parameter)
+    endif()
+endif()
+
+
+#############################################################################
 # Tests
 #############################################################################
 
