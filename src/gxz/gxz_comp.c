@@ -55,7 +55,9 @@ gc_open(gc_comp *c, const gc_params *par, const char *path)
 {
 	memset(c, 0, sizeof(*c));
 	c->par = *par;
-	c->cap = (size_t)par->dict + (256u << 20);
+	// Window + 128 MiB of lookahead/scratch: within the 1 GB -T1 memory cap
+	// together with the sample ring (a shift copies 64 MiB per 128 MiB).
+	c->cap = (size_t)par->dict + (128u << 20);
 	c->sb = gxz_malloc(c->cap + 64);
 	lz_init(&c->e, par->lc, par->lp, par->pb, 0xE0);
 	c->e.buf = c->sb;
@@ -261,6 +263,16 @@ gc_close(gc_comp *c)
 					(double)ps->cyc_text, (double)ps->cyc_search,
 					100.0 * (double)ps->cyc_search / (double)(ps->cyc_text + 1),
 					(double)ps->cyc_text / (double)(ps->raw_text + 1));
+#ifdef GXZ_PROFILE
+		{
+			extern uint64_t gxz_prof[8];
+			const double tb = (double)(c->ps.raw_text + 1);
+			fprintf(stderr, "bxz-prof text cyc/byte: replens %.0f lit %.0f "
+					"relax-rep %.0f relax-match %.0f emit %.0f\n",
+					gxz_prof[1] / tb, gxz_prof[2] / tb, gxz_prof[3] / tb,
+					gxz_prof[4] / tb, gxz_prof[5] / tb);
+		}
+#endif
 		if (gxz_verbose > 1)
 			fprintf(stderr, "bxz: dna index sampling %.2f s, linking %.2f s; "
 					"lazy: hashed %llu, inherited %llu positions\n",

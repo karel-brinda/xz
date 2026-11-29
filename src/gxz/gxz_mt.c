@@ -350,7 +350,8 @@ task_place(void *ctx, size_t k, int tid)
 	const uint32_t mask = c->ix.s_mask;
 	for (size_t j = 0; j < sm->cnt; ++j) {
 		const uint64_t id = g->id0 + j;
-		c->ix.s_pos[id & mask] = a32 + w->toff[sm->off + j];
+		c->ix.s_rec[id & mask].pos = a32 + w->toff[sm->off + j];
+		c->ix.s_rec[id & mask].key = w->tk[sm->off + j];
 		c->wkeys[id - c->sid0] = gx_dna_slot(&c->ix, w->tk[sm->off + j]);
 	}
 }
@@ -449,13 +450,16 @@ code_records(gm_comp *c, const lz_rec *r)
 	// re-resolved by distance.
 	for (size_t i = 0; i < r->n; i += 2) {
 		const uint32_t dist = r->v[i];
-		const uint32_t len = r->v[i + 1] & 0xFFFF;
-		const uint32_t kind = r->v[i + 1] >> 16;
 		if (dist == 0) {
-			for (uint32_t j = 0; j < len; ++j)
+			// Literal runs use the full 32-bit count (runs can exceed
+			// 65,535 bytes in novel sequence).
+			const uint32_t run = r->v[i + 1];
+			for (uint32_t j = 0; j < run; ++j)
 				lz_literal(e);
 			continue;
 		}
+		const uint32_t len = r->v[i + 1] & 0xFFFF;
+		const uint32_t kind = r->v[i + 1] >> 16;
 		if (kind > 0 && e->reps[kind - 1] + 1 == dist) {
 			lz_rep(e, kind - 1, len);
 			continue;

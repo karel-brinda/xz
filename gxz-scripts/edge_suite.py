@@ -109,6 +109,9 @@ def build_inputs(d):
     files.append(("g6_long_header.fa", g, False))
     # 7. tiny genome
     files.append(("tiny.fa", b">t\nACGT\n", False))
+    # 7b. long novel sequence (literal runs > 65,535 bytes in parallel parsers)
+    g = ">novel\n" + dna(150000) + "\n"
+    files.append(("novel_long.fa", g.encode(), False))
     # 8. completely empty file
     files.append(("empty.fa", b"", False))
     paths = []

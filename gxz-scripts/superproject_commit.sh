@@ -10,11 +10,12 @@ N=$2
 A=stage1-claude-opus-5.5-extra
 SUB=xz-$A
 LOG=logs/$A.md
+P=paper/records/agents/$A.md
 cd "$ROOT" || exit 1
 SHA=$(git -C "$SUB" rev-parse --short=8 HEAD)
 MSG="$A: milestone $N ($SHA)"
 try=0
-until git add "$SUB" "$LOG" && git commit -q -m "$MSG" -- "$SUB" "$LOG"; do
+until git add "$SUB" "$LOG" "$P" && git commit -q -m "$MSG" -- "$SUB" "$LOG" "$P"; do
 	try=$((try + 1))
 	if [ $try -ge 30 ]; then
 		echo "superproject commit failed" >&2
@@ -22,7 +23,7 @@ until git add "$SUB" "$LOG" && git commit -q -m "$MSG" -- "$SUB" "$LOG"; do
 	fi
 	sleep 10
 done
-git log -1 --format='%h %s' -- "$SUB" "$LOG"
+git log -1 --format='%h %s' -- "$SUB" "$LOG" "$P"
 try=0
 until git push -q origin HEAD:main; do
 	try=$((try + 1))

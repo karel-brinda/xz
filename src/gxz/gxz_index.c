@@ -23,15 +23,12 @@ gx_index_init(gx_index *ix, uint32_t samp_bits, uint32_t sample_ring_bits,
 	memset(ix, 0, sizeof(*ix));
 	ix->samp_bits = samp_bits;
 	ix->s_mask = (1u << sample_ring_bits) - 1;
-	ix->s_pos = gxz_malloc(((size_t)1 << sample_ring_bits) * sizeof(uint32_t));
-	ix->s_prev = gxz_malloc(((size_t)1 << sample_ring_bits) * sizeof(uint32_t));
-	ix->s_key = with_keys ? gxz_malloc(((size_t)1 << sample_ring_bits)
-			* sizeof(uint32_t)) : NULL;
+	(void)with_keys;
+	ix->s_rec = gxz_malloc(((size_t)1 << sample_ring_bits) * sizeof(gx_srec));
 	ix->s_head = xcalloc((size_t)1 << sample_head_bits, sizeof(uint32_t));
 	ix->s_hshift = 32 - sample_head_bits;
 	ix->t_mask = (1u << text_ring_bits) - 1;
-	ix->t_pos = gxz_malloc(((size_t)1 << text_ring_bits) * sizeof(uint32_t));
-	ix->t_prev = gxz_malloc(((size_t)1 << text_ring_bits) * sizeof(uint32_t));
+	ix->t_rec = gxz_malloc(((size_t)1 << text_ring_bits) * sizeof(gx_trec));
 	ix->t_head = xcalloc((size_t)1 << text_head_bits, sizeof(uint32_t));
 	ix->t_hbits = text_head_bits;
 }
@@ -39,12 +36,9 @@ gx_index_init(gx_index *ix, uint32_t samp_bits, uint32_t sample_ring_bits,
 void
 gx_index_free(gx_index *ix)
 {
-	free(ix->s_pos);
-	free(ix->s_prev);
-	free(ix->s_key);
+	free(ix->s_rec);
 	free(ix->s_head);
-	free(ix->t_pos);
-	free(ix->t_prev);
+	free(ix->t_rec);
 	free(ix->t_head);
 	free(ix->tmp_k);
 	free(ix->tmp_off);
@@ -406,7 +400,7 @@ gx_dna_link_part(gx_index *ix, uint64_t id0, uint64_t id1, const uint32_t *slots
 		const uint32_t j = sel[i];
 		const uint32_t slot = slots[j];
 		const uint64_t id = id0 + j;
-		ix->s_prev[id & mask] = head[slot];
+		ix->s_rec[id & mask].prev = head[slot];
 		head[slot] = (uint32_t)id + 1;
 	}
 	free(sel);
@@ -477,10 +471,10 @@ gx_dna_add(gx_index *ix, const uint8_t *buf, uint64_t base, uint64_t a,
 				|| km == 0xFFFFFFFFu)
 			continue;
 		uint32_t *h = &head[KSLOT(km, hsh)];
-		ix->s_pos[id & mask] = a32 + toff[j];
-		if (ix->s_key)
-			ix->s_key[id & mask] = km;
-		ix->s_prev[id & mask] = *h;
+		gx_srec *r = &ix->s_rec[id & mask];
+		r->pos = a32 + toff[j];
+		r->key = km;
+		r->prev = *h;
 		*h = (uint32_t)id + 1;
 		++id;
 	}
@@ -511,8 +505,8 @@ gx_text_add(gx_index *ix, const uint8_t *buf, uint64_t base, uint64_t a,
 	uint64_t id = first;
 	for (uint64_t x = a; x < b; ++x, ++s, ++id) {
 		const uint32_t h = (ld32u(s) * 2654435761u) >> (32 - hb);
-		ix->t_pos[id & mask] = (uint32_t)x;
-		ix->t_prev[id & mask] = head[h];
+		ix->t_rec[id & mask].pos = (uint32_t)x;
+		ix->t_rec[id & mask].prev = head[h];
 		head[h] = (uint32_t)id + 1;
 	}
 	ix->t_count = id;
@@ -542,9 +536,9 @@ link_one(gx_index *ix, uint64_t id, uint32_t pos32, uint32_t km)
 {
 	const uint32_t mask = ix->s_mask;
 	uint32_t *h = &ix->s_head[KSLOT(km, ix->s_hshift)];
-	ix->s_pos[id & mask] = pos32;
-	ix->s_key[id & mask] = km;
-	ix->s_prev[id & mask] = *h;
+	ix->s_rec[id & mask].pos = pos32;
+	ix->s_rec[id & mask].key = km;
+	ix->s_rec[id & mask].prev = *h;
 	*h = (uint32_t)id + 1;
 }
 
@@ -593,23 +587,23 @@ find_sample(const gx_index *ix, uint64_t p, uint64_t hint)
 	const uint64_t lo_id = hi_id > (uint64_t)mask ? hi_id - mask : 0;
 	if (hint != UINT64_MAX && hint >= lo_id && hint <= hi_id) {
 		uint64_t id = hint;
-		if (id < hi_id && gx_abs(p, ix->s_pos[id & mask]) >= p) {
+		if (id < hi_id && gx_abs(p, ix->s_rec[id & mask].pos) >= p) {
 			// At or past the target: step back to the first >= p.
 			for (int step = 0; step < 64; ++step) {
-				if (id == lo_id || gx_abs(p, ix->s_pos[(id - 1) & mask]) < p)
+				if (id == lo_id || gx_abs(p, ix->s_rec[(id - 1) & mask].pos) < p)
 					return id;
 				--id;
 			}
 		} else {
 			for (int step = 0; step < 64; ++step, ++id)
-				if (id >= hi_id || gx_abs(p, ix->s_pos[id & mask]) >= p)
+				if (id >= hi_id || gx_abs(p, ix->s_rec[id & mask].pos) >= p)
 					return id;
 		}
 	}
 	uint64_t lo = lo_id, hi = hi_id;
 	while (lo < hi) {
 		const uint64_t mid = lo + (hi - lo) / 2;
-		if (gx_abs(p, ix->s_pos[mid & mask]) < p)
+		if (gx_abs(p, ix->s_rec[mid & mask].pos) < p)
 			lo = mid + 1;
 		else
 			hi = mid;
@@ -648,21 +642,22 @@ gx_lazy_inherit(gx_index *ix, gx_lazy *lz, const uint8_t *buf, uint64_t base,
 	}
 	const uint32_t sched = lz->member & rmask;
 	const uint32_t hsh = ix->s_hshift;
-	uint32_t *spos = ix->s_pos, *skey = ix->s_key, *sprev = ix->s_prev;
+	gx_srec *sr = ix->s_rec;
 	const uint32_t lim32 = (uint32_t)(q1 - d);   // last source start
 	const uint32_t d32 = d;
 	// Source records are scanned in position order; positions are
 	// compared modulo 2^32 relative to the source start.
 	const uint32_t src0 = (uint32_t)(q0 - d);
 	while (sid < id) {
-		const uint32_t sp32 = spos[sid & mask];
+		const uint32_t sp32 = sr[sid & mask].pos;
 		if ((uint32_t)(sp32 - src0) > (uint32_t)(lim32 - src0))
 			break;
-		const uint32_t km = skey[sid & mask];
+		const uint32_t km = sr[sid & mask].key;
 		const uint64_t nid = id++;
-		spos[nid & mask] = sp32 + d32;
-		skey[nid & mask] = km;
-		sprev[nid & mask] = (uint32_t)sid + 1;
+		gx_srec *nr = &sr[nid & mask];
+		nr->pos = sp32 + d32;
+		nr->key = km;
+		nr->prev = (uint32_t)sid + 1;
 		if (((KMIX(km) >> 8) & rmask) == sched)
 			ix->s_head[KSLOT(km, hsh)] = (uint32_t)nid + 1;
 		++sid;

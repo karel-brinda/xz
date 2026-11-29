@@ -3,7 +3,7 @@
 # Prints: tag bytes real_s maxrss_MB extra-verbose-lines
 ROOT=/Users/karel/git/xz-bact
 OUT=$ROOT/benchmarking-files/stage1-claude-opus-5.5-extra/ab
-G=$ROOT/xz-stage1-claude-opus-5.5-extra/build/bxz
+G=$ROOT/xz-stage1-claude-opus-5.5-extra/${BUILD:-build}/bxz
 mkdir -p "$OUT"
 LIST=$1; DIR=$2; TAG=$3; shift 3
 ENVS=""

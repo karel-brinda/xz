@@ -17,6 +17,15 @@
 #endif
 
 #define OPT_MAX 4096
+
+#ifdef GXZ_PROFILE
+uint64_t gxz_prof[8];   // 0 search, 1 replens, 2 litprice, 3 relax-rep, 4 relax-match, 5 emit
+#define PROF_T0() const uint64_t _pt0 = __builtin_readcyclecounter()
+#define PROF_ADD(i) gxz_prof[i] += __builtin_readcyclecounter() - _pt0
+#else
+#define PROF_T0() do { } while (0)
+#define PROF_ADD(i) do { } while (0)
+#endif
 #define LIT_EST 33   // estimated DNA literal price (1/16 bit units)
 
 static uint32_t
@@ -102,6 +111,14 @@ ld64(const uint8_t *p)
 {
 	uint64_t v;
 	memcpy(&v, p, 8);
+	return v;
+}
+
+static inline uint32_t
+ld32(const uint8_t *p)
+{
+	uint32_t v;
+	memcpy(&v, p, 4);
 	return v;
 }
 
@@ -213,14 +230,15 @@ text_search(gx_parse *ps, uint64_t x, uint64_t tid, uint32_t maxlen, tmatch *m)
 	const gx_index *ix = ps->ix;
 	const uint8_t *px = P(ps, x);
 	const uint32_t tmask = ix->t_mask;
-	uint32_t cand = ix->t_prev[tid & tmask];
+	uint32_t cand = ix->t_rec[tid & tmask].prev;
 	uint32_t best = 1, n = 0;
 	const uint32_t dict = ps->par->dict;
 	for (uint32_t depth = ps->par->text_depth; depth && cand; --depth) {
 		const uint32_t id = cand - 1;
 		if ((uint32_t)((uint32_t)ix->t_count - id) > tmask + 1u)
 			break;
-		const uint32_t d = (uint32_t)x - ix->t_pos[id & tmask];
+		const gx_trec *tr = &ix->t_rec[id & tmask];
+		const uint32_t d = (uint32_t)x - tr->pos;
 		if (d == 0 || d > dict || d > x)
 			break;
 		const uint8_t *py = px - d;
@@ -235,7 +253,7 @@ text_search(gx_parse *ps, uint64_t x, uint64_t tid, uint32_t maxlen, tmatch *m)
 					break;
 			}
 		}
-		cand = ix->t_prev[id & tmask];
+		cand = tr->prev;
 	}
 	return n;
 }
@@ -403,6 +421,7 @@ text_parse_dp(gx_parse *ps, uint64_t y, uint64_t tid0)
 			uint32_t rl[4];
 			uint32_t longest = nm ? m[nm - 1].len : 0;
 			int longest_rep = -1;
+			{ PROF_T0();
 			for (uint32_t i = 0; i < 4; ++i) {
 				const uint32_t d = o->reps[i] + 1;
 				rl[i] = (d <= x && maxl >= 2) ? mlen(px, px - d, maxl) : 0;
@@ -413,6 +432,7 @@ text_parse_dp(gx_parse *ps, uint64_t y, uint64_t tid0)
 					}
 				}
 			}
+			PROF_ADD(1); }
 			if (longest >= par->text_nice && k > 0) {
 				// Close the DP at k; the long match is taken next round.
 				forced = true;
@@ -438,8 +458,11 @@ text_parse_dp(gx_parse *ps, uint64_t y, uint64_t tid0)
 			}
 			const uint32_t base_price = o->price;
 			// literal
+			{ PROF_T0();
 			relax(&opt[k + 1], base_price + price_lit_ex(ps, x, st, o->reps[0]),
 					k, K_LIT, 1, 0);
+			PROF_ADD(2); }
+			PROF_T0();
 			// short rep
 			if (o->reps[0] + 1 <= x && px[0] == px[-(int64_t)o->reps[0] - 1])
 				relax(&opt[k + 1], base_price
@@ -472,8 +495,10 @@ text_parse_dp(gx_parse *ps, uint64_t y, uint64_t tid0)
 					relax(&opt[k + rl[i]], rp + lp[rl[i]], k, K_REP,
 							(uint16_t)rl[i], i);
 			}
+			PROF_ADD(3);
 			// matches
 			if (nm) {
+				PROF_T0();
 				const uint32_t mb = base_price + m1 + price0(e->m.is_rep[st]);
 				const uint32_t *lp = e->len_prices[0][pst];
 				uint32_t l = 2;
@@ -499,11 +524,14 @@ text_parse_dp(gx_parse *ps, uint64_t y, uint64_t tid0)
 						l = L + 1;
 					}
 				}
+				PROF_ADD(4);
 			}
 		}
 		if (k == UINT32_MAX)
 			continue;   // long match emitted at s0
+		{ PROF_T0();
 		text_emit_path(ps, forced ? k : n);
+		PROF_ADD(5); }
 	}
 }
 
@@ -589,12 +617,12 @@ dna_anchor_search(gx_parse *ps, dna_cursor *cur, uint64_t x, uint64_t b,
 	const uint32_t ring = smask + 1u;
 	const uint32_t scount = (uint32_t)ix->s_count;
 	uint64_t j = cur->lj;
-	while (j < s1 && gx_abs(x, ix->s_pos[j & smask]) < x)
+	while (j < s1 && gx_abs(x, ix->s_rec[j & smask].pos) < x)
 		++j;
 	const uint64_t lim = x + par->lookahead;
 	int64_t best_score = INT64_MIN;
 	for (; j < s1; ++j) {
-		const uint64_t q = gx_abs(x, ix->s_pos[j & smask]);
+		const uint64_t q = gx_abs(x, ix->s_rec[j & smask].pos);
 		if (q >= lim)
 			break;
 		++ps->n_anchor_lookups;
@@ -602,13 +630,17 @@ dna_anchor_search(gx_parse *ps, dna_cursor *cur, uint64_t x, uint64_t b,
 		uint64_t fcap = b - q;
 		if (fcap > par->fwd_cap)
 			fcap = par->fwd_cap;
-		uint32_t cand = ix->s_prev[j & smask];
+		const uint32_t qkey = ix->s_rec[j & smask].key;
+		uint32_t cand = ix->s_rec[j & smask].prev;
 		for (uint32_t depth = par->anchor_depth; depth && cand; --depth) {
 			const uint32_t id = cand - 1;
 			if ((uint32_t)(scount - id) > ring)
 				break;
-			const uint32_t dist = (uint32_t)q - ix->s_pos[id & smask];
-			cand = ix->s_prev[id & smask];
+			const gx_srec *rr = &ix->s_rec[id & smask];
+			const uint32_t dist = (uint32_t)q - rr->pos;
+			cand = rr->prev;
+			if (rr->key != qkey)
+				continue;   // head-slot collision: no data access
 			if (dist == 0 || dist > q)
 				continue;
 			if (dist > par->dict)
@@ -731,7 +763,7 @@ gx_parse_dna(gx_parse *ps, uint64_t b, uint64_t s0, uint64_t s1, gx_lazy *lz)
 				uint64_t hint = cur.pid;
 				const uint32_t mask = ps->ix->s_mask;
 				while (hint > 0 && (uint32_t)(ps->ix->s_count - (hint - 1)) <= mask
-						&& gx_abs(x, ps->ix->s_pos[(hint - 1) & mask]) >= x - dist)
+						&& gx_abs(x, ps->ix->s_rec[(hint - 1) & mask].pos) >= x - dist)
 					--hint;
 				gx_lazy_inherit(ps->ix, lz, ps->sb, ps->base, x, L, dist, hint);
 			}
@@ -742,6 +774,40 @@ gx_parse_dna(gx_parse *ps, uint64_t b, uint64_t s0, uint64_t s1, gx_lazy *lz)
 			continue;
 		}
 		lz_literal(e);
+		// Literal run (novel sequence): emit literals in a tight loop until
+		// a rep distance shows a 4-byte match or the next unexamined sample
+		// enters the anchor lookahead window.
+		if (!cur.pend && L0s < 2) {
+			uint64_t stop = b;
+			if (cur.lj < (lz ? ps->ix->s_count : s1)) {
+				const uint64_t qn = gx_abs(x, ps->ix->s_rec[cur.lj
+						& ps->ix->s_mask].pos);
+				const uint64_t t = qn > par->lookahead
+						? qn - par->lookahead + 1 : 0;
+				if (t < stop)
+					stop = t;
+			} else if (lz) {
+				stop = e->pos;   // lazy sampling may still add samples
+			}
+			if (stop + 4 > b)
+				stop = b > 4 ? b - 4 : 0;
+			while (e->pos < stop) {
+				const uint64_t y = e->pos;
+				const uint8_t *py = P(ps, y);
+				const uint32_t w = ld32(py);
+				bool hit = false;
+				for (uint32_t i = 0; i < 4; ++i) {
+					const uint32_t d = e->reps[i] + 1;
+					if (d <= y && ld32(py - d) == w) {
+						hit = true;
+						break;
+					}
+				}
+				if (hit)
+					break;
+				lz_literal(e);
+			}
+		}
 	}
 	if (lz)
 		gx_lazy_sample(ps->ix, lz, ps->sb, ps->base, b);

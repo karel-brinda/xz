@@ -13,19 +13,28 @@
 
 #include "gxz.h"
 
+/// Sample record (one cache-line fraction per chain step): position
+/// (absolute mod 2^32), previous sample id + 1 in the same head slot
+/// (0 = none), and the 2-bit 16-mer (filters slot collisions).
+typedef struct {
+	uint32_t pos, prev, key;
+} gx_srec;
+
+/// Text record: position and previous text record id + 1 with same hash.
+typedef struct {
+	uint32_t pos, prev;
+} gx_trec;
+
 typedef struct {
 	// DNA samples
-	uint32_t *s_pos;       // ring: sample position (absolute mod 2^32)
-	uint32_t *s_prev;      // ring: previous sample id + 1 with same key (0 = none)
-	uint32_t *s_key;       // ring: 2-bit 16-mer of the sample
+	gx_srec *s_rec;        // ring of sample records
 	uint32_t s_mask;
 	uint64_t s_count;      // total samples appended
 	uint32_t *s_head;      // key slot -> latest sample id + 1
 	uint32_t s_hshift;
 	uint32_t samp_bits;
 	// text bytes
-	uint32_t *t_pos;
-	uint32_t *t_prev;
+	gx_trec *t_rec;
 	uint32_t t_mask;
 	uint64_t t_count;
 	uint32_t *t_head;

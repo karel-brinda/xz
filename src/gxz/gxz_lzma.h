@@ -108,8 +108,8 @@ typedef struct {
 
 	// Dry-run / recording mode (parallel slice parsers): no LZMA2 output is
 	// kept, symbols are appended to `rec` as (distance, length | kind << 16)
-	// pairs; distance 0 = literal run of `length` bytes; kind 0 = match,
-	// 1 + i = rep i (len 1 = short rep).
+	// pairs; kind 0 = match, 1 + i = rep i (len 1 = short rep); distance 0
+	// = literal run whose second word is the full 32-bit run length.
 	bool dry;
 	struct lz_rec *rec;
 
