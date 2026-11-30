@@ -67,6 +67,7 @@ struct gm_pool {
 	gm_barrier_fn barrier;  // run by the last worker finishing stage s
 	void *ctx;
 	int active;             // workers still running the current job
+	int helpers;            // callers that joined stage 0 of the job
 	unsigned gen;
 	bool quit;
 };
@@ -106,7 +107,8 @@ pool_main(void *arg)
 			pool_work(&p->next[st], fn, ctx, nt, a->tid);
 			pthread_mutex_lock(&p->mu);
 			if (st + 1 < ns) {
-				if (++p->arrived[st] == p->n - 1) {
+				if (++p->arrived[st] == p->n - 1
+						+ (st == 0 ? p->helpers : 0)) {
 					if (p->barrier)
 						p->barrier(ctx, st);
 					p->open[st + 1] = 1;
@@ -159,8 +161,37 @@ pool_launch(gm_pool *p, int nstage, const gm_fn *fn, const size_t *ntask,
 	p->barrier = barrier;
 	p->ctx = ctx;
 	p->active = p->n - 1;
+	p->helpers = 0;
 	++p->gen;
 	pthread_cond_broadcast(&p->cv_start);
+	pthread_mutex_unlock(&p->mu);
+}
+
+/// The caller (tid 0) joins stage 0 of the running asynchronous job if it
+/// still has unclaimed tasks; it then counts towards the stage-0 barrier
+/// (and runs it if it arrives last). Stages 1+ are left to the workers.
+static void
+pool_help(gm_pool *p)
+{
+	pthread_mutex_lock(&p->mu);
+	if (p->active == 0 || p->nstage < 1 || p->open[1]
+			|| p->next[0] >= p->ntask[0]) {
+		pthread_mutex_unlock(&p->mu);
+		return;
+	}
+	++p->helpers;
+	gm_fn fn = p->fn[0];
+	void *ctx = p->ctx;
+	const size_t nt = p->ntask[0];
+	pthread_mutex_unlock(&p->mu);
+	pool_work(&p->next[0], fn, ctx, nt, 0);
+	pthread_mutex_lock(&p->mu);
+	if (p->nstage > 1 && ++p->arrived[0] == p->n - 1 + p->helpers) {
+		if (p->barrier)
+			p->barrier(ctx, 0);
+		p->open[1] = 1;
+		pthread_cond_broadcast(&p->cv_stage);
+	}
 	pthread_mutex_unlock(&p->mu);
 }
 
@@ -314,6 +345,7 @@ typedef struct {
 	// encoder with size estimate) that plans the chunks of a wave; the
 	// next job's workers range-code them; the coder emits them in order.
 	bool parcode;
+	bool help;              // coder thread helps with stage 0 when idle
 	gm_cset cs[2];
 	gm_cset *cs_model;      // set filled by the running model pass
 	gm_cset *pend;          // planned, not yet coded/emitted
@@ -358,6 +390,8 @@ gm_open(gm_comp *c, const gc_params *par, const char *path, int nth)
 	memset(c->wk, 0, (size_t)nth * sizeof(gm_worker));
 	ev = getenv("GXZ_PARCODE");
 	c->parcode = !(ev && *ev && atoi(ev) == 0);
+	ev = getenv("GXZ_HELP");   // coder thread joins stage 0 after coding
+	c->help = !(ev && *ev && atoi(ev) == 0);
 	ev = getenv("GXZ_EST_SHIFT");   // test hook: under-estimate, force splits
 	if (ev && *ev)
 		c->e.est_shift = (uint32_t)atoi(ev);
@@ -1356,8 +1390,11 @@ run_archive(gm_comp *c, gm_input *in, size_t *gi, bool *cut)
 				&& gm_out_bytes(c) >= opt->batch_size)
 			*cut = true;
 		const double tw = gxz_now();
-		if (job)
+		if (job) {
+			if (c->help)
+				pool_help(&c->pool);
 			pool_wait(&c->pool);
+		}
 		c->t_wait += gxz_now() - tw;
 		if (c->pcode) {
 			emit_set(c, c->pcode);
