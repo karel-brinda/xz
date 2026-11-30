@@ -48,6 +48,12 @@ size_t gxz_normalize(uint8_t *dst, const uint8_t *src, size_t n);
 /// Load (raw or gzip) and normalize one genome. Returns 0 on success.
 int gxz_load_genome(const char *path, gxz_buf *g);
 
+/// Ask the kernel to read a file into its cache in the background (no
+/// effect where the platform has no such call, or on error). The archiver
+/// names the next input files this way, so that reading them later does
+/// not wait for the disk; it creates no thread of its own.
+void gxz_advise_file(const char *path);
+
 /// Archive member name: [dir/]basename with a trailing ".gz" stripped.
 /// Returns malloc'd string.
 char *gxz_member_name(const char *path, const char *dir);

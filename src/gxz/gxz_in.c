@@ -149,6 +149,29 @@ normalize_buf(gxz_buf *g, size_t rawlen)
 }
 
 
+void
+gxz_advise_file(const char *path)
+{
+	const int fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return;
+#if defined(F_RDADVISE)
+	// macOS: asynchronous read-ahead of a byte range.
+	struct stat sb;
+	if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_size > 0) {
+		struct radvisory ra;
+		ra.ra_offset = 0;
+		ra.ra_count = sb.st_size > (off_t)(1 << 30) ? 1 << 30
+				: (int)sb.st_size;
+		(void)fcntl(fd, F_RDADVISE, &ra);
+	}
+#elif defined(POSIX_FADV_WILLNEED)
+	(void)posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED);
+#endif
+	close(fd);
+}
+
+
 int
 gxz_load_genome(const char *path, gxz_buf *g)
 {

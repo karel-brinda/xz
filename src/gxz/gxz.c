@@ -221,6 +221,7 @@ dup_cmp(const void *a, const void *b)
 // the N threads; -T1 never creates it.
 ////////////////////////////////////////////////////////////////////////
 
+#define ADVISE_AHEAD 24 // files named to the kernel ahead of the -T1 loader
 #define LOADER_SLOTS 16
 #define LOADER_AHEAD ((size_t)32 << 20) // bytes read ahead per wave
 
@@ -229,6 +230,7 @@ typedef struct {
 	size_t n;
 	size_t loaded; // genomes 0 .. loaded - 1 are ready or failed
 	size_t taken;  // genomes 0 .. taken - 1 have been consumed
+	size_t advised; // genomes 0 .. advised - 1 were named to the kernel
 	gxz_buf buf[LOADER_SLOTS];
 	int status[LOADER_SLOTS];
 } loader_t;
@@ -240,6 +242,9 @@ static size_t
 loader_step(loader_t *L)
 {
 	const size_t k = L->loaded;
+	// The kernel reads the files of the following waves meanwhile.
+	while (L->advised < L->n && L->advised < k + 1 + 2 * LOADER_SLOTS)
+		gxz_advise_file(L->paths[L->advised++]);
 	gxz_buf *b = &L->buf[k % LOADER_SLOTS];
 	L->status[k % LOADER_SLOTS] = gxz_load_genome(L->paths[k], b);
 	L->loaded = k + 1;
@@ -477,6 +482,7 @@ main(int argc, char **argv)
 	}
 	gxz_archive *ar = NULL;
 	FILE *out = NULL;
+	size_t advised = 0;
 	unsigned batch_no = 0;
 	char *batch_dir = NULL;
 	char *batch_path = NULL;
@@ -552,9 +558,16 @@ main(int argc, char **argv)
 				break;
 			}
 			gp = &L->buf[k % LOADER_SLOTS];
-		} else if (gxz_load_genome(inputs.v[k], &g) != 0) {
-			ret = 1;
-			break;
+		} else {
+			// -T1: no read-ahead of our own; name the next files to
+			// the kernel so that their reads do not wait for the
+			// disk.
+			while (advised < inputs.n && advised < k + 1 + ADVISE_AHEAD)
+				gxz_advise_file(inputs.v[advised++]);
+			if (gxz_load_genome(inputs.v[k], &g) != 0) {
+				ret = 1;
+				break;
+			}
 		}
 		char *name = gxz_member_name(inputs.v[k],
 				batching ? batch_dir : opts.dir);
