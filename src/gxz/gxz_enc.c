@@ -3845,10 +3845,13 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 			|| e->sw_probes_coarse < 1
 			|| e->sw_probes_coarse > SW_PROBES_MAX)
 		gxz_die("invalid tuning parameters");
-	e->text_nice = tune(opts, 13, fast ? 16 : 32);
-	// Two chain entries per arena: deeper walks are slower and give
-	// slightly larger output (far candidates displace near ones).
-	e->text_depth = tune(opts, 14, 2);
+	// --fast: matches of 13 or more bytes are taken at full length (the
+	// size has a cliff below 12) and one chain entry per arena is tried;
+	// the other presets parse every match shorter than 32 bytes in full
+	// with two chain entries (deeper walks give larger output: far
+	// candidates displace near ones).
+	e->text_nice = tune(opts, 13, fast ? 13 : 32);
+	e->text_depth = tune(opts, 14, fast ? 1 : 2);
 	if (e->text_nice < 4)
 		e->text_nice = 4;
 	if (e->k < 8 || e->k > 16 || e->s_log > 6 || e->hbits < 16
