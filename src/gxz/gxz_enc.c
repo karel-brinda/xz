@@ -948,7 +948,10 @@ GXZ_INLINE void
 enc_literal(genc *e, lzenc *z, size_t off)
 {
 	const uint32_t ps = (uint32_t)(off + e->base) & e->pb_mask;
-	rc_t *rc = &z->rc;
+	// The coder state is copied to locals for the symbol, so that it
+	// stays in registers between the binary decisions.
+	rc_t lrc = z->rc;
+	rc_t *const rc = &lrc;
 	rc_bit(rc, &z->m.is_match[z->state][ps], 0);
 	prob_t *probs = z->m.literal + lit_ctx(e, off);
 	uint32_t sym = e->buf[off];
@@ -969,6 +972,7 @@ enc_literal(genc *e, lzenc *z, size_t off)
 			offset &= ~(mb ^ sym);
 		} while (sym < (UINT32_C(1) << 16));
 	}
+	z->rc = lrc;
 	z->state = st_lit(z->state);
 }
 
@@ -1076,7 +1080,9 @@ GXZ_INLINE void
 enc_match(genc *e, lzenc *z, size_t off, uint32_t dist, uint32_t len)
 {
 	const uint32_t ps = (uint32_t)(off + e->base) & e->pb_mask;
-	rc_t *rc = &z->rc;
+	// Coder state in locals (registers) for the whole symbol.
+	rc_t lrc = z->rc;
+	rc_t *const rc = &lrc;
 	const uint32_t st = z->state;
 	rc_bit(rc, &z->m.is_match[st][ps], 1);
 
@@ -1086,11 +1092,13 @@ enc_match(genc *e, lzenc *z, size_t off, uint32_t dist, uint32_t len)
 		rc_bit(rc, &z->m.is_rep0_long[st][ps], len != 1);
 		if (len == 1) {
 			z->state = ST_SHORTREP(st);
+			z->rc = lrc;
 			return;
 		}
 		enc_len(rc, &z->m.rep_len, ps, len);
 		z->state = ST_LONGREP(st);
 		++z->st->reps;
+		z->rc = lrc;
 		return;
 	}
 
@@ -1139,6 +1147,7 @@ enc_match(genc *e, lzenc *z, size_t off, uint32_t dist, uint32_t len)
 		z->reps[0] = dist;
 		z->state = ST_MATCH(st);
 		++z->st->matches;
+		z->rc = lrc;
 		return;
 	}
 
@@ -1146,6 +1155,7 @@ enc_match(genc *e, lzenc *z, size_t off, uint32_t dist, uint32_t len)
 	enc_len(rc, &z->m.rep_len, ps, len);
 	z->state = ST_LONGREP(st);
 	++z->st->reps;
+	z->rc = lrc;
 }
 
 
@@ -1303,6 +1313,8 @@ enc_lit_run(genc *e, lzenc *z, size_t off, size_t n)
 }
 
 
+#define REP_BATCH 8 // maximum-length rep0 matches coded per group
+
 /// Encode a match of arbitrary length (>= 2), splitting into LZMA
 /// matches of at most 273 bytes and across LZMA2 chunk boundaries.
 static void
@@ -1321,6 +1333,35 @@ enc_match_run(genc *e, lzenc *z, size_t off, uint32_t dist, size_t len)
 			chunk_end(e, z, off);
 			chunk_begin(e, z, off);
 			room = LZMA2_UMAX;
+		}
+		if (z->state == 11 && dist == z->reps[0]
+				&& len >= REP_BATCH * MATCH_MAX + 2
+				&& room >= REP_BATCH * MATCH_MAX) {
+			// Inside a long copy: maximum-length matches at the
+			// current distance, one after another. All fourteen
+			// binary decisions of each are known in advance, so
+			// a group is coded with the coder state in registers
+			// and without selects. (A group adds at most 11 bytes
+			// per symbol, within the slack that chunk_room left.)
+			rc_t rc = z->rc;
+			lzma_model *const m = &z->m;
+			for (unsigned i = 0; i < REP_BATCH; ++i) {
+				const uint32_t ps = (uint32_t)(off + e->base)
+						& e->pb_mask;
+				rc_bit(&rc, &m->is_match[11][ps], 1);
+				rc_bit(&rc, &m->is_rep[11], 1);
+				rc_bit(&rc, &m->is_rep0[11], 0);
+				rc_bit(&rc, &m->is_rep0_long[11][ps], 1);
+				rc_bit(&rc, &m->rep_len.choice, 1);
+				rc_bit(&rc, &m->rep_len.choice2, 1);
+				for (uint32_t t = 1; t < 256; t = 2 * t + 1)
+					rc_bit(&rc, &m->rep_len.high[t], 1);
+				off += MATCH_MAX;
+			}
+			z->rc = rc;
+			z->st->reps += REP_BATCH;
+			len -= REP_BATCH * MATCH_MAX;
+			continue;
 		}
 		size_t l = len < MATCH_MAX ? len : MATCH_MAX;
 		if (l > room)
@@ -2222,6 +2263,7 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec)
 	for (unsigned i = 0; i < 16; ++i)
 		hq[i].pos = SIZE_MAX;
 	unsigned it = 0;
+	bool cold = true; // a literal run begins: the pipeline is empty
 
 	const size_t need_tail = k > 9 ? k : 9;
 	if (z - a < need_tail + 1) {
@@ -2361,6 +2403,7 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec)
 			// sparse probing of a long novel run.
 			if (p - anchor_at < e->accel_keep)
 				misses = misses_kept;
+			cold = true;
 			continue;
 		}
 
@@ -2387,6 +2430,24 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec)
 		// ones that will be probed.
 		const size_t pstep = misses < e->accel_after ? 1
 				: misses < 8 * e->accel_after ? 3 : 5;
+		if (cold) {
+			// Entering a literal run: request the buckets of the
+			// first 16 probe positions now. Without this the probes
+			// between the positions covered by the preceding check
+			// and those reached by the pipeline below wait for
+			// memory one by one (most of them when the run starts
+			// with a sparse step).
+			cold = false;
+			for (unsigned i = 0; i < 16; ++i) {
+				const size_t x = p + i * pstep;
+				if (x > last)
+					break;
+				const uint64_t h = kmer_hash64(D + x, k);
+				hq[(it + i) & 15].pos = x;
+				hq[(it + i) & 15].h = h;
+				prefetch_r(&e->head[HASH_BUCKET(h, e->hbits)]);
+			}
+		}
 		const uint64_t h0 = hq[it & 15].pos == p ? hq[it & 15].h
 				: kmer_hash64(D + p, k);
 		if (p + 16 * pstep <= last) {
