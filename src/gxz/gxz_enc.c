@@ -2138,20 +2138,25 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec)
 
 		// The probe of a later position will miss the cache on the
 		// hash table: request its bucket now.
-		// Two-stage software pipeline: bucket of position p + 24,
-		// then (bucket now cached) the candidate bytes and chain
-		// slot of position p + 12.
-		if (p + 24 <= last) {
-			prefetch_r(&e->head[kmer_hash(D + p + 24, k, e->hbits)]);
+		// Two-stage software pipeline: bucket of the probe 16 steps
+		// ahead, then (bucket now cached) the candidate bytes and
+		// chain slot of the probe 8 steps ahead. The distances follow
+		// the current probe step, so the prefetched positions are the
+		// ones that will be probed.
+		const size_t pstep = misses < e->accel_after ? 1
+				: misses < 8 * e->accel_after ? 3 : 5;
+		if (p + 16 * pstep <= last) {
+			const size_t p2 = p + 16 * pstep;
+			const size_t p1 = p + 8 * pstep;
+			prefetch_r(&e->head[kmer_hash(D + p2, k, e->hbits)]);
 			const uint32_t tm = (UINT32_C(1) << e->s_log) - 1;
-			const uint64_t h12 = kmer_hash64(D + p + 12, k);
-			const uint32_t ct = e->head[HASH_BUCKET(h12, e->hbits)];
+			const uint64_t h1 = kmer_hash64(D + p1, k);
+			const uint32_t ct = e->head[HASH_BUCKET(h1, e->hbits)];
 			const uint32_t c = ct & ~tm;
-			const uint32_t dd = (uint32_t)(p + 12)
-					+ (uint32_t)e->base - c;
-			if (dd - 1 < GXZ_DICT_SIZE && dd <= p + 12) {
-				if ((ct & tm) == HASH_TAG(h12, tm))
-					prefetch_r(D + p + 12 - dd);
+			const uint32_t dd = (uint32_t)p1 + (uint32_t)e->base - c;
+			if (dd - 1 < GXZ_DICT_SIZE && dd <= p1) {
+				if ((ct & tm) == HASH_TAG(h1, tm))
+					prefetch_r(D + p1 - dd);
 				prefetch_r(&e->chain[(c >> e->s_log)
 					& ((UINT32_C(1) << e->ring_bits) - 1)]);
 			}
@@ -2202,9 +2207,10 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec)
 			// matter: probe every 3rd, then every 5th position (a
 			// probe step coprime to the sampling step still finds
 			// every sufficiently long match).
+			// (the step in force for this probe, so that the next
+			// position is one that was prefetched)
 			++misses;
-			p += misses < e->accel_after ? 1
-					: misses < 8 * e->accel_after ? 3 : 5;
+			p += pstep;
 			continue;
 		}
 		misses = 0;
@@ -3546,7 +3552,9 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	if (e->sw_probes < 1 || e->sw_probes > 64)
 		gxz_die("invalid tuning parameters");
 	e->text_nice = tune(opts, 13, fast ? 16 : 32);
-	e->text_depth = tune(opts, 14, 8);
+	// Two chain entries per arena: deeper walks are slower and give
+	// slightly larger output (far candidates displace near ones).
+	e->text_depth = tune(opts, 14, 2);
 	if (e->text_nice < 4)
 		e->text_nice = 4;
 	if (e->k < 8 || e->k > 16 || e->s_log > 6 || e->hbits < 16
