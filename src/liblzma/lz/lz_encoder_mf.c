@@ -741,4 +741,72 @@ lzma_mf_bt4_skip(lzma_mf *mf, uint32_t amount)
 
 	} while (--amount != 0);
 }
+
+// Adjacent DNA bases offer few distinct 4-byte prefixes. Index longer
+// prefixes directly as well. Hash collisions only select candidates;
+// lzma_memcmplen verifies every emitted byte.
+static inline uint32_t *
+bxz_seed_slot(lzma_mf *mf, const uint8_t *cur)
+{
+	const uint64_t a = read64le(cur) * UINT64_C(0x9E3779B185EBCA87);
+	const uint64_t b = read32le(cur + 8) * UINT64_C(0xC2B2AE3D27D4EB4F);
+	const uint64_t mix = (a ^ b) * UINT64_C(0x165667B19E3779F9);
+	return mf->hash + mf->hash_count - BXZ_SEED_COUNT + (mix >> 42);
+}
+
+extern uint32_t
+lzma_mf_bxz_find(lzma_mf *mf, lzma_match *matches)
+{
+	const uint32_t available = mf_avail(mf);
+	if (available < 12 || (mf->action == LZMA_SYNC_FLUSH
+			&& available < mf->nice_len))
+		return lzma_mf_bt4_find(mf, matches);
+
+	const uint32_t pos = mf->read_pos + mf->offset;
+	const uint8_t *cur = mf_ptr(mf);
+	uint32_t *slot = bxz_seed_slot(mf, cur);
+	const uint32_t delta = pos - *slot;
+	*slot = pos;
+
+	const uint32_t limit = my_min(available, mf->nice_len);
+	uint32_t seed_len = 0;
+	if (delta > 0 && delta < mf->cyclic_size
+			&& read32le(cur) == read32le(cur - delta)) {
+		seed_len = lzma_memcmplen(cur, cur - delta, 4, limit);
+		// A nice-length match ends the stock optimal parser's search.
+		if (seed_len == limit) {
+			matches[0].len = seed_len;
+			matches[0].dist = delta - 1;
+			move_pos(mf);
+			return 1;
+		}
+	}
+
+	uint32_t count = lzma_mf_bt4_find(mf, matches);
+	if (seed_len > (count ? matches[count - 1].len : 1)) {
+		matches[count].len = seed_len;
+		matches[count++].dist = delta - 1;
+	}
+	return count;
+}
+
+extern void
+lzma_mf_bxz_skip(lzma_mf *mf, uint32_t amount)
+{
+	do {
+		const uint32_t available = mf_avail(mf);
+		if (available < 12 || (mf->action == LZMA_SYNC_FLUSH
+				&& available < mf->nice_len)) {
+			lzma_mf_bt4_skip(mf, 1);
+			continue;
+		}
+
+		const uint32_t pos = mf->read_pos + mf->offset;
+		*bxz_seed_slot(mf, mf_ptr(mf)) = pos;
+		if ((pos & 63) == 0)
+			lzma_mf_bt4_skip(mf, 1);
+		else
+			move_pos(mf);
+	} while (--amount);
+}
 #endif

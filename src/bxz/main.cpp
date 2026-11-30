@@ -221,7 +221,7 @@ class Archive {
         if (pad) encode(zeros.data(), pad);
     }
 public:
-    Archive(const string &path, bool /*fast*/) : dest(path) {
+    Archive(const string &path, bool fast) : dest(path) {
         if (path == "-") file = stdout;
         else {
             temporary = path + ".XXXXXX";
@@ -230,7 +230,11 @@ public:
             file = fdopen(fd, "wb");
             if (!file) { close(fd); unlink(temporary.c_str()); throw runtime_error("cannot open archive output"); }
         }
-        if (lzma_easy_encoder(&stream, 9, LZMA_CHECK_CRC64) != LZMA_OK) {
+        lzma_options_lzma options{};
+        const bool invalid_preset = lzma_lzma_preset(&options, 9);
+        if (fast) options.mf = LZMA_MF_BXZ;
+        lzma_filter filters[] = {{LZMA_FILTER_LZMA2, &options}, {LZMA_VLI_UNKNOWN, nullptr}};
+        if (invalid_preset || lzma_stream_encoder(&stream, filters, LZMA_CHECK_CRC64) != LZMA_OK) {
             if (file != stdout) { std::fclose(file); unlink(temporary.c_str()); }
             throw runtime_error("cannot initialize LZMA2 encoder");
         }

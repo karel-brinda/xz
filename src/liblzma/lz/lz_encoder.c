@@ -280,6 +280,10 @@ lz_encoder_prepare(lzma_mf *mf, const lzma_allocator *allocator,
 		break;
 #endif
 #ifdef HAVE_MF_BT4
+	case LZMA_MF_BXZ:
+		mf->find = &lzma_mf_bxz_find;
+		mf->skip = &lzma_mf_bxz_skip;
+		break;
 	case LZMA_MF_BT4:
 		mf->find = &lzma_mf_bt4_find;
 		mf->skip = &lzma_mf_bt4_skip;
@@ -340,6 +344,8 @@ lz_encoder_prepare(lzma_mf *mf, const lzma_allocator *allocator,
 	const uint32_t old_hash_count = mf->hash_count;
 	const uint32_t old_sons_count = mf->sons_count;
 	mf->hash_count = hs;
+	if (lz_options->match_finder == LZMA_MF_BXZ)
+		mf->hash_count += BXZ_SEED_COUNT;
 	mf->sons_count = mf->cyclic_size;
 	if (is_bt)
 		mf->sons_count *= 2;
@@ -623,6 +629,7 @@ lzma_mf_is_supported(lzma_match_finder mf)
 		return true;
 #endif
 #ifdef HAVE_MF_BT4
+	case LZMA_MF_BXZ:
 	case LZMA_MF_BT4:
 		return true;
 #endif

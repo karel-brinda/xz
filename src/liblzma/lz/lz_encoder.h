@@ -346,6 +346,10 @@ extern void lzma_mf_bt2_skip(lzma_mf *dict, uint32_t amount);
 extern uint32_t lzma_mf_bt3_find(lzma_mf *dict, lzma_match *matches);
 extern void lzma_mf_bt3_skip(lzma_mf *dict, uint32_t amount);
 
+#define BXZ_SEED_COUNT (UINT32_C(1) << 22)
+extern uint32_t lzma_mf_bxz_find(lzma_mf *mf, lzma_match *matches);
+extern void lzma_mf_bxz_skip(lzma_mf *mf, uint32_t amount);
+
 extern uint32_t lzma_mf_bt4_find(lzma_mf *dict, lzma_match *matches);
 extern void lzma_mf_bt4_skip(lzma_mf *dict, uint32_t amount);
 

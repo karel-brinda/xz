@@ -92,6 +92,7 @@ coverage
 
 /CMakeCache.txt
 /CMakeFiles
+/build/
 /CTestTestfile.cmake
 /cmake_install.cmake
 /DartConfiguration.tcl
