@@ -10,9 +10,10 @@ benchmarking-files/baseline/timings.tsv. Every timing is a single run
 (n=1): the most recent run of the experiment, or the most recent one
 started before the datetime in BXZ_CUTOFF ("YYYY-MM-DD HH:MM") when that
 environment variable is set; reference rows use the first run on record.
-Sizes are read from the archives. A size delta marked with
-a double dagger is relative to the Zenodo .tar.xz of the collection
-because no shared xz-baseline archive exists for it.
+Sizes are read from the archives. Where the shared xz-baseline archive is
+missing on this host, its size measured on another host is used (archive
+bytes are deterministic; marked with a section sign); a missing baseline
+timing gives "n/a" speed-ups.
 """
 
 import csv
@@ -27,6 +28,18 @@ DATASETS = {
     "ecoli": (749, 3899073536, "escherichia_coli__23"),
     "kpneumo": (1621, 9228195786, "klebsiella_pneumoniae__04"),
     "dustbin": (1000, 3803461950, "dustbin__01"),
+}
+
+
+# make_ustar.py | xz-baseline -9 -T1 archive bytes (identical on every host).
+BASE_SIZE = {
+    "mpneumo": 965988,
+    "spneumo": 24222620,
+    "mtb": 55706512,
+    "salmonella": 59150132,
+    "ecoli": 50110396,
+    "kpneumo": 84764332,
+    "dustbin": 289071628,
 }
 
 
@@ -81,7 +94,7 @@ def main():
         if os.path.exists(barch):
             bsize, mark = os.path.getsize(barch), ""
         else:
-            bsize, mark = os.path.getsize(f"benchmarking-files/{zen}.tar.xz"), "‡"
+            bsize, mark = BASE_SIZE[ds], "§"
         bc = ref.get(f"xz.9.t1.{ds}.c")
         bd = ref.get(f"xz.9.t1.{ds}.d")
         btime = float(bc["real_s"]) if bc else None
@@ -90,10 +103,10 @@ def main():
         print("| Tool / mode | `ratio` | MB | kB/genome | Δ size | `ctime` (s) | `load1` "
               "| sec/genome | genomes/s | Speedup | MB/s | `dtime` (s) | `cmem` (MB) | `dmem` (MB) |")
         print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
-        print(fmt_row("`xz-baseline -9 -T1`" + ("" if not mark else " (size: Zenodo archive‡)"),
+        print(fmt_row("`xz-baseline -9 -T1`" + ("" if not mark else " (size§)"),
                       bsize, raw, ngen, bsize, "", bc, bd, btime))
         for mode in ("fast", "small", "default"):
-            for thr in (1, 4, 8):
+            for thr in (1, 2, 4, 5, 8):
                 c = mine.get(f"bxz.{mode}.t{thr}.{ds}.c")
                 if not c:
                     continue
