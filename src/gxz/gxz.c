@@ -8,7 +8,6 @@
 #include "gxz.h"
 
 #include <errno.h>
-#include <pthread.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -222,45 +221,44 @@ dup_cmp(const void *a, const void *b)
 // the N threads; -T1 never creates it.
 ////////////////////////////////////////////////////////////////////////
 
-#define LOADER_SLOTS 8
+#define LOADER_SLOTS 16
+#define LOADER_AHEAD ((size_t)32 << 20) // bytes read ahead per wave
 
 typedef struct {
-	pthread_t thread;
-	pthread_mutex_t mu;
-	pthread_cond_t cv;
 	char **paths;
 	size_t n;
 	size_t loaded; // genomes 0 .. loaded - 1 are ready or failed
 	size_t taken;  // genomes 0 .. taken - 1 have been consumed
-	bool stop;
 	gxz_buf buf[LOADER_SLOTS];
 	int status[LOADER_SLOTS];
 } loader_t;
 
 
-static void *
-loader_main(void *vp)
+/// Load the next genome into its slot. The caller checked that a slot
+/// is free.
+static size_t
+loader_step(loader_t *L)
+{
+	const size_t k = L->loaded;
+	gxz_buf *b = &L->buf[k % LOADER_SLOTS];
+	L->status[k % LOADER_SLOTS] = gxz_load_genome(L->paths[k], b);
+	L->loaded = k + 1;
+	return L->status[k % LOADER_SLOTS] == 0 ? b->len : 0;
+}
+
+
+/// Side job of the engine's pool: while a wave is parsed and range
+/// coded, one thread reads and normalizes the genomes of the next wave.
+/// It only runs while the main loop is inside a call into the archive,
+/// so the two never touch the loader at the same time.
+static void
+loader_side(void *vp)
 {
 	loader_t *L = vp;
-	for (size_t k = 0; k < L->n; ++k) {
-		pthread_mutex_lock(&L->mu);
-		while (!L->stop && k - L->taken >= LOADER_SLOTS)
-			pthread_cond_wait(&L->cv, &L->mu);
-		const bool stop = L->stop;
-		pthread_mutex_unlock(&L->mu);
-		if (stop)
-			break;
-		const int st = gxz_load_genome(L->paths[k],
-				&L->buf[k % LOADER_SLOTS]);
-		pthread_mutex_lock(&L->mu);
-		L->status[k % LOADER_SLOTS] = st;
-		L->loaded = k + 1;
-		pthread_cond_broadcast(&L->cv);
-		pthread_mutex_unlock(&L->mu);
-		if (st != 0)
-			break;
-	}
-	return NULL;
+	size_t bytes = 0;
+	while (L->loaded < L->n && L->loaded - L->taken < LOADER_SLOTS
+			&& bytes < LOADER_AHEAD)
+		bytes += loader_step(L);
 }
 
 
@@ -462,8 +460,11 @@ main(int argc, char **argv)
 	gxz_buf g = { NULL, 0, 0 };
 
 	// Thread budget: with four or more threads one of them reads ahead.
-	const bool use_loader = opts.threads >= 4 && inputs.n > 1;
-	opts.pool_threads = use_loader ? opts.threads - 1 : opts.threads;
+	// Thread budget: all N threads belong to the engine's pool; with two
+	// or more of them, reading ahead is a job of that pool (one of the
+	// jobs of every wave), not a thread of its own.
+	const bool use_loader = opts.threads >= 2 && inputs.n > 1;
+	opts.pool_threads = opts.threads;
 	loader_t *L = NULL;
 	if (use_loader) {
 		L = calloc(1, sizeof(*L));
@@ -471,10 +472,8 @@ main(int argc, char **argv)
 			gxz_die("out of memory");
 		L->paths = inputs.v;
 		L->n = inputs.n;
-		pthread_mutex_init(&L->mu, NULL);
-		pthread_cond_init(&L->cv, NULL);
-		if (pthread_create(&L->thread, NULL, &loader_main, L) != 0)
-			gxz_die("cannot create thread");
+		opts.side_job = &loader_side;
+		opts.side_ctx = L;
 	}
 	gxz_archive *ar = NULL;
 	FILE *out = NULL;
@@ -543,12 +542,12 @@ main(int argc, char **argv)
 
 		const gxz_buf *gp = &g;
 		if (L != NULL) {
-			pthread_mutex_lock(&L->mu);
+			// Slots below k are free; genome k is loaded here if
+			// the pool has not read that far ahead.
+			L->taken = k;
 			while (L->loaded <= k)
-				pthread_cond_wait(&L->cv, &L->mu);
-			const int st = L->status[k % LOADER_SLOTS];
-			pthread_mutex_unlock(&L->mu);
-			if (st != 0) {
+				loader_step(L);
+			if (L->status[k % LOADER_SLOTS] != 0) {
 				ret = 1;
 				break;
 			}
@@ -562,24 +561,11 @@ main(int argc, char **argv)
 		if (ar->add(ar, name, gp->buf, gp->len) != 0)
 			gxz_die("write error");
 		free(name);
-		if (L != NULL) {
-			pthread_mutex_lock(&L->mu);
-			L->taken = k + 1;
-			pthread_cond_broadcast(&L->cv);
-			pthread_mutex_unlock(&L->mu);
-		}
 	}
 
 	if (L != NULL) {
-		pthread_mutex_lock(&L->mu);
-		L->stop = true;
-		pthread_cond_broadcast(&L->cv);
-		pthread_mutex_unlock(&L->mu);
-		pthread_join(L->thread, NULL);
 		for (int i = 0; i < LOADER_SLOTS; ++i)
 			free(L->buf[i].buf);
-		pthread_mutex_destroy(&L->mu);
-		pthread_cond_destroy(&L->cv);
 		free(L);
 	}
 

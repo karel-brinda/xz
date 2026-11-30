@@ -764,6 +764,10 @@ typedef struct {
 	uint64_t lag_end;    // stream position where it ends
 	bool lag_par;        // it is range coded per slice (state resets)
 	size_t enc_jobs;     // range coding jobs at the head of a job list
+	size_t wave_nsl;     // parse jobs that follow them
+	void (*side_job)(void *ctx); // extra job of every wave (read-ahead)
+	void *side_ctx;
+	size_t wave_members; // tar members begun since the last wave
 	uint64_t parsed;     // stream position parsed so far (>= done)
 
 	// Main LZMA encoder
@@ -3428,7 +3432,9 @@ wave_job(void *arg, size_t job, unsigned tid)
 {
 	(void)tid;
 	genc *e = arg;
-	if (job >= e->enc_jobs) {
+	if (job >= e->enc_jobs + e->wave_nsl) {
+		e->side_job(e->side_ctx);
+	} else if (job >= e->enc_jobs) {
 		parse_slice(e, &e->slices[job - e->enc_jobs]);
 	} else if (e->lag_par) {
 		encode_one(e, &e->lag_slices[job]);
@@ -3489,6 +3495,7 @@ lag_drain(genc *e)
 	if (e->lag_par)
 		chunk_end(e, z, e->lag_w0);
 	e->enc_jobs = e->lag_par ? e->lag_nsl : 1;
+	e->wave_nsl = 0;
 	pool_run(e->pool, &wave_job, e, e->enc_jobs);
 	return lag_finish(e, out_before);
 }
@@ -3548,8 +3555,17 @@ run_wave(genc *e)
 	// Coarse step of this wave: slices of one wave see each other only
 	// through the coarse grid, so waves of several slices keep the
 	// denser one (at most every 16th position).
-	e->wave_c_log = nsl > 1 && e->c_log > e->c_log_mt ? e->c_log_mt
-			: e->c_log;
+	// Several slices: at most the multi-slice step; and the dense step
+	// (16) when the wave holds more than two tar members per slice
+	// (small genomes: the nearest relatives of most genomes are then in
+	// the same wave and visible through this grid only).
+	e->wave_c_log = e->c_log;
+	if (nsl > 1 && e->c_log > e->c_log_mt)
+		e->wave_c_log = e->wave_members > 2 * nsl && e->c_log_mt > 4
+				? 4 : e->c_log_mt;
+	if (e->wave_c_log < e->s_log)
+		e->wave_c_log = e->s_log;
+	e->wave_members = 0;
 	e->incr = nsl == 1 && e->incr_ok;
 	e->wave_sw_probes = nsl > 1 ? e->sw_probes_coarse_mt
 			: e->sw_probes_coarse;
@@ -3592,7 +3608,9 @@ run_wave(genc *e)
 		e->enc_jobs = e->lag_nsl == 0 ? 0 : e->lag_par ? e->lag_nsl : 1;
 		if (e->lag_nsl != 0 && e->lag_par)
 			chunk_end(e, z, e->lag_w0);
-		pool_run(e->pool, &wave_job, e, e->enc_jobs + nsl);
+		e->wave_nsl = nsl;
+		pool_run(e->pool, &wave_job, e, e->enc_jobs + nsl
+				+ (e->side_job != NULL ? 1 : 0));
 		if (e->lag_nsl != 0)
 			lag_ret = lag_finish(e, out_before);
 	} else {
@@ -3744,6 +3762,7 @@ genc_add(gxz_archive *a, const char *name, const uint8_t *data, size_t len)
 	genc *e = (genc *)a;
 	const double t0 = now_sec();
 
+	++e->wave_members;
 	uint8_t *hdr = xmalloc(2048 + 2 * strlen(name));
 	const size_t hlen = gxz_tar_header(hdr, name, len);
 	int ret = feed(e, SEG_TEXT, hdr, hlen);
@@ -3959,6 +3978,8 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->base_iface.finish = &genc_finish;
 	e->out = out;
 	e->verbose = opts->verbose;
+	e->side_job = opts->side_job;
+	e->side_ctx = opts->side_ctx;
 
 	// Presets: --small = uniform fine sampling and exhaustive probing;
 	// default = adaptive index density; --fast = sparser sampling, fewer
@@ -3975,7 +3996,10 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->c_log = tune(opts, 18, small ? 2 : fast ? 6 : 4);
 	if (e->c_log < e->s_log)
 		e->c_log = e->s_log;
-	e->c_log_mt = tune(opts, 28, 4);
+	// Waves of several slices: coarse grid at most every 32nd position
+	// (--fast; every 16th for the other presets and for waves of small
+	// genomes, see run_wave).
+	e->c_log_mt = tune(opts, 28, fast ? 5 : 4);
 	if (e->c_log_mt < e->s_log)
 		e->c_log_mt = e->s_log;
 	e->wave_c_log = e->c_log;

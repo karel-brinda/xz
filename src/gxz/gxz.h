@@ -81,6 +81,11 @@ typedef struct {
 	const char *dir;      // archive directory prefix or NULL
 	uint64_t batch_bytes; // 0 = disabled
 	int verbose;
+	// Optional work for a pool thread while a wave is being processed
+	// (the CLI reads the next genomes with it). It runs inside calls
+	// into the archive, never at the same time as the caller's own code.
+	void (*side_job)(void *ctx);
+	void *side_ctx;
 	// Tuning overrides (0 / negative = preset default); see gxz_enc.c.
 	int tune[32];
 } gxz_opts;
