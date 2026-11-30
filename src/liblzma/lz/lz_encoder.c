@@ -344,11 +344,15 @@ lz_encoder_prepare(lzma_mf *mf, const lzma_allocator *allocator,
 	const uint32_t old_hash_count = mf->hash_count;
 	const uint32_t old_sons_count = mf->sons_count;
 	mf->hash_count = hs;
-	if (lz_options->match_finder == LZMA_MF_BXZ)
-		mf->hash_count += BXZ_SEED_COUNT;
 	mf->sons_count = mf->cyclic_size;
 	if (is_bt)
 		mf->sons_count *= 2;
+	if (lz_options->match_finder == LZMA_MF_BXZ) {
+		mf->hash_count = BXZ_SHORT_COUNT + BXZ_MID_COUNT
+				+ BXZ_BUCKET_COUNT * BXZ_WAYS + BXZ_SEED_COUNT;
+		// Keep the common allocator contract. bxz has no tree links.
+		mf->sons_count = 1;
+	}
 
 	// Deallocate the old hash array if it exists and has different size
 	// than what is needed now.
@@ -447,6 +451,8 @@ lz_encoder_init(lzma_mf *mf, const lzma_allocator *allocator,
 	}
 
 	mf->cyclic_pos = 0;
+	if (mf->sons_count == 1)
+		mf->son[0] = 0;
 
 	// Handle preset dictionary.
 	if (lz_options->preset_dict != NULL

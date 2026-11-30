@@ -346,6 +346,11 @@ extern void lzma_mf_bt2_skip(lzma_mf *dict, uint32_t amount);
 extern uint32_t lzma_mf_bt3_find(lzma_mf *dict, lzma_match *matches);
 extern void lzma_mf_bt3_skip(lzma_mf *dict, uint32_t amount);
 
+// All entries below hold window positions and share the normalizer.
+#define BXZ_SHORT_COUNT (UINT32_C(1) << 12)
+#define BXZ_MID_COUNT (UINT32_C(1) << 15)
+#define BXZ_BUCKET_COUNT (UINT32_C(1) << 17)
+#define BXZ_WAYS 4
 #define BXZ_SEED_COUNT (UINT32_C(1) << 22)
 extern uint32_t lzma_mf_bxz_find(lzma_mf *mf, lzma_match *matches);
 extern void lzma_mf_bxz_skip(lzma_mf *mf, uint32_t amount);

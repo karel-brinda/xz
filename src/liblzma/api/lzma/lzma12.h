@@ -129,7 +129,7 @@ typedef enum {
 		 *  - dict_size <= 32 MiB: dict_size * 11.5
 		 *  - dict_size > 32 MiB: dict_size * 10.5
 		 */
-	/** bxz encoder extension: sparse BT4 plus a direct 12-byte seed table. */
+	/** bxz encoder extension: multi-length seed index for byte-stream matches. */
 	LZMA_MF_BXZ     = 0x34
 } lzma_match_finder;
 
