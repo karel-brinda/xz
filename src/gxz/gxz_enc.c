@@ -3102,7 +3102,7 @@ run_wave(genc *e)
 		return 0;
 
 	double t0 = now_sec();
-	e->crc = lzma_crc64(e->buf + w0, total, e->crc);
+	e->crc = gxz_crc64(e->buf + w0, total, e->crc);
 	e->usize += total;
 	double t1 = now_sec();
 	e->st.t_crc += t1 - t0;

@@ -109,6 +109,10 @@ struct gxz_archive {
 gxz_archive *gxz_stock_open(FILE *out, const gxz_opts *opts);
 gxz_archive *gxz_genome_open(FILE *out, const gxz_opts *opts);
 
+/// CRC64 of the .xz integrity check (same contract as lzma_crc64);
+/// carry-less multiplication on arm64 with PMULL, liblzma otherwise.
+uint64_t gxz_crc64(const uint8_t *buf, size_t size, uint64_t crc);
+
 void gxz_die(const char *fmt, ...)
 #if defined(__GNUC__) || defined(__clang__)
 	__attribute__((format(printf, 1, 2), noreturn))
