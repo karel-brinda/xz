@@ -77,10 +77,128 @@ gxz_xzw_lzma2(gxz_xzw *w, const uint8_t *p, size_t n)
 	w->comp_bytes += n;
 }
 
+// ---------------------------------------------------------------------------
+// CRC-64/XZ. liblzma folds with CLMUL on x86-64 but uses slice-by-4 tables
+// on arm64 (~1 GB/s on the M1, a quarter of `-T1` time on clonal data).
+// On AArch64 with PMULL (crypto extension) the bulk of the buffer is folded
+// 4 x 128 bits at a time with the constants and the Barrett reduction of
+// liblzma's crc_x86_clmul.h (see crc_clmul_consts_gen.c); the reduced CRC of
+// the 16-byte-multiple prefix then continues over the < 16-byte tail with
+// lzma_crc64().
+// ---------------------------------------------------------------------------
+
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_AES) \
+		|| defined(__ARM_FEATURE_CRYPTO))
+#include <arm_neon.h>
+#define GXZ_CRC64_PMULL 1
+
+static inline uint64x2_t
+clmul_ll(uint64x2_t a, uint64x2_t b)   // a.lo * b.lo (x86 imm 0x00)
+{
+	return vreinterpretq_u64_p128(vmull_p64(
+			(poly64_t)vgetq_lane_u64(a, 0),
+			(poly64_t)vgetq_lane_u64(b, 0)));
+}
+
+static inline uint64x2_t
+clmul_lh(uint64x2_t a, uint64x2_t b)   // a.lo * b.hi (x86 imm 0x10)
+{
+	return vreinterpretq_u64_p128(vmull_p64(
+			(poly64_t)vgetq_lane_u64(a, 0),
+			(poly64_t)vgetq_lane_u64(b, 1)));
+}
+
+static inline uint64x2_t
+clmul_hh(uint64x2_t a, uint64x2_t b)   // a.hi * b.hi (x86 imm 0x11)
+{
+	return vreinterpretq_u64_p128(vmull_high_p64(
+			vreinterpretq_p64_u64(a), vreinterpretq_p64_u64(b)));
+}
+
+static inline uint64x2_t
+fold_xor(uint64x2_t v, uint64x2_t k, const uint8_t *p)
+{
+	return veorq_u64(veorq_u64(clmul_ll(v, k), clmul_hh(v, k)),
+			vreinterpretq_u64_u8(vld1q_u8(p)));
+}
+
+static inline uint64x2_t
+fold(uint64x2_t v, uint64x2_t k)
+{
+	return veorq_u64(clmul_ll(v, k), clmul_hh(v, k));
+}
+
+/// CRC-64/XZ of p[0..n) continuing from crc (liblzma convention); n >= 16.
+static uint64_t
+crc64_pmull(const uint8_t *p, size_t n, uint64_t crc)
+{
+	// {lo, hi} as in _mm_set_epi64x(hi, lo) of crc_x86_clmul.h.
+	const uint64x2_t fold512 = vcombine_u64(
+			vcreate_u64(UINT64_C(0x6ae3efbb9dd441f3)),
+			vcreate_u64(UINT64_C(0x081f6054a7842df4)));
+	const uint64x2_t fold128 = vcombine_u64(
+			vcreate_u64(UINT64_C(0xe05dd497ca393ae4)),
+			vcreate_u64(UINT64_C(0xdabe95afc7875f40)));
+	const uint64x2_t mu_p = vcombine_u64(
+			vcreate_u64(UINT64_C(0x92d8af2baf0e1e84)),
+			vcreate_u64(UINT64_C(0x9c3e466c172963d5)));
+	const uint64x2_t zero = vdupq_n_u64(0);
+	const size_t tail = n & 15;
+	n -= tail;
+	uint64x2_t v0 = vcombine_u64(vcreate_u64(~crc), vcreate_u64(0));
+	v0 = veorq_u64(v0, vreinterpretq_u64_u8(vld1q_u8(p)));
+	p += 16;
+	n -= 16;
+	if (n >= 48) {
+		uint64x2_t v1 = vreinterpretq_u64_u8(vld1q_u8(p));
+		uint64x2_t v2 = vreinterpretq_u64_u8(vld1q_u8(p + 16));
+		uint64x2_t v3 = vreinterpretq_u64_u8(vld1q_u8(p + 32));
+		p += 48;
+		n -= 48;
+		while (n >= 64) {
+			v0 = fold_xor(v0, fold512, p);
+			v1 = fold_xor(v1, fold512, p + 16);
+			v2 = fold_xor(v2, fold512, p + 32);
+			v3 = fold_xor(v3, fold512, p + 48);
+			p += 64;
+			n -= 64;
+		}
+		v0 = veorq_u64(v1, fold(v0, fold128));
+		v0 = veorq_u64(v2, fold(v0, fold128));
+		v0 = veorq_u64(v3, fold(v0, fold128));
+	}
+	while (n >= 16) {
+		v0 = fold_xor(v0, fold128, p);
+		p += 16;
+		n -= 16;
+	}
+	// 128 -> 64 bits, then Barrett reduction (p is 65 bits: the second
+	// product's missing bit is added by the 64-bit left shift of v1).
+	uint64x2_t v1 = vextq_u64(v0, zero, 1);           // srli 8 bytes
+	v0 = veorq_u64(clmul_lh(v0, fold128), v1);
+	v1 = clmul_lh(v0, mu_p);
+	const uint64x2_t v2 = vextq_u64(zero, v1, 1);     // slli 8 bytes
+	v1 = clmul_ll(v1, mu_p);
+	v0 = veorq_u64(veorq_u64(v0, v2), v1);
+	crc = ~vgetq_lane_u64(v0, 1);
+	return tail ? lzma_crc64(p, tail, crc) : crc;
+}
+#endif
+
+static uint64_t
+crc64_update(const uint8_t *p, size_t n, uint64_t crc)
+{
+#ifdef GXZ_CRC64_PMULL
+	if (n >= 64)
+		return crc64_pmull(p, n, crc);
+#endif
+	return lzma_crc64(p, n, crc);
+}
+
 void
 gxz_xzw_data(gxz_xzw *w, const uint8_t *p, size_t n)
 {
-	w->crc = lzma_crc64(p, n, w->crc);
+	w->crc = crc64_update(p, n, w->crc);
 	w->unc_bytes += n;
 }
 
@@ -145,7 +263,33 @@ gxz_xzw_data_crc(gxz_xzw *w, uint64_t crc, uint64_t n)
 uint64_t
 gxz_crc64(const uint8_t *p, size_t n)
 {
-	return lzma_crc64(p, n, 0);
+	return crc64_update(p, n, 0);
+}
+
+int
+gxz_crc64_selftest(void)
+{
+	// PMULL path vs. liblzma on all lengths 0..1100 at 16 alignments and
+	// chained calls (nonzero incoming CRC).
+	enum { N = 1100 + 16 };
+	uint8_t *b = gxz_malloc(N);
+	uint32_t s = 12345;
+	for (size_t i = 0; i < N; ++i) {
+		s = s * 1103515245u + 12345u;
+		b[i] = (uint8_t)(s >> 16);
+	}
+	int bad = 0;
+	for (size_t al = 0; al < 16; ++al)
+		for (size_t n = 0; n + al < N; ++n) {
+			const uint64_t c0 = lzma_crc64(b + al, n, 0);
+			if (crc64_update(b + al, n, 0) != c0)
+				++bad;
+			const uint64_t c1 = lzma_crc64(b + al, n, c0 ^ 0x5a5a);
+			if (crc64_update(b + al, n, c0 ^ 0x5a5a) != c1)
+				++bad;
+		}
+	free(b);
+	return bad;
 }
 
 void

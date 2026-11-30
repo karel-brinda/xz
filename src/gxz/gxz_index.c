@@ -235,6 +235,35 @@ sample_avx2(const uint8_t *s, size_t n, uint32_t sb, uint32_t *toff,
 #include <arm_neon.h>
 #define GXZ_NEON_SIMD 1
 
+// Left-pack tables: for a 4-bit lane mask m, LP_IDX[m] gathers the 32-bit
+// lanes whose bit is set to the front (0x80 = zero byte); LP_CNT[m] = popcount.
+static const uint8_t LP_IDX[16][16] = {
+	{ 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80 },
+	{ 0x00, 0x01, 0x02, 0x03, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80 },
+	{ 0x04, 0x05, 0x06, 0x07, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80 },
+	{ 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80 },
+	{ 0x08, 0x09, 0x0a, 0x0b, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80 },
+	{ 0x00, 0x01, 0x02, 0x03, 0x08, 0x09, 0x0a, 0x0b, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80 },
+	{ 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80 },
+	{ 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x80, 0x80, 0x80, 0x80 },
+	{ 0x0c, 0x0d, 0x0e, 0x0f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80 },
+	{ 0x00, 0x01, 0x02, 0x03, 0x0c, 0x0d, 0x0e, 0x0f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80 },
+	{ 0x04, 0x05, 0x06, 0x07, 0x0c, 0x0d, 0x0e, 0x0f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80 },
+	{ 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0c, 0x0d, 0x0e, 0x0f, 0x80, 0x80, 0x80, 0x80 },
+	{ 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80 },
+	{ 0x00, 0x01, 0x02, 0x03, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x80, 0x80, 0x80, 0x80 },
+	{ 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x80, 0x80, 0x80, 0x80 },
+	{ 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f },
+};
+static const uint8_t LP_CNT[16] = { 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4 };
+
+// 16 positions per iteration: 2-bit codes -> 4-mer bytes -> 16-mers (TBL on
+// Q, Q+4, Q+8, Q+12) -> multiplicative mix -> 4-lane sample masks. Sampled
+// (offset, 16-mer) pairs are written branch-free by left-packing each 4-lane
+// group (table-driven TBL + full-width store, count += popcount): with ~1
+// sample per 16 positions, per-sample branches mispredicted on most
+// iterations and cost 3/4 of the kernel time on the M1 (1.0 -> 0.41 ns/B).
+// Output arrays need 4 elements of slack beyond the sample count.
 static size_t
 sample_neon(const uint8_t *s, size_t n, uint32_t sb, uint32_t *toff,
 		uint32_t *tk, size_t *qend)
@@ -243,11 +272,16 @@ sample_neon(const uint8_t *s, size_t n, uint32_t sb, uint32_t *toff,
 	const uint8x16_t m3 = vdupq_n_u8(3);
 	static const uint8_t shufb[16] = { 12, 8, 4, 0, 13, 9, 5, 1,
 			14, 10, 6, 2, 15, 11, 7, 3 };
+	static const uint32_t bitsv[4] = { 1, 2, 4, 8 };
+	static const uint32_t iotav[4] = { 0, 1, 2, 3 };
 	const uint8x16_t shuf = vld1q_u8(shufb);
 	const uint8x16_t zero = vdupq_n_u8(0);
 	const uint32x4_t mul = vdupq_n_u32(0x9E3779B1u);
-	const int32x4_t nsh = vdupq_n_s32(-(int32_t)(32 - sb));
-	uint32_t kb[16];
+	// (h >> (32 - sb)) == 0  <=>  h <= 2^(32 - sb) - 1 (all for sb = 0)
+	const uint32x4_t thr = vdupq_n_u32(sb ? ((uint32_t)1 << (32 - sb)) - 1
+			: UINT32_MAX);
+	const uint32x4_t bits = vld1q_u32(bitsv);
+	const uint32x4_t iota = vld1q_u32(iotav);
 	for (; q + 32 <= n; q += 16) {
 		const uint8x16_t v0 = vld1q_u8(s + q);
 		const uint8x16_t v1 = vld1q_u8(s + q + 16);
@@ -259,41 +293,22 @@ sample_neon(const uint8_t *s, size_t n, uint32_t sb, uint32_t *toff,
 		const uint8x16_t qb = vorrq_u8(vorrq_u8(vshlq_n_u8(c1, 6),
 				vshlq_n_u8(vextq_u8(c1, zero, 1), 4)),
 				vorrq_u8(vshlq_n_u8(vextq_u8(c1, zero, 2), 2), vextq_u8(c1, zero, 3)));
-		const uint32x4_t k0 = vreinterpretq_u32_u8(vqtbl1q_u8(qa, shuf));
-		const uint32x4_t k1 = vreinterpretq_u32_u8(vqtbl1q_u8(vextq_u8(qa, qb, 4), shuf));
-		const uint32x4_t k2 = vreinterpretq_u32_u8(vqtbl1q_u8(vextq_u8(qa, qb, 8), shuf));
-		const uint32x4_t k3 = vreinterpretq_u32_u8(vqtbl1q_u8(vextq_u8(qa, qb, 12), shuf));
-		vst1q_u32(kb, k0);
-		vst1q_u32(kb + 4, k1);
-		vst1q_u32(kb + 8, k2);
-		vst1q_u32(kb + 12, k3);
-		if (sb == 0) {
-			for (uint32_t p = 0; p < 16; ++p) {
-				toff[ns] = (uint32_t)(q + p);
-				tk[ns] = kb[p];
-				++ns;
-			}
-			continue;
+		uint8x16_t kk[4];
+		kk[0] = vqtbl1q_u8(qa, shuf);
+		kk[1] = vqtbl1q_u8(vextq_u8(qa, qb, 4), shuf);
+		kk[2] = vqtbl1q_u8(vextq_u8(qa, qb, 8), shuf);
+		kk[3] = vqtbl1q_u8(vextq_u8(qa, qb, 12), shuf);
+		const uint32x4_t vq = vaddq_u32(vdupq_n_u32((uint32_t)q), iota);
+		for (uint32_t g = 0; g < 4; ++g) {
+			const uint32x4_t t = vcleq_u32(vmulq_u32(
+					vreinterpretq_u32_u8(kk[g]), mul), thr);
+			const uint32_t m4 = vaddvq_u32(vandq_u32(t, bits));
+			const uint8x16_t idx = vld1q_u8(LP_IDX[m4]);
+			vst1q_u8((uint8_t *)(tk + ns), vqtbl1q_u8(kk[g], idx));
+			vst1q_u8((uint8_t *)(toff + ns), vqtbl1q_u8(vreinterpretq_u8_u32(
+					vaddq_u32(vq, vdupq_n_u32(4 * g))), idx));
+			ns += LP_CNT[m4];
 		}
-		const uint32x4_t z = vdupq_n_u32(0);
-		const uint32x4_t t0 = vceqq_u32(vshlq_u32(vmulq_u32(k0, mul), nsh), z);
-		const uint32x4_t t1 = vceqq_u32(vshlq_u32(vmulq_u32(k1, mul), nsh), z);
-		const uint32x4_t t2 = vceqq_u32(vshlq_u32(vmulq_u32(k2, mul), nsh), z);
-		const uint32x4_t t3 = vceqq_u32(vshlq_u32(vmulq_u32(k3, mul), nsh), z);
-		// Narrow the 16 lane masks to bytes and test quickly.
-		const uint16x8_t n01 = vcombine_u16(vmovn_u32(t0), vmovn_u32(t1));
-		const uint16x8_t n23 = vcombine_u16(vmovn_u32(t2), vmovn_u32(t3));
-		const uint8x16_t nb = vcombine_u8(vmovn_u16(n01), vmovn_u16(n23));
-		if (vmaxvq_u8(nb) == 0)
-			continue;
-		uint8_t mb[16];
-		vst1q_u8(mb, nb);
-		for (uint32_t p = 0; p < 16; ++p)
-			if (mb[p]) {
-				toff[ns] = (uint32_t)(q + p);
-				tk[ns] = kb[p];
-				++ns;
-			}
 	}
 	*qend = q;
 	return ns;

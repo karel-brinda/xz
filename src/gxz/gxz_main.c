@@ -3,6 +3,7 @@
 
 #include "gxz.h"
 #include "gxz_enc.h"
+#include "gxz_xz.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -156,6 +157,12 @@ main(int argc, char **argv)
 	const char *output = NULL;
 	const char *dir = NULL;
 	bool opts_done = false;
+
+	if (getenv("GXZ_SELFTEST_CRC")) {
+		const int bad = gxz_crc64_selftest();
+		fprintf(stderr, "bxz: CRC64 self-test: %d mismatches\n", bad);
+		return bad != 0;
+	}
 
 	for (int i = 1; i < argc; ++i) {
 		char *a = argv[i];

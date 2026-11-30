@@ -62,13 +62,87 @@ rc_bit(lz_enc *e, prob_t *p, uint32_t bit)
 	// data-dependent branch here mispredicts about twice per base.
 	const uint32_t m = 0u - bit;                     // all ones if bit
 	e->low += bound & m;
-	e->range = (bound & ~m) | ((e->range - bound) & m);
+	// range - (range >> 11) * p == (range >> 11) * (2048 - p) + (range & 0x7FF):
+	// one multiply-add on the serial range dependency, with multiplier
+	// and addend selected off it (identical arithmetic).
+	const uint32_t r = e->range;
+	const uint32_t mul = (pv & ~m) | ((RC_PROB_ONE - pv) & m);
+	e->range = (r >> RC_PROB_BITS) * mul + (r & ((1u << RC_PROB_BITS) - 1) & m);
 	const uint32_t p0 = pv + ((RC_PROB_ONE - pv) >> RC_MOVE);
 	const uint32_t p1 = pv - (pv >> RC_MOVE);
 	*p = (prob_t)((p0 & ~m) | (p1 & m));
 	if (e->range < RC_TOP) {
 		e->range <<= 8;
 		rc_shift_low(e);
+	}
+}
+
+// Range coder with its state in a local (register-promoted) copy: in hot
+// loops the struct fields otherwise stay in memory, because the byte stores
+// of rc_shift_low() may alias them, putting store-to-load forwarding on the
+// serial range dependency of every bit.
+typedef struct {
+	uint64_t low;
+	uint32_t range;
+	uint8_t cache;
+	uint64_t cache_size;
+	uint8_t *cbuf;
+	size_t cpos;
+} rc_loc;
+
+static inline void
+rcl_load(rc_loc *r, const lz_enc *e)
+{
+	r->low = e->low;
+	r->range = e->range;
+	r->cache = e->cache;
+	r->cache_size = e->cache_size;
+	r->cbuf = e->cbuf;
+	r->cpos = e->cpos;
+}
+
+static inline void
+rcl_store(const rc_loc *r, lz_enc *e)
+{
+	e->low = r->low;
+	e->range = r->range;
+	e->cache = r->cache;
+	e->cache_size = r->cache_size;
+	e->cpos = r->cpos;
+}
+
+static inline void
+rcl_shift_low(rc_loc *r)
+{
+	if ((uint32_t)r->low < 0xFF000000u || (uint32_t)(r->low >> 32) != 0) {
+		const uint8_t carry = (uint8_t)(r->low >> 32);
+		uint8_t temp = r->cache;
+		do {
+			r->cbuf[r->cpos++] = (uint8_t)(temp + carry);
+			temp = 0xFF;
+		} while (--r->cache_size != 0);
+		r->cache = (uint8_t)(r->low >> 24);
+	}
+	++r->cache_size;
+	r->low = (r->low & 0x00FFFFFFu) << 8;
+}
+
+static inline void
+rcl_bit(rc_loc *r, prob_t *p, uint32_t bit)
+{
+	const uint32_t pv = *p;
+	const uint32_t m = 0u - bit;
+	const uint32_t rng = r->range;
+	const uint32_t r11 = rng >> RC_PROB_BITS;
+	r->low += (r11 * pv) & m;
+	const uint32_t mul = (pv & ~m) | ((RC_PROB_ONE - pv) & m);
+	r->range = r11 * mul + (rng & ((1u << RC_PROB_BITS) - 1) & m);
+	const uint32_t p0 = pv + ((RC_PROB_ONE - pv) >> RC_MOVE);
+	const uint32_t p1 = pv - (pv >> RC_MOVE);
+	*p = (prob_t)((p0 & ~m) | (p1 & m));
+	if (r->range < RC_TOP) {
+		r->range <<= 8;
+		rcl_shift_low(r);
 	}
 }
 
@@ -333,21 +407,24 @@ lz_literals(lz_enc *e, uint64_t n)
 		uint64_t pos = e->pos;
 		uint32_t state = e->state;
 		uint32_t prev = pos ? buf[pos - 1 - base] : 0;
+		rc_loc r;
+		rcl_load(&r, e);
 		while (k-- > 0) {
-			rc_bit(e, &e->m.is_match[state][(uint32_t)pos & psm], 0);
+			rcl_bit(&r, &e->m.is_match[state][(uint32_t)pos & psm], 0);
 			const uint32_t ctx = (((uint32_t)pos & lpm) << lc) + (prev >> (8 - lc));
 			prob_t *probs = e->m.literal + 0x300 * ctx;
 			const uint32_t sym = buf[pos - base];
 			uint32_t m = 1;
 			for (int b = 7; b >= 0; --b) {
 				const uint32_t bit = (sym >> b) & 1;
-				rc_bit(e, &probs[m], bit);
+				rcl_bit(&r, &probs[m], bit);
 				m = (m << 1) | bit;
 			}
 			state = state < 4 ? 0 : state - 3;
 			prev = sym;
 			++pos;
 		}
+		rcl_store(&r, e);
 		e->state = state;
 		e->pos = pos;
 	}

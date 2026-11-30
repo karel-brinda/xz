@@ -59,13 +59,17 @@ gc_params_default(gc_params *p, int preset)
 	p->text_depth = 16;
 	p->text_nice = 64;
 	p->text_dp = 1;
+	p->run_probe = 1;
 	if (preset == 2 || preset == 0) {   // fast; the default mode aliases it
 		// 1/16 sampling halves the per-sample index work (linking,
 		// ring traffic); the deeper candidate walk (cheap with the early
 		// exit in dna_anchor_search) recovers and exceeds the ratio of
 		// 1/8 sampling at depth 4 on clonal collections.
 		p->samp_bits = 4;
-		p->head_bits = 22;
+		// 2^23 head slots (32 MiB): fewer slot collisions on the anchor
+		// chain walk; -11% time on full dustbin_01 on the M1 vs. 2^22,
+		// clonal collections unchanged (milestone 13).
+		p->head_bits = 23;
 		p->anchor_depth = 16;
 		p->lookahead = 128;
 		p->fwd_cap = 1024;
@@ -97,6 +101,7 @@ gc_params_default(gc_params *p, int preset)
 	p->text_depth = env_u32("GXZ_TDEPTH", p->text_depth);
 	p->text_nice = env_u32("GXZ_TNICE", p->text_nice);
 	p->text_dp = env_u32("GXZ_TDP", p->text_dp);
+	p->run_probe = env_u32("GXZ_PROBE", p->run_probe);
 	p->text_lcap = env_u32("GXZ_TLCAP", p->text_lcap);
 	p->text_skip = env_u32("GXZ_TSKIP", p->text_skip);
 	if (p->text_depth > 256)
@@ -435,9 +440,15 @@ text_parse_dp(gx_parse *ps, uint64_t y, uint64_t tid0)
 					}
 				}
 				if (!skip) {
-					const uint64_t c0 = __builtin_readcyclecounter();
-					nm = text_search(ps, x, tid0 + (x - x0), maxl, m);
-					ps->cyc_search += __builtin_readcyclecounter() - c0;
+					// The counter read (mrs CNTVCT on arm64) costs as
+					// much as a short search: only when timing.
+					if (ps->timing) {
+						const uint64_t c0 = __builtin_readcyclecounter();
+						nm = text_search(ps, x, tid0 + (x - x0), maxl, m);
+						ps->cyc_search += __builtin_readcyclecounter() - c0;
+					} else {
+						nm = text_search(ps, x, tid0 + (x - x0), maxl, m);
+					}
 				}
 			}
 			const uint32_t st = o->state;
@@ -739,6 +750,7 @@ typedef struct {
 	uint64_t pl;          // length from pm
 	uint64_t pid;         // sample record id of the candidate (source hint)
 	uint64_t pq;          // anchor sample position
+	uint64_t pf;          // last sample id whose chain head was prefetched
 } dna_cursor;
 
 /// Look for anchors at samples in [x, x + lookahead) not examined yet;
@@ -759,6 +771,18 @@ dna_anchor_search(gx_parse *ps, dna_cursor *cur, uint64_t x, uint64_t b,
 	while (j < s1 && gx_abs(x, ix->s_rec[j & smask].pos) < x)
 		++j;
 	const uint64_t lim = x + par->lookahead;
+	// The first chain record of each sample in the window is a random
+	// (mostly DRAM) access: issue them together.
+	if (j > cur->pf) {
+		for (uint64_t k = j; k < s1; ++k) {
+			const gx_srec *sr = &ix->s_rec[k & smask];
+			if (gx_abs(x, sr->pos) >= lim)
+				break;
+			if (sr->prev)
+				__builtin_prefetch(&ix->s_rec[(sr->prev - 1) & smask]);
+			cur->pf = k;
+		}
+	}
 	int64_t best_score = INT64_MIN;
 	for (; j < s1; ++j) {
 		const uint64_t q = gx_abs(x, ix->s_rec[j & smask].pos);
@@ -779,13 +803,16 @@ dna_anchor_search(gx_parse *ps, dna_cursor *cur, uint64_t x, uint64_t b,
 				break;
 			const gx_srec *rr = &ix->s_rec[id & smask];
 			const uint32_t dist = (uint32_t)q - rr->pos;
+			// Chains run backwards in position: everything from here on
+			// is out of the window (checked before the key, so that
+			// stale collision entries are not walked).
+			if (dist > par->dict)
+				break;
 			cand = rr->prev;
 			if (rr->key != qkey)
 				continue;   // head-slot collision: no data access
 			if (dist == 0 || dist > q)
 				continue;
-			if (dist > par->dict)
-				break;
 			const uint8_t *pr = pq - dist;
 			const uint32_t fw = mlen(pq, pr, (uint32_t)fcap);
 			if (fw < 16)
@@ -816,6 +843,34 @@ dna_anchor_search(gx_parse *ps, dna_cursor *cur, uint64_t x, uint64_t b,
 		}
 	}
 	cur->lj = j;
+}
+
+/// True if sample j (k-mer at q) has no candidate that the anchor search
+/// would examine (no earlier occurrence of its 16-mer within the window and
+/// the first anchor_depth chain entries).
+static inline bool
+dna_probe_none(const gx_parse *ps, uint64_t j, uint64_t q, uint64_t slim)
+{
+	const gx_index *ix = ps->ix;
+	const uint32_t smask = ix->s_mask;
+	const uint32_t ring = smask + 1u;
+	const uint32_t scount = (uint32_t)slim;
+	const uint32_t dict = ps->par->dict;
+	const uint32_t qkey = ix->s_rec[j & smask].key;
+	uint32_t cand = ix->s_rec[j & smask].prev;
+	for (uint32_t depth = ps->par->anchor_depth; depth && cand; --depth) {
+		const uint32_t id = cand - 1;
+		if ((uint32_t)(scount - id) > ring)
+			break;
+		const gx_srec *rr = &ix->s_rec[id & smask];
+		const uint32_t dist = (uint32_t)q - rr->pos;
+		if (dist > dict)
+			break;
+		if (rr->key == qkey && dist != 0 && dist <= q)
+			return false;
+		cand = rr->prev;
+	}
+	return true;
 }
 
 void
@@ -939,20 +994,50 @@ gx_parse_dna(gx_parse *ps, uint64_t b, uint64_t s0, uint64_t s1, gx_lazy *lz)
 			// Find the run first (reps are fixed during a literal run),
 			// then code it in one batch.
 			uint64_t y = e->pos;
-			while (y < stop) {
-				const uint8_t *py = P(ps, y);
-				const uint32_t w = ld32(py);
+			const uint64_t slim = ps->s_lim ? ps->s_lim : ps->ix->s_count;
+			const uint64_t jlim = s1 < slim ? s1 : slim;
+			for (;;) {
 				bool hit = false;
-				for (uint32_t i = 0; i < 4; ++i) {
-					const uint32_t d = e->reps[i] + 1;
-					if (d <= y && ld32(py - d) == w) {
-						hit = true;
-						break;
+				while (y < stop) {
+					const uint8_t *py = P(ps, y);
+					const uint32_t w = ld32(py);
+					for (uint32_t i = 0; i < 4; ++i) {
+						const uint32_t d = e->reps[i] + 1;
+						if (d <= y && ld32(py - d) == w) {
+							hit = true;
+							break;
+						}
 					}
+					if (hit)
+						break;
+					++y;
 				}
-				if (hit)
+				// The next sample enters the lookahead window: if it has no
+				// candidate at all (the common case in novel sequence),
+				// mark it examined and extend the run instead of returning
+				// to the main loop.
+				if (hit || lz || !par->run_probe || cur.lj >= jlim)
 					break;
-				++y;
+				const uint64_t qn = gx_abs(y, ps->ix->s_rec[cur.lj
+						& ps->ix->s_mask].pos);
+				if (qn < y || qn + 16 > b
+						|| !dna_probe_none(ps, cur.lj, qn, slim))
+					break;
+				++cur.lj;
+				++ps->n_anchor_lookups;
+				stop = b;
+				if (cur.lj < jlim) {
+					const uint64_t q2 = gx_abs(y, ps->ix->s_rec[cur.lj
+							& ps->ix->s_mask].pos);
+					const uint64_t t = q2 > par->lookahead
+							? q2 - par->lookahead + 1 : 0;
+					if (t < stop)
+						stop = t;
+				}
+				if (stop + 4 > b)
+					stop = b > 4 ? b - 4 : 0;
+				if (stop <= y)
+					break;
 			}
 			lz_literals(e, y - e->pos);
 		}

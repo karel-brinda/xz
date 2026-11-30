@@ -266,9 +266,10 @@ gc_close(gc_comp *c)
 #ifdef GXZ_PROFILE
 		{
 			extern uint64_t gxz_prof[8];
-			const double tb = (double)(c->ps.raw_text + 1);
-			fprintf(stderr, "bxz-prof text cyc/byte: replens %.0f lit %.0f "
-					"relax-rep %.0f relax-match %.0f emit %.0f\n",
+			// Shares of the text time (counter units differ by host).
+			const double tb = (double)(c->ps.cyc_text + 1) / 100.0;
+			fprintf(stderr, "bxz-prof text %%: replens %.1f lit %.1f "
+					"relax-rep %.1f relax-match %.1f emit %.1f\n",
 					gxz_prof[1] / tb, gxz_prof[2] / tb, gxz_prof[3] / tb,
 					gxz_prof[4] / tb, gxz_prof[5] / tb);
 		}
