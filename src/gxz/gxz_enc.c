@@ -1731,6 +1731,7 @@ tok_match(slice_t *sl, size_t n, uint32_t dist)
 
 
 #define DIAG_TMP 96
+#define SW_PROBES_MAX 64 // probe positions of one re-probe check
 
 // Static cost model of the parser, in 1/8 bit.
 #define C_LIT 18   // literal base
@@ -1903,7 +1904,40 @@ typedef struct {
 	uint32_t d;
 	size_t ms;  // match start (after exact backward extension)
 	size_t len; // exact match length from ms
+	bool full;  // the forward comparison reached its bound
 } cand_t;
+
+
+/// Distances already evaluated during one re-probe check, each with the
+/// end of the exact run that was compared: a later probe position inside
+/// that run would yield the same match start at no lower cost.
+#define SEEN_MAX 8
+
+typedef struct {
+	uint32_t d[SEEN_MAX];
+	size_t end[SEEN_MAX];
+	unsigned n;
+} seen_t;
+
+
+GXZ_INLINE bool
+seen_has(const seen_t *s, uint32_t d, size_t pp)
+{
+	const unsigned n = s->n < SEEN_MAX ? s->n : SEEN_MAX;
+	for (unsigned i = 0; i < n; ++i)
+		if (s->d[i] == d && pp < s->end[i])
+			return true;
+	return false;
+}
+
+
+GXZ_INLINE void
+seen_add(seen_t *s, uint32_t d, size_t end)
+{
+	s->d[s->n % SEEN_MAX] = d;
+	s->end[s->n % SEEN_MAX] = end;
+	++s->n;
+}
 
 
 GXZ_INLINE unsigned
@@ -1927,7 +1961,8 @@ rec_use(uint32_t *rec, uint32_t d)
 /// Evaluate distance d as a candidate at probe position pp, where the
 /// first 8 bytes are known to match. lo bounds the backward extension,
 /// q is the origin of the cost comparison (bytes [q, ms) are literals).
-GXZ_INLINE void
+/// Returns the end of the exact run compared.
+GXZ_INLINE size_t
 cand_eval(const uint8_t *D, size_t lo, size_t q, size_t pp, size_t z,
 		uint32_t d, int32_t entry, size_t horizon, cand_t *best)
 {
@@ -1953,7 +1988,9 @@ cand_eval(const uint8_t *D, size_t lo, size_t q, size_t pp, size_t z,
 		best->d = d;
 		best->ms = ms;
 		best->len = b + f;
+		best->full = f == 8 + fmax;
 	}
+	return pp + f;
 }
 
 
@@ -1968,11 +2005,14 @@ cand_finish(const uint8_t *D, size_t z, cand_t *c)
 
 
 /// Collect and evaluate all candidates at probe position pp: the recent
-/// distances (except skip_d) and the hash chain entries.
+/// distances (except skip_d) and, unless rec_only, the hash chain entries
+/// of the bucket of h64 (the hash of the k-mer at pp). seen is NULL or
+/// the distances evaluated so far in a re-probe check.
 GXZ_INLINE void
 probe(const genc *e, const uint8_t *D, size_t lo, size_t q, size_t pp,
 		size_t z, const uint32_t *rec, uint32_t skip_d, cand_t *best,
-		uint64_t *lookups, uint64_t *ncands)
+		uint64_t *lookups, uint64_t *ncands, uint64_t h64,
+		seen_t *seen, bool rec_only)
 {
 	const uint64_t w = ld64(D + pp);
 	const size_t horizon = e->horizon;
@@ -1981,17 +2021,23 @@ probe(const genc *e, const uint8_t *D, size_t lo, size_t q, size_t pp,
 		const uint32_t d = rec[i];
 		if (d == 0 || d == skip_d || d > pp)
 			continue;
-		if (ld64(D + pp - d) == w)
-			cand_eval(D, lo, q, pp, z, d, i == 0 ? C_REP0 : C_REPN,
-					horizon, best);
+		if (ld64(D + pp - d) == w) {
+			if (seen != NULL && seen_has(seen, d, pp))
+				continue;
+			const size_t end = cand_eval(D, lo, q, pp, z, d,
+					i == 0 ? C_REP0 : C_REPN, horizon, best);
+			if (seen != NULL)
+				seen_add(seen, d, end);
+		}
 	}
+	if (rec_only)
+		return;
 
 	++*lookups;
 	const uint32_t ring_mask = (UINT32_C(1) << e->ring_bits) - 1;
 	const uint32_t p32 = (uint32_t)pp + (uint32_t)e->base;
 	const uint32_t maxd = pp < GXZ_DICT_SIZE ? (uint32_t)pp : GXZ_DICT_SIZE;
 	const uint32_t tmask = (UINT32_C(1) << e->s_log) - 1;
-	const uint64_t h64 = kmer_hash64(D + pp, e->k);
 	const uint32_t tag = HASH_TAG(h64, tmask);
 	uint32_t ct = e->head[HASH_BUCKET(h64, e->hbits)];
 	unsigned left = e->max_cands;
@@ -2003,9 +2049,14 @@ probe(const genc *e, const uint8_t *D, size_t lo, size_t q, size_t pp,
 			if ((ct & tmask) == tag) {
 				++*ncands;
 				if (ld64(D + pp - dd) == w && dd != skip_d
-						&& rec_index(rec, dd) == 4)
-					cand_eval(D, lo, q, pp, z, dd, C_NEW,
-							horizon, best);
+						&& rec_index(rec, dd) == 4
+						&& !(seen != NULL
+							&& seen_has(seen, dd, pp))) {
+					const size_t end = cand_eval(D, lo, q, pp,
+							z, dd, C_NEW, horizon, best);
+					if (seen != NULL)
+						seen_add(seen, dd, end);
+				}
 				if (--left == 0)
 					break;
 			}
@@ -2068,16 +2119,64 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec)
 				// coarse grid only: probe a full coarse step.
 				const size_t probes = run_before >= e->fine_max
 						? e->sw_probes_coarse : e->sw_probes;
-				cand_t best = { C_INF, 0, 0, 0 };
+				cand_t best = { C_INF, 0, 0, 0, false };
 				size_t pe = p + probes;
 				if (pe > last + 1)
 					pe = last + 1;
-				for (size_t pp = p; pp < pe; ++pp)
-					prefetch_r(&e->head[kmer_hash(D + pp, k,
+				// Three passes, so that the cache misses of all
+				// probe positions overlap: buckets; then (buckets
+				// cached) candidate bytes and chain slots; then
+				// the probes themselves.
+				uint64_t hs[SW_PROBES_MAX];
+				for (size_t pp = p; pp < pe; ++pp) {
+					hs[pp - p] = kmer_hash64(D + pp, k);
+					prefetch_r(&e->head[HASH_BUCKET(hs[pp - p],
 							e->hbits)]);
-				for (size_t pp = p; pp < pe; ++pp)
+				}
+				{
+					const uint32_t tm = (UINT32_C(1) << e->s_log)
+							- 1;
+					const uint32_t rm = (UINT32_C(1)
+							<< e->ring_bits) - 1;
+					for (size_t pp = p; pp < pe; ++pp) {
+						const uint64_t h = hs[pp - p];
+						const uint32_t ct = e->head[
+							HASH_BUCKET(h, e->hbits)];
+						const uint32_t c = ct & ~tm;
+						const uint32_t dd = (uint32_t)pp
+							+ (uint32_t)e->base - c;
+						if (dd - 1 < GXZ_DICT_SIZE && dd <= pp) {
+							if ((ct & tm) == HASH_TAG(h, tm))
+								prefetch_r(D + pp - dd);
+							prefetch_r(&e->chain[
+								(c >> e->s_log) & rm]);
+						}
+					}
+				}
+				// A candidate that starts at p and matches up to
+				// the comparison bound cannot be beaten at its
+				// entry cost: at a recent distance the check
+				// ends; at a new distance only recent distances
+				// within the next few positions could still be
+				// cheaper (C_REPN + n * C_LIT < C_NEW).
+				seen_t seen;
+				seen.n = 0;
+				bool rec_only = false;
+				for (size_t pp = p; pp < pe; ++pp) {
 					probe(e, D, p, p, pp, z, rec, d, &best,
-							&lookups, &ncands);
+							&lookups, &ncands, hs[pp - p],
+							&seen, rec_only);
+					if (!rec_only && best.full && best.ms == p
+							&& best.cost <= C_NEW) {
+						if (best.cost < C_NEW)
+							break;
+						rec_only = true;
+						const size_t pr = p + 1
+							+ (C_NEW - C_REPN) / C_LIT;
+						if (pe > pr)
+							pe = pr;
+					}
+				}
 				if (best.cost < C_INF) {
 					size_t end = p + probes + e->horizon;
 					if (end > z)
@@ -2167,8 +2266,9 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec)
 			}
 		}
 
-		cand_t best = { C_INF, 0, 0, 0 };
-		probe(e, D, lit, p, p, z, rec, 0, &best, &lookups, &ncands);
+		cand_t best = { C_INF, 0, 0, 0, false };
+		probe(e, D, lit, p, p, z, rec, 0, &best, &lookups, &ncands,
+				kmer_hash64(D + p, k), NULL, false);
 		bool shared = false;
 		if (p == a && a > 0 && D[a - 1] == '\n'
 				&& z - a >= 2 * CS_K) {
@@ -3587,7 +3687,9 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->par_min = (size_t)tune(opts, 24, 96) << 10;
 	e->par_index = tune(opts, 25, 1) != 0;
 	e->fine_pre_pct = tune(opts, 29, 50);
-	if (e->sw_probes < 1 || e->sw_probes > 64)
+	if (e->sw_probes < 1 || e->sw_probes > SW_PROBES_MAX
+			|| e->sw_probes_coarse < 1
+			|| e->sw_probes_coarse > SW_PROBES_MAX)
 		gxz_die("invalid tuning parameters");
 	e->text_nice = tune(opts, 13, fast ? 16 : 32);
 	// Two chain entries per arena: deeper walks are slower and give
