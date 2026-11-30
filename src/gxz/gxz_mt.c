@@ -425,14 +425,27 @@ task_parse(void *ctx, size_t k, int tid)
 			const uint64_t lim = phase == 0 ? s : t;
 			const uint64_t b = g->b < lim ? g->b : lim;
 			if (phase == 1 && e->rec == NULL && e->pos >= s) {
+				if (e->pos != s)
+					gxz_die("internal error: slice %zu recording starts "
+							"at %llu, expected %llu", k,
+							(unsigned long long)e->pos,
+							(unsigned long long)s);
 				e->rec = r;
 			}
 			if (e->pos >= b)
 				continue;
+			const uint64_t p0 = e->pos;
 			if (g->dna)
 				gx_parse_dna(ps, b, g->id0, g->id1, NULL);
 			else
 				gx_parse_text(ps, b, g->id0 + (e->pos - g->a));
+			if (e->pos != b)
+				gxz_die("internal error: slice %zu %s segment [%llu, %llu) "
+						"parsed %llu -> %llu, limit %llu", k,
+						g->dna ? "DNA" : "text",
+						(unsigned long long)g->a, (unsigned long long)g->b,
+						(unsigned long long)p0, (unsigned long long)e->pos,
+						(unsigned long long)b);
 		}
 	}
 	e->rec = NULL;
@@ -471,8 +484,8 @@ code_records(gm_comp *c, const lz_rec *r)
 					rep = k;
 					break;
 				}
-		if (rep < 4)
-			lz_rep(e, rep, len);
+		if (rep < 4 && (len > 1 || rep == 0))
+			lz_rep(e, rep, len);   // a 1-byte rep exists only for rep0
 		else if (len == 1)
 			lz_literal(e);
 		else
@@ -560,9 +573,18 @@ gm_encode_wave(gm_comp *c, uint64_t ws, uint64_t we)
 	c->e.base = c->base;
 	pool_run(&c->pool, ns, task_parse, c);
 	double t2 = gxz_now();
-	// Code in order.
-	for (size_t k = 0; k < ns; ++k)
+	// Code in order (each slice must end exactly at its boundary).
+	for (size_t k = 0; k < ns; ++k) {
 		code_records(c, &c->recs[k]);
+		const uint64_t t = ws + (uint64_t)(k + 1) * c->slice < we
+				? ws + (uint64_t)(k + 1) * c->slice : we;
+		if (c->e.pos != t)
+			gxz_die("internal error: slice %zu/%zu of wave [%llu, %llu) "
+					"ends at %llu, expected %llu", k, ns,
+					(unsigned long long)ws, (unsigned long long)we,
+					(unsigned long long)c->e.pos,
+					(unsigned long long)t);
+	}
 	if (c->e.pos != we)
 		gxz_die("internal error: coder position %llu != wave end %llu",
 				(unsigned long long)c->e.pos, (unsigned long long)we);

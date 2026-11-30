@@ -93,6 +93,7 @@ gc_params_default(gc_params *p, int preset)
 	p->text_nice = env_u32("GXZ_TNICE", p->text_nice);
 	p->text_dp = env_u32("GXZ_TDP", p->text_dp);
 	p->text_lcap = env_u32("GXZ_TLCAP", p->text_lcap);
+	p->text_skip = env_u32("GXZ_TSKIP", p->text_skip);
 	if (p->text_depth > 256)
 		p->text_depth = 256;
 	if (p->text_nice > LZ_MATCH_LEN_MAX)
@@ -410,11 +411,29 @@ text_parse_dp(gx_parse *ps, uint64_t y, uint64_t tid0)
 			const uint64_t x = s0 + k;
 			const uint32_t room = n - k;
 			const uint32_t maxl = room > LZ_MATCH_LEN_MAX ? LZ_MATCH_LEN_MAX : room;
-			const uint64_t c0 = __builtin_readcyclecounter();
-			const uint32_t nm = text_search(ps, x, tid0 + (x - x0), maxl, m);
-			ps->cyc_search += __builtin_readcyclecounter() - c0;
 			derive_state(opt, k);
 			const opt_t *o = &opt[k];
+			// Optional: skip the hash-chain search where a rep already
+			// matches >= text_skip bytes (header lines follow the
+			// previous header through reps).
+			uint32_t nm = 0;
+			{
+				bool skip = false;
+				if (par->text_skip && maxl >= par->text_skip) {
+					const uint8_t *pxs = P(ps, x);
+					for (uint32_t i = 0; i < 4 && !skip; ++i) {
+						const uint32_t d = o->reps[i] + 1;
+						if (d <= x && mlen(pxs, pxs - d, par->text_skip)
+								>= par->text_skip)
+							skip = true;
+					}
+				}
+				if (!skip) {
+					const uint64_t c0 = __builtin_readcyclecounter();
+					nm = text_search(ps, x, tid0 + (x - x0), maxl, m);
+					ps->cyc_search += __builtin_readcyclecounter() - c0;
+				}
+			}
 			const uint32_t st = o->state;
 			const uint32_t pst = (uint32_t)x & e->pos_mask;
 			const uint8_t *px = P(ps, x);
@@ -623,7 +642,9 @@ dna_anchor_search(gx_parse *ps, dna_cursor *cur, uint64_t x, uint64_t b,
 	int64_t best_score = INT64_MIN;
 	for (; j < s1; ++j) {
 		const uint64_t q = gx_abs(x, ix->s_rec[j & smask].pos);
-		if (q >= lim)
+		// Samples beyond the parse limit exist when a slice boundary cuts
+		// the interval (MT): never anchor past b.
+		if (q >= lim || q + 16 > b)
 			break;
 		++ps->n_anchor_lookups;
 		const uint8_t *pq = P(ps, q);

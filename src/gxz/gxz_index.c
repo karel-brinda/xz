@@ -382,26 +382,28 @@ gx_dna_link_part(gx_index *ix, uint64_t id0, uint64_t id1, const uint32_t *slots
 	// Collect this partition's samples, then link them with prefetching
 	// (latency- not compute-bound: one random head access per sample).
 	const size_t n = (size_t)(id1 - id0);
-	uint32_t *sel = gxz_malloc((n / nparts + n / 8 + 64) * sizeof(uint32_t));
-	size_t cap = n / nparts + n / 8 + 64, m = 0;
-	for (size_t j = 0; j < n; ++j) {
-		const uint32_t slot = slots[j];
-		if (slot >= lo && slot < hi) {
-			if (m == cap) {
-				cap *= 2;
-				sel = gxz_realloc(sel, cap * sizeof(uint32_t));
-			}
-			sel[m++] = (uint32_t)j;
+	// Blocks of 64 Ki samples: branch-free compaction of this partition's
+	// indices (an unpredictable range test otherwise dominates), then
+	// linking with 16-ahead prefetch of the head slots.
+	enum { BLK = 1 << 16 };
+	uint32_t *sel = gxz_malloc((BLK + 64) * sizeof(uint32_t));
+	const uint32_t lo32 = (uint32_t)lo, span = (uint32_t)(hi - lo);
+	for (size_t b0 = 0; b0 < n; b0 += BLK) {
+		const size_t b1 = b0 + BLK < n ? b0 + BLK : n;
+		size_t m = 0;
+		for (size_t j = b0; j < b1; ++j) {
+			sel[m] = (uint32_t)j;
+			m += (uint32_t)(slots[j] - lo32) < span;
 		}
-	}
-	for (size_t i = 0; i < m; ++i) {
-		if (i + 16 < m)
-			__builtin_prefetch(&head[slots[sel[i + 16]]], 1);
-		const uint32_t j = sel[i];
-		const uint32_t slot = slots[j];
-		const uint64_t id = id0 + j;
-		ix->s_rec[id & mask].prev = head[slot];
-		head[slot] = (uint32_t)id + 1;
+		for (size_t i = 0; i < m; ++i) {
+			if (i + 16 < m)
+				__builtin_prefetch(&head[slots[sel[i + 16]]], 1);
+			const uint32_t j = sel[i];
+			const uint32_t slot = slots[j];
+			const uint64_t id = id0 + j;
+			ix->s_rec[id & mask].prev = head[slot];
+			head[slot] = (uint32_t)id + 1;
+		}
 	}
 	free(sel);
 }

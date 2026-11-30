@@ -53,18 +53,19 @@ rc_shift_low(lz_enc *e)
 static inline void
 rc_bit(lz_enc *e, prob_t *p, uint32_t bit)
 {
-	const uint32_t bound = (e->range >> RC_PROB_BITS) * (uint32_t)*p;
+	const uint32_t pv = *p;
+	const uint32_t bound = (e->range >> RC_PROB_BITS) * pv;
 #ifdef GXZ_DBG_STATS
 	e->dbg_price += price_bit(*p, bit);
 #endif
-	if (bit == 0) {
-		e->range = bound;
-		*p = (prob_t)(*p + ((RC_PROB_ONE - *p) >> RC_MOVE));
-	} else {
-		e->low += bound;
-		e->range -= bound;
-		*p = (prob_t)(*p - (*p >> RC_MOVE));
-	}
+	// Branch-free: literal bits of DNA are close to unpredictable, so a
+	// data-dependent branch here mispredicts about twice per base.
+	const uint32_t m = 0u - bit;                     // all ones if bit
+	e->low += bound & m;
+	e->range = (bound & ~m) | ((e->range - bound) & m);
+	const uint32_t p0 = pv + ((RC_PROB_ONE - pv) >> RC_MOVE);
+	const uint32_t p1 = pv - (pv >> RC_MOVE);
+	*p = (prob_t)((p0 & ~m) | (p1 & m));
 	if (e->range < RC_TOP) {
 		e->range <<= 8;
 		rc_shift_low(e);

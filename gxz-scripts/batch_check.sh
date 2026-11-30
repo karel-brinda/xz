@@ -8,7 +8,7 @@ OUT=$ROOT/benchmarking-files/$A/batch_t$T
 XZ=$ROOT/xz-baseline/build/xz
 cd "$ROOT" || exit 1
 rm -rf "$OUT"; mkdir -p "$OUT"
-./xz-$A/build/bxz -T"$T" --batch-size "$SZ" -d "$DIR" "$LIST" "$OUT/b.tar.xz" || { echo "batch T$T: bxz failed"; exit 1; }
+./xz-$A/${BUILD:-build}/bxz -T"$T" --batch-size "$SZ" -d "$DIR" "$LIST" "$OUT/b.tar.xz" || { echo "batch T$T: bxz failed"; exit 1; }
 n=0; ok=1; : > "$OUT/names.txt"
 for f in "$OUT"/b__*.tar.xz; do
 	n=$((n + 1))
