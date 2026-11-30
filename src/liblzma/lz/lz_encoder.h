@@ -108,6 +108,7 @@ struct lzma_mf_s {
 	uint32_t cyclic_pos;
 	uint32_t cyclic_size; // Must be dictionary size + 1.
 	uint32_t hash_mask;
+	uint32_t bxz_last_delta;
 
 	/// Maximum number of loops in the match finder
 	uint32_t depth;

@@ -805,6 +805,27 @@ bxz_try_match(const uint8_t *cur, uint32_t delta, uint32_t window,
 	return count;
 }
 
+// Bits 1 of A/T and C/G differ in ASCII. Mark a start when the
+// three bits are 0,0,1. Equal byte strings carry equal marks at any
+// alignment. Four starts fit in the low four bytes of the result.
+static inline uint32_t
+bxz_marks(const uint8_t *cur)
+{
+	const uint64_t w = read64le(cur);
+	return (uint32_t)(~w & ~(w >> 8) & (w >> 16)) & UINT32_C(0x02020202);
+}
+
+static inline uint32_t
+bxz_anchor_offset(const uint8_t *cur, uint32_t available)
+{
+	for (uint32_t i = 0; i < 16 && i + 15 <= available; i += 4) {
+		const uint32_t marks = bxz_marks(cur + i);
+		if (marks)
+			return i + (ctz32(marks) >> 3);
+	}
+	return 0;
+}
+
 extern uint32_t
 lzma_mf_bxz_find(lzma_mf *mf, lzma_match *matches)
 {
@@ -816,18 +837,33 @@ lzma_mf_bxz_find(lzma_mf *mf, lzma_match *matches)
 	const uint8_t *cur = mf_ptr(mf);
 	const uint32_t pos = mf->read_pos + mf->offset;
 	const uint32_t limit = my_min(mf_avail(mf), mf->nice_len);
-	uint32_t *slot = bxz_seed_slot(mf, cur);
-	const uint32_t delta = pos - *slot;
-	*slot = pos;
-	const uint32_t count_seed = bxz_try_match(cur, delta, mf->cyclic_size,
+	// Continuing the previous displacement is common on either side of
+	// a substitution. The candidate must still match the original bytes.
+	const uint32_t predicted = mf->bxz_last_delta;
+	uint32_t count = bxz_try_match(cur, predicted, mf->cyclic_size,
 			limit, matches, 0);
-	if (count_seed && matches[0].len == limit) {
+	if (count && matches[0].len == limit) {
 		move_pos(mf);
 		return 1;
 	}
-	const uint32_t seed_len = count_seed ? matches[0].len : 0;
+
+	const uint32_t off = bxz_anchor_offset(cur, mf_avail(mf));
+	uint32_t *slot = bxz_seed_slot(mf, cur + off);
+	const uint32_t previous = *slot;
+	const uint32_t delta = pos + off - previous;
+	if (!off)
+		*slot = pos;
+	if (previous && delta <= mf->read_pos)
+		count = bxz_try_match(cur, delta, mf->cyclic_size, limit, matches, count);
+	const lzma_match seed = count ? matches[count - 1] : (lzma_match){0, 0};
+	if (seed.len == limit) {
+		mf->bxz_last_delta = seed.dist + 1;
+		matches[0] = seed;
+		move_pos(mf);
+		return 1;
+	}
 	const bxz_keys keys = bxz_local_keys(mf, cur);
-	uint32_t count = bxz_try_match(cur, pos - *keys.short_slot,
+	count = bxz_try_match(cur, pos - *keys.short_slot,
 			mf->cyclic_size, limit, matches, 0);
 	count = bxz_try_match(cur, pos - *keys.mid_slot, mf->cyclic_size,
 			limit, matches, count);
@@ -835,10 +871,10 @@ lzma_mf_bxz_find(lzma_mf *mf, lzma_match *matches)
 		count = bxz_try_match(cur, pos - keys.bucket[i], mf->cyclic_size,
 				limit, matches, count);
 	bxz_insert(keys, pos);
-	if (seed_len > (count ? matches[count - 1].len : 1)) {
-		matches[count].len = seed_len;
-		matches[count++].dist = delta - 1;
-	}
+	if (seed.len > (count ? matches[count - 1].len : 1))
+		matches[count++] = seed;
+	if (count && matches[count - 1].len >= 12)
+		mf->bxz_last_delta = matches[count - 1].dist + 1;
 	move_pos(mf);
 	return count;
 }
@@ -846,18 +882,41 @@ lzma_mf_bxz_find(lzma_mf *mf, lzma_match *matches)
 extern void
 lzma_mf_bxz_skip(lzma_mf *mf, uint32_t amount)
 {
-	do {
-		if (mf_avail(mf) < 12 || (mf->action == LZMA_SYNC_FLUSH
-				&& mf_avail(mf) < mf->nice_len)) {
+	const uint32_t need = mf->action == LZMA_SYNC_FLUSH
+			? my_max(12U, mf->nice_len) : 12;
+	while (amount) {
+		const uint32_t available = mf_avail(mf);
+		if (available < need) {
 			move_pending(mf);
+			--amount;
 			continue;
 		}
 		const uint8_t *cur = mf_ptr(mf);
 		const uint32_t pos = mf->read_pos + mf->offset;
-		*bxz_seed_slot(mf, cur) = pos;
-		if ((pos & 15) == 0)
-			bxz_insert(bxz_local_keys(mf, cur), pos);
-		move_pos(mf);
-	} while (--amount);
+		// Advance as a group without crossing a window wrap, the
+		// position normalizer, or the end of valid seed lookahead.
+		uint32_t n = my_min(amount, available - need + 1);
+		n = my_min(n, UINT32_MAX - pos);
+		n = my_min(n, mf->cyclic_size - mf->cyclic_pos);
+		for (uint32_t i = 0; i < n; i += 4) {
+			uint32_t marks = bxz_marks(cur + i);
+			while (marks) {
+				const uint32_t j = i + (ctz32(marks) >> 3);
+				if (j >= n)
+					break;
+				*bxz_seed_slot(mf, cur + j) = pos + j;
+				marks &= marks - 1;
+			}
+		}
+		for (uint32_t i = -pos & 15; i < n; i += 16)
+			bxz_insert(bxz_local_keys(mf, cur + i), pos + i);
+		mf->cyclic_pos += n;
+		if (mf->cyclic_pos == mf->cyclic_size)
+			mf->cyclic_pos = 0;
+		mf->read_pos += n;
+		if (unlikely(pos + n == UINT32_MAX))
+			normalize(mf);
+		amount -= n;
+	}
 }
 #endif

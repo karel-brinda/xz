@@ -451,6 +451,7 @@ lz_encoder_init(lzma_mf *mf, const lzma_allocator *allocator,
 	}
 
 	mf->cyclic_pos = 0;
+	mf->bxz_last_delta = 0;
 	if (mf->sons_count == 1)
 		mf->son[0] = 0;
 
