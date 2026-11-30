@@ -346,4 +346,151 @@ rc_pending(const lzma_range_encoder *rc)
 	return rc->cache_size + 5 - 1;
 }
 
+
+// Fast single-pass range encoding helpers for LZMA2 chunks where out_limit == 0
+// and out[] is guaranteed to have >= LOOP_INPUT_MAX bytes of headroom.
+static lzma_always_inline void
+rc_shift_low_fast(lzma_range_encoder *rc, uint8_t *out, size_t *out_pos)
+{
+	if ((uint32_t)(rc->low) < UINT32_C(0xFF000000)
+			|| (uint32_t)(rc->low >> 32) != 0) {
+		size_t op = *out_pos;
+		uint8_t c = rc->cache;
+		const uint8_t carry = (uint8_t)(rc->low >> 32);
+		uint64_t cs = rc->cache_size;
+		rc->out_total += cs;
+		do {
+			out[op++] = (uint8_t)(c + carry);
+			c = 0xFF;
+		} while (--cs != 0);
+		*out_pos = op;
+		rc->cache_size = 0;
+		rc->cache = (uint8_t)((rc->low >> 24) & 0xFF);
+	}
+
+	++rc->cache_size;
+	rc->low = (rc->low & UINT64_C(0x00FFFFFF)) << RC_SHIFT_BITS;
+}
+
+
+static lzma_always_inline void
+rc_bit_0_fast(lzma_range_encoder *rc, probability *prob_ptr,
+		uint8_t *out, size_t *out_pos)
+{
+	if (unlikely(rc->range < RC_TOP_VALUE)) {
+		rc_shift_low_fast(rc, out, out_pos);
+		rc->range <<= RC_SHIFT_BITS;
+	}
+	probability prob = *prob_ptr;
+	rc->range = (rc->range >> RC_BIT_MODEL_TOTAL_BITS) * prob;
+	prob += (RC_BIT_MODEL_TOTAL - prob) >> RC_MOVE_BITS;
+	*prob_ptr = prob;
+}
+
+
+static lzma_always_inline void
+rc_bit_1_fast(lzma_range_encoder *rc, probability *prob_ptr,
+		uint8_t *out, size_t *out_pos)
+{
+	if (unlikely(rc->range < RC_TOP_VALUE)) {
+		rc_shift_low_fast(rc, out, out_pos);
+		rc->range <<= RC_SHIFT_BITS;
+	}
+	probability prob = *prob_ptr;
+	const uint32_t bound = prob * (rc->range >> RC_BIT_MODEL_TOTAL_BITS);
+	rc->low += bound;
+	rc->range -= bound;
+	prob -= prob >> RC_MOVE_BITS;
+	*prob_ptr = prob;
+}
+
+
+static lzma_always_inline void
+rc_bit_fast(lzma_range_encoder *rc, probability *prob_ptr, uint32_t bit,
+		uint8_t *out, size_t *out_pos)
+{
+	if (unlikely(rc->range < RC_TOP_VALUE)) {
+		rc_shift_low_fast(rc, out, out_pos);
+		rc->range <<= RC_SHIFT_BITS;
+	}
+	probability prob = *prob_ptr;
+	const uint32_t bound = prob * (rc->range >> RC_BIT_MODEL_TOTAL_BITS);
+	if (bit == 0) {
+		rc->range = bound;
+		prob += (RC_BIT_MODEL_TOTAL - prob) >> RC_MOVE_BITS;
+	} else {
+		rc->low += bound;
+		rc->range -= bound;
+		prob -= prob >> RC_MOVE_BITS;
+	}
+	*prob_ptr = prob;
+}
+
+
+static lzma_always_inline void
+rc_bittree_fast(lzma_range_encoder *rc, probability *probs,
+		uint32_t bit_count, uint32_t symbol,
+		uint8_t *out, size_t *out_pos)
+{
+	uint32_t model_index = 1;
+	do {
+		const uint32_t bit = (symbol >> --bit_count) & 1;
+		rc_bit_fast(rc, &probs[model_index], bit, out, out_pos);
+		model_index = (model_index << 1) + bit;
+	} while (bit_count != 0);
+}
+
+
+static lzma_always_inline void
+rc_bittree_8_fast(lzma_range_encoder *rc, probability *probs, uint32_t symbol,
+		uint8_t *out, size_t *out_pos)
+{
+	uint32_t m = 1;
+#define LZMA_RC_BT8_STEP(SHIFT) do { \
+		const uint32_t bit_ = (symbol >> (SHIFT)) & 1u; \
+		rc_bit_fast(rc, &probs[m], bit_, out, out_pos); \
+		m = (m << 1) + bit_; \
+	} while (0)
+	LZMA_RC_BT8_STEP(7);
+	LZMA_RC_BT8_STEP(6);
+	LZMA_RC_BT8_STEP(5);
+	LZMA_RC_BT8_STEP(4);
+	LZMA_RC_BT8_STEP(3);
+	LZMA_RC_BT8_STEP(2);
+	LZMA_RC_BT8_STEP(1);
+	LZMA_RC_BT8_STEP(0);
+#undef LZMA_RC_BT8_STEP
+}
+
+
+static lzma_always_inline void
+rc_bittree_reverse_fast(lzma_range_encoder *rc, probability *probs,
+		uint32_t bit_count, uint32_t symbol,
+		uint8_t *out, size_t *out_pos)
+{
+	uint32_t model_index = 1;
+	do {
+		const uint32_t bit = symbol & 1;
+		symbol >>= 1;
+		rc_bit_fast(rc, &probs[model_index], bit, out, out_pos);
+		model_index = (model_index << 1) + bit;
+	} while (--bit_count != 0);
+}
+
+
+static lzma_always_inline void
+rc_direct_fast(lzma_range_encoder *rc, uint32_t value, uint32_t bit_count,
+		uint8_t *out, size_t *out_pos)
+{
+	do {
+		if (unlikely(rc->range < RC_TOP_VALUE)) {
+			rc_shift_low_fast(rc, out, out_pos);
+			rc->range <<= RC_SHIFT_BITS;
+		}
+		rc->range >>= 1;
+		const uint32_t bit = (value >> --bit_count) & 1;
+		rc->low += rc->range & (UINT32_C(0) - bit);
+	} while (bit_count != 0);
+}
+
 #endif

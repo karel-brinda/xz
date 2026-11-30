@@ -19,6 +19,45 @@
 			&& (defined(__GNUC__) || defined(__clang__)))
 #	include <immintrin.h>
 #	define LZMA_HAVE_X86_IMMINTRIN 1
+#elif (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(WORDS_BIGENDIAN)
+#	include <arm_neon.h>
+#	define LZMA_HAVE_ARM_NEON 1
+#endif
+
+#if defined(LZMA_HAVE_ARM_NEON)
+static lzma_always_inline uint32_t
+lzma_memcmplen_neon_tail(const uint8_t *buf1, const uint8_t *buf2,
+		uint32_t len, uint32_t limit)
+{
+	while (len < limit) {
+		const uint8x16_t x0 = veorq_u8(vld1q_u8(buf1 + len),
+				vld1q_u8(buf2 + len));
+		const uint8x16_t x1 = veorq_u8(vld1q_u8(buf1 + len + 16),
+				vld1q_u8(buf2 + len + 16));
+		const uint8x16_t x01 = vorrq_u8(x0, x1);
+		if (vmaxvq_u32(vreinterpretq_u32_u8(x01)) != 0) {
+			if (vmaxvq_u32(vreinterpretq_u32_u8(x0)) != 0) {
+				const uint8x16_t nz = vtstq_u8(x0, x0);
+				const uint8x8_t nib = vshrn_n_u16(
+						vreinterpretq_u16_u8(nz), 4);
+				const uint64_t m = vget_lane_u64(
+						vreinterpret_u64_u8(nib), 0);
+				len += (uint32_t)(__builtin_ctzll(m) >> 2);
+				return my_min(len, limit);
+			} else {
+				const uint8x16_t nz = vtstq_u8(x1, x1);
+				const uint8x8_t nib = vshrn_n_u16(
+						vreinterpretq_u16_u8(nz), 4);
+				const uint64_t m = vget_lane_u64(
+						vreinterpret_u64_u8(nib), 0);
+				len += 16u + (uint32_t)(__builtin_ctzll(m) >> 2);
+				return my_min(len, limit);
+			}
+		}
+		len += 32;
+	}
+	return limit;
+}
 #endif
 
 #if defined(LZMA_HAVE_X86_IMMINTRIN) \
@@ -175,6 +214,9 @@ lzma_memcmplen(const uint8_t *buf1, const uint8_t *buf2,
 			&& !defined(WORDS_BIGENDIAN)
 	if (len < limit && lzma_memcmplen_has_avx2())
 		return lzma_memcmplen_avx2_tail(buf1, buf2, len, limit);
+#	elif defined(LZMA_HAVE_ARM_NEON)
+	if (len < limit)
+		return lzma_memcmplen_neon_tail(buf1, buf2, len, limit);
 #	endif
 
 	while (len < limit) {

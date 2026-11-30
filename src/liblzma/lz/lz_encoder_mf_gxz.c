@@ -80,6 +80,12 @@ struct lzma_gxz_mf_s {
 
 	uint32_t last_m24_pos;
 	uint32_t cached_m24_slots[8];
+
+	uint32_t ring_pos;
+	uint32_t ring_idx;
+	uint32_t ring_min_abs;
+	uint64_t ring_min_h;
+	uint64_t ring_h16[18];
 };
 
 static lzma_always_inline uint64_t
@@ -229,6 +235,112 @@ gxz_calc_m24(const uint8_t *cur, uint64_t u0, uint64_t u1, uint64_t u2,
 #endif
 	*min_hash_out = min_h;
 	*min_j_out = min_j;
+}
+
+// O(1) rolling (w=9, k=16) minimizer over 24 bytes cur[0..23] for consecutive
+// mf_find() calls (1 hash per byte instead of 9, bit-exact tie-breaking).
+static lzma_always_inline void
+gxz_calc_m24_rolling(lzma_gxz_mf *g, const uint8_t *cur, uint32_t pos,
+		uint64_t u0, uint64_t u1, uint64_t u2,
+		uint64_t *min_hash_out, uint32_t *min_pos_out)
+{
+	if (likely(g->ring_pos != 0 && pos == g->ring_pos + 1)) {
+		const uint64_t h8 = gxz_hash16_pair(u1, u2);
+		const uint32_t old_idx = g->ring_idx;
+		g->ring_h16[old_idx] = h8;
+		g->ring_h16[old_idx + 9] = h8;
+		const uint32_t idx = (old_idx == 8) ? 0u : (old_idx + 1u);
+		g->ring_idx = idx;
+		g->ring_pos = pos;
+
+		if (likely(g->ring_min_abs >= pos)) {
+			if (unlikely(h8 < g->ring_min_h)) {
+				g->ring_min_h = h8;
+				g->ring_min_abs = pos + 8u;
+			}
+		} else {
+			const uint64_t *const r = g->ring_h16 + idx;
+			uint64_t mh = r[0];
+			uint32_t mj = 0;
+			for (uint32_t j = 1; j < 9; ++j) {
+				if (r[j] < mh) {
+					mh = r[j];
+					mj = j;
+				}
+			}
+			g->ring_min_h = mh;
+			g->ring_min_abs = pos + mj;
+		}
+
+		*min_hash_out = g->ring_min_h;
+		*min_pos_out = g->ring_min_abs;
+		return;
+	}
+
+#if defined(__SIZEOF_INT128__) && defined(TUKLIB_FAST_UNALIGNED_ACCESS) \
+		&& !defined(WORDS_BIGENDIAN)
+	(void)cur;
+	const unsigned __int128 v01 = ((unsigned __int128)u1 << 64) | u0;
+	const unsigned __int128 v12 = ((unsigned __int128)u2 << 64) | u1;
+
+	uint64_t min_h = gxz_hash16_pair(u0, u1);
+	uint32_t min_j = 0;
+	g->ring_h16[0] = min_h;
+	g->ring_h16[9] = min_h;
+
+#	define GXZ_INIT_M24(J) do { \
+		const uint64_t lo_ = (uint64_t)(v01 >> (8 * (J))); \
+		const uint64_t hi_ = (uint64_t)(v12 >> (8 * (J))); \
+		const uint64_t h_ = gxz_hash16_pair(lo_, hi_); \
+		g->ring_h16[(J)] = h_; \
+		g->ring_h16[(J) + 9] = h_; \
+		if (h_ < min_h) { \
+			min_h = h_; \
+			min_j = (J); \
+		} \
+	} while (0)
+
+	GXZ_INIT_M24(1);
+	GXZ_INIT_M24(2);
+	GXZ_INIT_M24(3);
+	GXZ_INIT_M24(4);
+	GXZ_INIT_M24(5);
+	GXZ_INIT_M24(6);
+	GXZ_INIT_M24(7);
+#	undef GXZ_INIT_M24
+
+	const uint64_t h8 = gxz_hash16_pair(u1, u2);
+	g->ring_h16[8] = h8;
+	g->ring_h16[17] = h8;
+	if (h8 < min_h) {
+		min_h = h8;
+		min_j = 8;
+	}
+#else
+	(void)u0;
+	(void)u1;
+	(void)u2;
+	uint64_t min_h = UINT64_MAX;
+	uint32_t min_j = 0;
+	for (uint32_t j = 0; j < 9; ++j) {
+		const uint64_t h = gxz_hash16_pair(
+				gxz_load64_at(cur + j),
+				gxz_load64_at(cur + j + 8));
+		g->ring_h16[j] = h;
+		g->ring_h16[j + 9] = h;
+		if (h < min_h) {
+			min_h = h;
+			min_j = j;
+		}
+	}
+#endif
+
+	g->ring_idx = 0;
+	g->ring_pos = pos;
+	g->ring_min_h = min_h;
+	g->ring_min_abs = pos + min_j;
+	*min_hash_out = min_h;
+	*min_pos_out = pos + min_j;
 }
 
 static lzma_always_inline void
@@ -399,6 +511,10 @@ lzma_mf_gxz_init(lzma_mf *mf, const lzma_allocator *allocator,
 	}
 
 	mf->gxz->last_m24_pos = 0;
+	mf->gxz->ring_pos = 0;
+	mf->gxz->ring_idx = 0;
+	mf->gxz->ring_min_abs = 0;
+	mf->gxz->ring_min_h = 0;
 	memzero(mf->gxz->cached_m24_slots, sizeof(mf->gxz->cached_m24_slots));
 	mf->gxz_rep0_hint = 0;
 	return false;
@@ -421,6 +537,7 @@ gxz_normalize(lzma_mf *mf)
 	}
 
 	g->last_m24_pos = 0;
+	g->ring_pos = 0;
 	mf->offset -= sub;
 }
 
@@ -515,9 +632,8 @@ lzma_mf_gxz_small_find(lzma_mf *mf, lzma_match *matches)
 		const uint64_t u2 = gxz_load64_at(cur + 16);
 
 		uint64_t m24_h;
-		uint32_t m24_j;
-		gxz_calc_m24(cur, u0, u1, u2, &m24_h, &m24_j);
-		cur_m24_pos = pos + m24_j;
+		gxz_calc_m24_rolling(g, cur, pos, u0, u1, u2,
+				&m24_h, &cur_m24_pos);
 		if (cur_m24_pos != g->last_m24_pos) {
 			b24_ptr = g->b24 + ((size_t)(m24_h >> (64 - GXZ_S_B24_BITS))
 					* GXZ_S_B24_WAYS);
@@ -772,6 +888,8 @@ lzma_mf_gxz_small_skip(lzma_mf *mf, uint32_t amount)
 					++mf->read_pos;
 				}
 			}
+			mf->gxz->last_m24_pos = 0;
+			mf->gxz->ring_pos = 0;
 			amount -= step;
 			continue;
 		}
@@ -856,6 +974,7 @@ lzma_mf_gxz_small_skip(lzma_mf *mf, uint32_t amount)
 
 		mf->read_pos += step;
 		g->last_m24_pos = 0;
+		g->ring_pos = 0;
 		amount -= step;
 	}
 }
@@ -920,9 +1039,8 @@ lzma_mf_gxz_fast_find(lzma_mf *mf, lzma_match *matches)
 		const uint64_t u2 = gxz_load64_at(cur + 16);
 
 		uint64_t m24_h;
-		uint32_t m24_j;
-		gxz_calc_m24(cur, u0, u1, u2, &m24_h, &m24_j);
-		cur_m24_pos = pos + m24_j;
+		gxz_calc_m24_rolling(g, cur, pos, u0, u1, u2,
+				&m24_h, &cur_m24_pos);
 		if (cur_m24_pos != g->last_m24_pos) {
 			b24_ptr = g->b24 + ((size_t)(m24_h >> (64 - GXZ_F_B24_BITS))
 					* GXZ_F_B24_WAYS);
@@ -1144,6 +1262,8 @@ lzma_mf_gxz_fast_skip(lzma_mf *mf, uint32_t amount)
 					++mf->read_pos;
 				}
 			}
+			mf->gxz->last_m24_pos = 0;
+			mf->gxz->ring_pos = 0;
 			amount -= step;
 			continue;
 		}
@@ -1184,6 +1304,7 @@ lzma_mf_gxz_fast_skip(lzma_mf *mf, uint32_t amount)
 
 		mf->read_pos += step;
 		g->last_m24_pos = 0;
+		g->ring_pos = 0;
 		amount -= step;
 	}
 }
@@ -1242,4 +1363,5 @@ lzma_mf_gxz_skip_matched(lzma_mf *mf, uint32_t amount, uint32_t match_dist)
 	mf->read_pos += amount;
 	mf->read_ahead += amount;
 	g->last_m24_pos = 0;
+	g->ring_pos = 0;
 }

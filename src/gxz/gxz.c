@@ -36,7 +36,9 @@
 #	define GXZ_UNLIKELY(x) (x)
 #endif
 
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 static bool g_has_avx2 = false;
+#endif
 
 static void
 gxz_init_simd(void)
@@ -600,19 +602,46 @@ copy_upper_seq_neon(uint8_t *dst, const uint8_t *src, size_t len)
 
 	size_t out = 0;
 	size_t k = 0;
+	while (k + 64 <= len) {
+		const uint8x16_t v0 = vld1q_u8(src + k);
+		const uint8x16_t v1 = vld1q_u8(src + k + 16);
+		const uint8x16_t v2 = vld1q_u8(src + k + 32);
+		const uint8x16_t v3 = vld1q_u8(src + k + 48);
+
+		const uint8x16_t ws0 = vorrq_u8(vceqq_u8(v0, v_cr),
+				vorrq_u8(vceqq_u8(v0, v_sp), vceqq_u8(v0, v_tab)));
+		const uint8x16_t ws1 = vorrq_u8(vceqq_u8(v1, v_cr),
+				vorrq_u8(vceqq_u8(v1, v_sp), vceqq_u8(v1, v_tab)));
+		const uint8x16_t ws2 = vorrq_u8(vceqq_u8(v2, v_cr),
+				vorrq_u8(vceqq_u8(v2, v_sp), vceqq_u8(v2, v_tab)));
+		const uint8x16_t ws3 = vorrq_u8(vceqq_u8(v3, v_cr),
+				vorrq_u8(vceqq_u8(v3, v_sp), vceqq_u8(v3, v_tab)));
+		const uint8x16_t ws = vorrq_u8(vorrq_u8(ws0, ws1), vorrq_u8(ws2, ws3));
+
+		if (GXZ_UNLIKELY(vmaxvq_u32(vreinterpretq_u32_u8(ws)) != 0)) {
+			out += copy_upper_seq_scalar(dst + out, src + k, 64);
+			k += 64;
+			continue;
+		}
+
+		vst1q_u8(dst + out,      vsubq_u8(v0, vandq_u8(vcleq_u8(vsubq_u8(v0, v_a), v_span), v_case)));
+		vst1q_u8(dst + out + 16, vsubq_u8(v1, vandq_u8(vcleq_u8(vsubq_u8(v1, v_a), v_span), v_case)));
+		vst1q_u8(dst + out + 32, vsubq_u8(v2, vandq_u8(vcleq_u8(vsubq_u8(v2, v_a), v_span), v_case)));
+		vst1q_u8(dst + out + 48, vsubq_u8(v3, vandq_u8(vcleq_u8(vsubq_u8(v3, v_a), v_span), v_case)));
+		out += 64;
+		k += 64;
+	}
 	while (k + 16 <= len) {
-		uint8x16_t v = vld1q_u8(src + k);
-		uint8x16_t ws = vorrq_u8(vceqq_u8(v, v_cr),
+		const uint8x16_t v = vld1q_u8(src + k);
+		const uint8x16_t ws = vorrq_u8(vceqq_u8(v, v_cr),
 				vorrq_u8(vceqq_u8(v, v_sp), vceqq_u8(v, v_tab)));
-		uint64x2_t ws64 = vreinterpretq_u64_u8(ws);
-		if (GXZ_UNLIKELY((vgetq_lane_u64(ws64, 0) | vgetq_lane_u64(ws64, 1)) != 0)) {
+		if (GXZ_UNLIKELY(vmaxvq_u32(vreinterpretq_u32_u8(ws)) != 0)) {
 			out += copy_upper_seq_scalar(dst + out, src + k, 16);
 			k += 16;
 			continue;
 		}
-		uint8x16_t is_lower = vcleq_u8(vsubq_u8(v, v_a), v_span);
-		uint8x16_t v_up = vsubq_u8(v, vandq_u8(is_lower, v_case));
-		vst1q_u8(dst + out, v_up);
+		const uint8x16_t is_lower = vcleq_u8(vsubq_u8(v, v_a), v_span);
+		vst1q_u8(dst + out, vsubq_u8(v, vandq_u8(is_lower, v_case)));
 		out += 16;
 		k += 16;
 	}

@@ -29,24 +29,31 @@ get_literal_price(const lzma_lzma1_encoder *const coder, const uint32_t pos,
 	uint32_t price = 0;
 
 	if (!match_mode) {
-		price = rc_bittree_price(subcoder, 8, symbol);
+		const uint32_t s = symbol | 0x100u;
+		price = rc_bit_price(subcoder[s >> 8], (s >> 7) & 1u)
+			+ rc_bit_price(subcoder[s >> 7], (s >> 6) & 1u)
+			+ rc_bit_price(subcoder[s >> 6], (s >> 5) & 1u)
+			+ rc_bit_price(subcoder[s >> 5], (s >> 4) & 1u)
+			+ rc_bit_price(subcoder[s >> 4], (s >> 3) & 1u)
+			+ rc_bit_price(subcoder[s >> 3], (s >> 2) & 1u)
+			+ rc_bit_price(subcoder[s >> 2], (s >> 1) & 1u)
+			+ rc_bit_price(subcoder[s >> 1], s & 1u);
 	} else {
 		uint32_t offset = 0x100;
 		symbol += UINT32_C(1) << 8;
-
-		do {
+#if defined(__clang__)
+#	pragma clang loop unroll(full)
+#endif
+		for (int b = 0; b < 8; ++b) {
 			match_byte <<= 1;
-
 			const uint32_t match_bit = match_byte & offset;
 			const uint32_t subcoder_index
 					= offset + match_bit + (symbol >> 8);
 			const uint32_t bit = (symbol >> 7) & 1;
 			price += rc_bit_price(subcoder[subcoder_index], bit);
-
 			symbol <<= 1;
 			offset &= ~(match_byte ^ symbol);
-
-		} while (symbol < (UINT32_C(1) << 16));
+		}
 	}
 
 	return price;
@@ -625,40 +632,40 @@ helper2(lzma_lzma1_encoder *coder, uint32_t *reps, const uint8_t *buf,
 
 	const uint32_t buf_avail = my_min(buf_avail_full, nice_len);
 
-	if (!next_is_literal && match_byte != current_byte) { // speed optimization
+	if (!next_is_literal && match_byte != current_byte
+			&& buf_avail_full >= 3) { // speed optimization
 		// try literal + rep0
 		const uint8_t *const buf_back = buf - reps[0] - 1;
-		const uint32_t limit = my_min(buf_avail_full, nice_len + 1);
+		if (!not_equal_16(buf + 1, buf_back + 1)) {
+			const uint32_t limit = my_min(buf_avail_full, nice_len + 1);
+			const uint32_t len_test = lzma_memcmplen(buf, buf_back, 3, limit) - 1;
 
-		const uint32_t len_test = lzma_memcmplen(buf, buf_back, 1, limit) - 1;
+			if (len_test >= 2) {
+				lzma_lzma_state state_2 = state;
+				update_literal(state_2);
 
-		if (len_test >= 2) {
-			lzma_lzma_state state_2 = state;
-			update_literal(state_2);
+				const uint32_t pos_state_next = (position + 1) & coder->pos_mask;
+				const uint32_t next_rep_match_price = cur_and_1_price
+						+ rc_bit_1_price(coder->is_match[state_2][pos_state_next])
+						+ rc_bit_1_price(coder->is_rep[state_2]);
 
-			const uint32_t pos_state_next = (position + 1) & coder->pos_mask;
-			const uint32_t next_rep_match_price = cur_and_1_price
-					+ rc_bit_1_price(coder->is_match[state_2][pos_state_next])
-					+ rc_bit_1_price(coder->is_rep[state_2]);
+				const uint32_t offset = cur + 1 + len_test;
 
-			//for (; len_test >= 2; --len_test) {
-			const uint32_t offset = cur + 1 + len_test;
+				while (len_end < offset)
+					coder->opts[++len_end].price = RC_INFINITY_PRICE;
 
-			while (len_end < offset)
-				coder->opts[++len_end].price = RC_INFINITY_PRICE;
+				const uint32_t cur_and_len_price = next_rep_match_price
+						+ get_rep_price(coder, 0, len_test,
+							state_2, pos_state_next);
 
-			const uint32_t cur_and_len_price = next_rep_match_price
-					+ get_rep_price(coder, 0, len_test,
-						state_2, pos_state_next);
-
-			if (cur_and_len_price < coder->opts[offset].price) {
-				coder->opts[offset].price = cur_and_len_price;
-				coder->opts[offset].pos_prev = cur + 1;
-				coder->opts[offset].back_prev = 0;
-				coder->opts[offset].prev_1_is_literal = true;
-				coder->opts[offset].prev_2 = false;
+				if (cur_and_len_price < coder->opts[offset].price) {
+					coder->opts[offset].price = cur_and_len_price;
+					coder->opts[offset].pos_prev = cur + 1;
+					coder->opts[offset].back_prev = 0;
+					coder->opts[offset].prev_1_is_literal = true;
+					coder->opts[offset].prev_2 = false;
+				}
 			}
-			//}
 		}
 	}
 

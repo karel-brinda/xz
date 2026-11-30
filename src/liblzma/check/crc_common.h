@@ -78,9 +78,9 @@ extern const uint64_t lzma_crc64_table[4][256];
 // The x86 CLMUL is used for both CRC32 and CRC64.
 #undef CRC_X86_CLMUL
 
-// Many ARM64 processor have CRC32 instructions.
-// CRC64 could be done with CLMUL but it's not implemented yet.
+// Many ARM64 processors have CRC32 and PMULL (CLMUL) instructions.
 #undef CRC32_ARM64
+#undef CRC64_ARM64_CLMUL
 
 // 64-bit LoongArch has CRC32 instructions.
 #undef CRC32_LOONGARCH
@@ -110,6 +110,17 @@ extern const uint64_t lzma_crc64_table[4][256];
 #		define CRC32_ARCH_OPTIMIZED 1
 #		define CRC32_ARM64 1
 #		define CRC32_GENERIC 1
+#	endif
+#endif
+
+#if defined(__aarch64__) && !defined(WORDS_BIGENDIAN) \
+		&& (defined(__GNUC__) || defined(__clang__)) && !defined(__EDG__) \
+		&& (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES) \
+			|| defined(CRC_ARM64_RUNTIME_DETECTION))
+#	define CRC64_ARCH_OPTIMIZED 1
+#	define CRC64_ARM64_CLMUL 1
+#	if !defined(__ARM_FEATURE_CRYPTO) && !defined(__ARM_FEATURE_AES)
+#		define CRC64_GENERIC 1
 #	endif
 #endif
 
