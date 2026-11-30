@@ -6,6 +6,11 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -355,6 +360,35 @@ gxz_is_normalized(const uint8_t *p, size_t n, gxz_hdr_cb hdr_cb, void *ctx)
 			return false;
 		const uint64_t ones = 0x0101010101010101ULL;
 		const uint64_t high = 0x8080808080808080ULL;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+		{
+			// 32 bytes per step: all in 'A'..'Z' (unsigned range test).
+			const uint8x16_t a = vdupq_n_u8('A');
+			while (y + 32 <= n) {
+				const uint8x16_t v0 = vsubq_u8(vld1q_u8(p + y), a);
+				const uint8x16_t v1 = vsubq_u8(vld1q_u8(p + y + 16), a);
+				if (vmaxvq_u8(vmaxq_u8(v0, v1)) > 'Z' - 'A')
+					break;
+				y += 32;
+			}
+		}
+#elif defined(__SSE2__)
+		{
+			// Signed byte compares: 'A' - 1 < v < 'Z' + 1 (bytes >= 0x80
+			// are negative and fail).
+			const __m128i lo = _mm_set1_epi8('A' - 1), hi = _mm_set1_epi8('Z' + 1);
+			while (y + 32 <= n) {
+				const __m128i v0 = _mm_loadu_si128((const __m128i *)(p + y));
+				const __m128i v1 = _mm_loadu_si128((const __m128i *)(p + y + 16));
+				const __m128i ok = _mm_and_si128(
+						_mm_and_si128(_mm_cmpgt_epi8(v0, lo), _mm_cmplt_epi8(v0, hi)),
+						_mm_and_si128(_mm_cmpgt_epi8(v1, lo), _mm_cmplt_epi8(v1, hi)));
+				if (_mm_movemask_epi8(ok) != 0xFFFF)
+					break;
+				y += 32;
+			}
+		}
+#endif
 		for (;;) {
 			if (y + 8 <= n) {
 				uint64_t w;

@@ -50,9 +50,25 @@ rc_shift_low(lz_enc *e)
 	e->low = (e->low & 0x00FFFFFFu) << 8;
 }
 
+/// Probability update only (dry-run encoders of the MT parse workers need
+/// the adaptive model for pricing, not the range-coder arithmetic).
+static inline void
+prob_update(prob_t *p, uint32_t bit)
+{
+	const uint32_t pv = *p;
+	const uint32_t m = 0u - bit;
+	const uint32_t p0 = pv + ((RC_PROB_ONE - pv) >> RC_MOVE);
+	const uint32_t p1 = pv - (pv >> RC_MOVE);
+	*p = (prob_t)((p0 & ~m) | (p1 & m));
+}
+
 static inline void
 rc_bit(lz_enc *e, prob_t *p, uint32_t bit)
 {
+	if (e->dry) {
+		prob_update(p, bit);
+		return;
+	}
 	const uint32_t pv = *p;
 	const uint32_t bound = (e->range >> RC_PROB_BITS) * pv;
 #ifdef GXZ_DBG_STATS
@@ -172,6 +188,8 @@ rc_bittree_rev(lz_enc *e, prob_t *probs, uint32_t nbits, uint32_t sym)
 static inline void
 rc_direct(lz_enc *e, uint32_t value, uint32_t nbits)
 {
+	if (e->dry)
+		return;   // direct bits carry no model state
 	do {
 #ifdef GXZ_DBG_STATS
 		e->dbg_price += 16;
@@ -407,6 +425,26 @@ lz_literals(lz_enc *e, uint64_t n)
 		uint64_t pos = e->pos;
 		uint32_t state = e->state;
 		uint32_t prev = pos ? buf[pos - 1 - base] : 0;
+		if (e->dry) {
+			while (k-- > 0) {
+				prob_update(&e->m.is_match[state][(uint32_t)pos & psm], 0);
+				const uint32_t ctx = (((uint32_t)pos & lpm) << lc) + (prev >> (8 - lc));
+				prob_t *probs = e->m.literal + 0x300 * ctx;
+				const uint32_t sym = buf[pos - base];
+				uint32_t m = 1;
+				for (int b = 7; b >= 0; --b) {
+					const uint32_t bit = (sym >> b) & 1;
+					prob_update(&probs[m], bit);
+					m = (m << 1) | bit;
+				}
+				state = state < 4 ? 0 : state - 3;
+				prev = sym;
+				++pos;
+			}
+			e->state = state;
+			e->pos = pos;
+			continue;
+		}
 		rc_loc r;
 		rcl_load(&r, e);
 		while (k-- > 0) {

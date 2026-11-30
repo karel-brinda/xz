@@ -315,6 +315,10 @@ sample_neon(const uint8_t *s, size_t n, uint32_t sb, uint32_t *toff,
 }
 #endif
 
+// Prefetch distance (samples) of the head-slot read-modify-writes when
+// linking: 64 hides DRAM latency for the 32 MiB head table on the M1
+// (linking -28% vs. 16 on sp400); GXZ_PFD overrides.
+size_t gxz_pf_dist = 64;
 static int g_simd = -1;   // 0 scalar, 1 sse4.1, 2 avx2, 3 neon
 
 static int
@@ -332,6 +336,9 @@ simd_level(void)
 #elif defined(GXZ_NEON_SIMD)
 	lvl = 3;
 #endif
+	const char *pf = getenv("GXZ_PFD");
+	if (pf && *pf)
+		gxz_pf_dist = (size_t)atoi(pf);
 	const char *ev = getenv("GXZ_SIMD");
 	if (ev && *ev)
 		lvl = atoi(ev) < lvl ? atoi(ev) : lvl;
@@ -410,9 +417,10 @@ gx_dna_link_part(gx_index *ix, uint64_t id0, uint64_t id1, const uint32_t *slots
 			sel[m] = (uint32_t)j;
 			m += (uint32_t)(slots[j] - lo32) < span;
 		}
+		const size_t pfd = gxz_pf_dist;
 		for (size_t i = 0; i < m; ++i) {
-			if (i + 16 < m)
-				__builtin_prefetch(&head[slots[sel[i + 16]]], 1);
+			if (i + pfd < m)
+				__builtin_prefetch(&head[slots[sel[i + pfd]]], 1);
 			const uint32_t j = sel[i];
 			const uint32_t slot = slots[j];
 			const uint64_t id = id0 + j;
@@ -480,9 +488,10 @@ gx_dna_add(gx_index *ix, const uint8_t *buf, uint64_t base, uint64_t a,
 	const uint32_t hsh = ix->s_hshift;
 	uint32_t *head = ix->s_head;
 	const uint32_t a32 = (uint32_t)a;
+	const size_t pfd = gxz_pf_dist;
 	for (size_t j = 0; j < ns; ++j) {
-		if (j + 16 < ns)
-			__builtin_prefetch(&head[KSLOT(tk[j + 16], hsh)], 1);
+		if (j + pfd < ns)
+			__builtin_prefetch(&head[KSLOT(tk[j + pfd], hsh)], 1);
 		const uint32_t km = tk[j];
 		if (km == 0 || km == 0x55555555u || km == 0xAAAAAAAAu
 				|| km == 0xFFFFFFFFu)
@@ -589,9 +598,10 @@ gx_lazy_sample(gx_index *ix, gx_lazy *lz, const uint8_t *buf, uint64_t base,
 	const uint32_t hsh = ix->s_hshift;
 	uint64_t id = ix->s_count;
 	const uint32_t q32 = (uint32_t)q0;
+	const size_t pfd = gxz_pf_dist;
 	for (size_t j = 0; j < ns; ++j) {
-		if (j + 16 < ns)
-			__builtin_prefetch(&ix->s_head[KSLOT(ix->tmp_k[j + 16], hsh)], 1);
+		if (j + pfd < ns)
+			__builtin_prefetch(&ix->s_head[KSLOT(ix->tmp_k[j + pfd], hsh)], 1);
 		link_one(ix, id++, q32 + ix->tmp_off[j], ix->tmp_k[j]);
 	}
 	ix->s_count = id;

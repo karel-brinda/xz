@@ -65,6 +65,7 @@ uint32_t gx_dna_slot(const gx_index *ix, uint32_t key);
 /// in partition `part` of `nparts` (contiguous slot ranges; independent).
 void gx_dna_link_part(gx_index *ix, uint64_t id0, uint64_t id1,
 		const uint32_t *slots, uint32_t part, uint32_t nparts);
+extern size_t gxz_pf_dist;
 /// Resolve the SIMD level once (before spawning threads).
 void gx_dna_simd_init(void);
 
