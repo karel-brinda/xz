@@ -2534,3 +2534,13 @@ endif()
 # Tests are in a separate file so that it's possible to delete the whole
 # "tests" directory and still have a working build, just without the tests.
 include(tests/tests.cmake OPTIONAL)
+
+if(UNIX AND XZ_TOOL_XZ)
+    enable_language(CXX)
+    find_package(ZLIB REQUIRED)
+    find_package(Threads REQUIRED)
+    add_executable(bxz src/bxz/main.cpp)
+    target_include_directories(bxz PRIVATE src/liblzma/api)
+    target_compile_features(bxz PRIVATE cxx_std_17)
+    target_link_libraries(bxz PRIVATE liblzma ZLIB::ZLIB Threads::Threads)
+endif()
