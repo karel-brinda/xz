@@ -2371,6 +2371,38 @@ endif()
 
 
 #############################################################################
+# bxz (Bacterial genome archiver)
+#############################################################################
+
+find_package(ZLIB REQUIRED)
+
+add_executable(bxz
+    src/bxz/compress.c
+    src/bxz/compress.h
+    src/bxz/fasta.c
+    src/bxz/fasta.h
+    src/bxz/main.c
+    src/bxz/ustar.c
+    src/bxz/ustar.h
+)
+
+target_include_directories(bxz PRIVATE
+    src/common
+    src/liblzma/api
+)
+
+target_link_libraries(bxz PRIVATE liblzma libgnu ZLIB::ZLIB)
+
+if(USE_POSIX_THREADS)
+    target_link_libraries(bxz PRIVATE Threads::Threads)
+endif()
+
+install(TARGETS bxz
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+                COMPONENT xz_Runtime)
+
+
+#############################################################################
 # Scripts
 #############################################################################
 
