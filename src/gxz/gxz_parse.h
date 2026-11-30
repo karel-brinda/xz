@@ -48,6 +48,8 @@ typedef struct {
 	double t_text, t_dna;
 	uint64_t cyc_text, cyc_search;
 	bool timing;
+	// Index-count snapshots for concurrent parsers (0 = read the index).
+	uint64_t s_lim, t_lim;
 } gx_parse;
 
 void gx_parse_init(gx_parse *ps, const gc_params *par, gx_index *ix,

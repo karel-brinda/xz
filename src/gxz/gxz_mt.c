@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: 0BSD
-// gxz: continuous-dictionary multi-threaded compression (-T<N>, N > 1).
+// bxz: continuous-dictionary multi-threaded compression (-T<N>, N > 1).
 //
 // One .xz Stream, one Block, one LZMA2 chunk sequence with a single
 // dictionary reset at the start and no state resets: parallelism comes from
 // splitting the *parse* (match finding and symbol choice), not the coding.
-// The stream is processed in waves of WAVE_SLICES slices of SLICE bytes:
-//   1. ingest   (main): genomes are read/normalized into the stream buffer;
-//   2. index    (pool): DNA sampling per interval in parallel, sample ids
-//               assigned in order, chain linking partitioned by head slot
-//               (race-free, order-preserving); text records sequentially;
-//   3. parse    (pool): each slice is parsed by a worker into a list of
-//               explicit-distance symbols, using a dry-run LZMA model seeded
-//               from the coder's model at the start of the wave (prices);
-//   4. code     (main): slices are range-coded in order against the true,
-//               continuous model; distances are remapped to rep codes.
+// The stream is processed in waves of WAVE_SLICES slices of SLICE bytes;
+// three waves are in flight (pipelined):
+//   phase A (all threads)   parse the slices of wave w (dry-run models
+//                           seeded with the coder's model after wave w-1)
+//                           and sample the DNA intervals of wave w+1;
+//   phase B (workers)       place and link the samples of wave w+1
+//                           (chains partitioned into contiguous head-slot
+//                           ranges; race-free and order-preserving),
+//           (main, in parallel) range-code wave w in order against the true
+//                           continuous model, CRC64, ingest wave w+2, and
+//                           index the text bytes of wave w+1.
 // The index only links backwards, so a worker's queries at position x see
 // exactly the data before x: the result is deterministic and independent of
 // the thread count (identical archives for every N > 1).
@@ -27,10 +28,12 @@
 #include <string.h>
 
 // ---------------------------------------------------------------------------
-// Fork-join pool (caller participates as thread 0)
+// Pool: synchronous jobs (caller participates) and asynchronous two-stage
+// jobs run by the workers only (stage 2 starts after all of stage 1).
 // ---------------------------------------------------------------------------
 
 typedef void (*gm_fn)(void *ctx, size_t task, int tid);
+typedef void (*gm_barrier_fn)(void *ctx, int stage);
 
 typedef struct gm_pool gm_pool;
 typedef struct {
@@ -38,26 +41,34 @@ typedef struct {
 	int tid;
 } gm_targ;
 
+#define GM_STAGES 3
+
 struct gm_pool {
-	int n;
+	int n;                  // threads including the caller
 	pthread_t *th;
 	gm_targ *args;
 	pthread_mutex_t mu;
-	pthread_cond_t cv_start, cv_done;
-	gm_fn fn;
+	pthread_cond_t cv_start, cv_done, cv_stage;
+	int nstage;
+	gm_fn fn[GM_STAGES];
+	size_t ntask[GM_STAGES];
+	size_t next[GM_STAGES];
+	int arrived[GM_STAGES];
+	int open[GM_STAGES];
+	gm_barrier_fn barrier;  // run by the last worker finishing stage s
 	void *ctx;
-	size_t ntask;
-	size_t next;
-	int active;
+	int active;             // workers still running the current job
 	unsigned gen;
 	bool quit;
 };
 
 static void
-pool_work(gm_pool *p, gm_fn fn, void *ctx, size_t ntask, int tid)
+pool_work(size_t *next, gm_fn fn, void *ctx, size_t ntask, int tid)
 {
+	if (fn == NULL)
+		return;
 	for (;;) {
-		const size_t t = __atomic_fetch_add(&p->next, 1, __ATOMIC_RELAXED);
+		const size_t t = __atomic_fetch_add(next, 1, __ATOMIC_RELAXED);
 		if (t >= ntask)
 			break;
 		fn(ctx, t, tid);
@@ -77,12 +88,26 @@ pool_main(void *arg)
 		if (p->quit)
 			break;
 		seen = p->gen;
-		gm_fn fn = p->fn;
+		const int ns = p->nstage;
 		void *ctx = p->ctx;
-		const size_t ntask = p->ntask;
-		pthread_mutex_unlock(&p->mu);
-		pool_work(p, fn, ctx, ntask, a->tid);
-		pthread_mutex_lock(&p->mu);
+		for (int st = 0; st < ns; ++st) {
+			gm_fn fn = p->fn[st];
+			const size_t nt = p->ntask[st];
+			pthread_mutex_unlock(&p->mu);
+			pool_work(&p->next[st], fn, ctx, nt, a->tid);
+			pthread_mutex_lock(&p->mu);
+			if (st + 1 < ns) {
+				if (++p->arrived[st] == p->n - 1) {
+					if (p->barrier)
+						p->barrier(ctx, st);
+					p->open[st + 1] = 1;
+					pthread_cond_broadcast(&p->cv_stage);
+				} else {
+					while (!p->open[st + 1])
+						pthread_cond_wait(&p->cv_stage, &p->mu);
+				}
+			}
+		}
 		if (--p->active == 0)
 			pthread_cond_signal(&p->cv_done);
 	}
@@ -98,6 +123,7 @@ pool_init(gm_pool *p, int n)
 	pthread_mutex_init(&p->mu, NULL);
 	pthread_cond_init(&p->cv_start, NULL);
 	pthread_cond_init(&p->cv_done, NULL);
+	pthread_cond_init(&p->cv_stage, NULL);
 	p->th = gxz_malloc((size_t)n * sizeof(pthread_t));
 	p->args = gxz_malloc((size_t)n * sizeof(gm_targ));
 	for (int i = 1; i < n; ++i) {
@@ -109,6 +135,37 @@ pool_init(gm_pool *p, int n)
 }
 
 static void
+pool_launch(gm_pool *p, int nstage, const gm_fn *fn, const size_t *ntask,
+		gm_barrier_fn barrier, void *ctx)
+{
+	pthread_mutex_lock(&p->mu);
+	p->nstage = nstage;
+	for (int s = 0; s < GM_STAGES; ++s) {
+		p->fn[s] = s < nstage ? fn[s] : NULL;
+		p->ntask[s] = s < nstage ? ntask[s] : 0;
+		p->next[s] = 0;
+		p->arrived[s] = 0;
+		p->open[s] = 0;
+	}
+	p->barrier = barrier;
+	p->ctx = ctx;
+	p->active = p->n - 1;
+	++p->gen;
+	pthread_cond_broadcast(&p->cv_start);
+	pthread_mutex_unlock(&p->mu);
+}
+
+static void
+pool_wait(gm_pool *p)
+{
+	pthread_mutex_lock(&p->mu);
+	while (p->active > 0)
+		pthread_cond_wait(&p->cv_done, &p->mu);
+	pthread_mutex_unlock(&p->mu);
+}
+
+/// Synchronous one-stage job: all threads (caller as thread 0).
+static void
 pool_run(gm_pool *p, size_t ntask, gm_fn fn, void *ctx)
 {
 	if (ntask == 0)
@@ -118,20 +175,27 @@ pool_run(gm_pool *p, size_t ntask, gm_fn fn, void *ctx)
 			fn(ctx, t, 0);
 		return;
 	}
-	pthread_mutex_lock(&p->mu);
-	p->fn = fn;
-	p->ctx = ctx;
-	p->ntask = ntask;
-	p->next = 0;
-	p->active = p->n - 1;
-	++p->gen;
-	pthread_cond_broadcast(&p->cv_start);
-	pthread_mutex_unlock(&p->mu);
-	pool_work(p, fn, ctx, ntask, 0);
-	pthread_mutex_lock(&p->mu);
-	while (p->active > 0)
-		pthread_cond_wait(&p->cv_done, &p->mu);
-	pthread_mutex_unlock(&p->mu);
+	pool_launch(p, 1, &fn, &ntask, NULL, ctx);
+	pool_work(&p->next[0], fn, ctx, ntask, 0);
+	pool_wait(p);
+}
+
+/// Asynchronous multi-stage job on the workers only (stage s + 1 starts
+/// after every task of stage s and the barrier action); returns at once.
+static void
+pool_start(gm_pool *p, int nstage, const gm_fn *fn, const size_t *ntask,
+		gm_barrier_fn barrier, void *ctx)
+{
+	if (p->n == 1) {
+		for (int s = 0; s < nstage; ++s) {
+			for (size_t t = 0; t < ntask[s]; ++t)
+				fn[s](ctx, t, 0);
+			if (s + 1 < nstage && barrier)
+				barrier(ctx, s);
+		}
+		return;
+	}
+	pool_launch(p, nstage, fn, ntask, barrier, ctx);
 }
 
 static void
@@ -146,12 +210,13 @@ pool_free(gm_pool *p)
 	pthread_mutex_destroy(&p->mu);
 	pthread_cond_destroy(&p->cv_start);
 	pthread_cond_destroy(&p->cv_done);
+	pthread_cond_destroy(&p->cv_stage);
 	free(p->th);
 	free(p->args);
 }
 
 // ---------------------------------------------------------------------------
-// Compressor state
+// State
 // ---------------------------------------------------------------------------
 
 typedef struct {
@@ -159,13 +224,32 @@ typedef struct {
 	gx_parse ps;
 	uint32_t *toff, *tk;    // sampling arena (appended per segment)
 	size_t tn, tcap;
-	uint64_t n_lookups, n_hits;
 } gm_worker;
 
 typedef struct {
 	size_t worker;          // which worker arena holds the samples
 	size_t off, cnt;        // range in that arena
 } gm_samp;
+
+typedef struct {
+	bool used;
+	uint64_t ws, we;        // stream range
+	size_t g0, g1;          // genome indices [g0, g1)
+	bool last;              // ends with the ustar EOF marker
+	uint64_t raw;           // raw input bytes of its genomes
+	gx_segs dna;            // DNA intervals collected during ingest
+	gx_segs segs;           // text/DNA segments with index ids
+	size_t *dseg;           // indices of DNA segments in segs
+	size_t ndseg, dseg_cap;
+	gm_samp *samp;
+	size_t samp_cap;
+	uint64_t sid0;          // first sample id of the wave
+	uint32_t *wkeys;        // head slot per sample id
+	size_t wkeys_cap, wkeys_n;
+	size_t gnext;           // first genome index to ingest
+	lz_rec *recs;           // per slice
+	size_t ns, nrecs;
+} gm_wave;
 
 typedef struct {
 	gc_params par;
@@ -181,21 +265,16 @@ typedef struct {
 	gxz_xzw w;
 	gm_pool pool;
 	gm_worker *wk;
-	gx_segs dna, segs;
-	gm_samp *samp;          // per DNA segment of the wave
-	size_t samp_cap;
-	uint32_t *wkeys;        // head slot per sample id of the wave
-	size_t wkeys_cap;
-	lz_rec *recs;           // per slice of the wave
-	size_t nrecs;
-	// current wave (for task callbacks)
-	uint64_t ws, we, sid0;
-	size_t *dseg;           // indices of DNA segments in segs
-	size_t ndseg, dseg_cap;
-	lz_model snap;          // coder model at wave start
+	gm_wave wave[4];
+	gm_wave *pparse;        // wave parsed by the current job
+	gm_wave *pidx;          // wave indexed by the current job
+	gm_wave *ping;          // wave ingested by the current job (async)
+	struct gm_input *in;    // input cursor for the ingest task
+	size_t ing_g1;          // planned genome range end for the ingest task
+	uint64_t lim_s, lim_t;  // index-count snapshots for parse tasks
+	lz_model snap;          // coder model at the start of the parsed wave
 	uint32_t snap_state, snap_reps[4];
-	double t_ingest, t_index, t_parse, t_code;
-	double t_sample, t_place, t_link, t_textidx;
+	double t_ingest, t_a, t_b, t_code, t_wait;
 } gm_comp;
 
 static void
@@ -208,15 +287,16 @@ gm_open(gm_comp *c, const gc_params *par, const char *path, int nth)
 	const char *ev = getenv("GXZ_SLICE");
 	if (ev && *ev)
 		sl = (uint32_t)strtoul(ev, NULL, 0);
-	c->slice = (uint64_t)(sl ? sl : 8) << 20;
+	c->slice = (uint64_t)(sl ? sl : 2) << 20;
 	ev = getenv("GXZ_WAVE");
 	c->wave_slices = (ev && *ev) ? (uint32_t)strtoul(ev, NULL, 0) : 8;
 	if (c->wave_slices < 1)
 		c->wave_slices = 1;
 	ev = getenv("GXZ_WARM");
-	c->warm = (uint64_t)((ev && *ev) ? strtoul(ev, NULL, 0) : 1024) << 10;
-	c->cap = (size_t)par->dict + 3 * (size_t)c->slice * c->wave_slices
-			+ (64u << 20);
+	c->warm = (uint64_t)((ev && *ev) ? strtoul(ev, NULL, 0) : 0) << 10;
+	// Window + four waves in flight + one large genome.
+	c->cap = (size_t)par->dict + 4 * (size_t)c->slice * c->wave_slices
+			+ (96u << 20);
 	c->sb = gxz_malloc(c->cap + 64);
 	lz_init(&c->e, par->lc, par->lp, par->pb, 0xE0);
 	c->e.buf = c->sb;
@@ -244,6 +324,8 @@ gm_ensure_space(gm_comp *c, size_t need)
 {
 	if ((size_t)(c->end - c->base) + need <= c->cap)
 		return;
+	// Keep the dictionary window before the coder position (all later data
+	// belongs to waves in flight).
 	uint64_t keep = c->e.pos > c->par.dict ? c->e.pos - c->par.dict : 0;
 	keep &= ~(uint64_t)63;
 	if (keep < c->base)
@@ -266,9 +348,10 @@ hdr_cb_mt(void *ctx, size_t hs, size_t he)
 	s->seq_start = s->payload_at + he + 1;
 }
 
-/// Place one genome into the stream buffer (no encoding). Returns raw bytes.
+/// Place one genome into the stream buffer; DNA intervals go to `dna`.
 static uint64_t
-gm_ingest(gm_comp *c, const char *name, const char *path, gxz_rawbuf *scratch)
+gm_ingest_one(gm_comp *c, gx_segs *dna, const char *name, const char *path,
+		gxz_rawbuf *scratch)
 {
 	uint8_t hdrbuf[4 * GXZ_TAR_BLOCK + 8192];
 	const size_t hl = gxz_tar_header(hdrbuf, sizeof(hdrbuf), name, 0);
@@ -283,7 +366,6 @@ gm_ingest(gm_comp *c, const char *name, const char *path, gxz_rawbuf *scratch)
 	const uint64_t start = c->end;
 	const uint64_t payload_at = start + hl;
 	uint8_t *dst = c->sb + (payload_at - c->base);
-	gx_segs *dna = &c->dna;
 	size_t len;
 	if (gz) {
 		len = gx_normalize_member(scratch->raw, raw_len, dst, payload_at, dna);
@@ -312,18 +394,16 @@ gm_ingest(gm_comp *c, const char *name, const char *path, gxz_rawbuf *scratch)
 	const size_t pad = (GXZ_TAR_BLOCK - len % GXZ_TAR_BLOCK) % GXZ_TAR_BLOCK;
 	memset(dst + len, 0, pad + 64);
 	c->end = payload_at + len + pad;
-	gxz_xzw_data(&c->w, c->sb + (start - c->base), (size_t)(c->end - start));
 	return gz ? raw_len : fsize;
 }
 
-// --- index phase -------------------------------------------------------------
+// --- index tasks ---------------------------------------------------------------
 
 static void
-task_sample(void *ctx, size_t k, int tid)
+task_sample_w(gm_comp *c, gm_wave *v, size_t k, int tid)
 {
-	gm_comp *c = ctx;
 	gm_worker *w = &c->wk[tid];
-	const gx_seg *g = &c->segs.v[c->dseg[k]];
+	const gx_seg *g = &v->segs.v[v->dseg[k]];
 	const size_t n = (size_t)(g->b - g->a);
 	if (w->tn + n + 64 > w->tcap) {
 		w->tcap = (w->tn + n + 64) * 2;
@@ -332,50 +412,84 @@ task_sample(void *ctx, size_t k, int tid)
 	}
 	const size_t cnt = gx_dna_sample(c->sb + (g->a - c->base), n,
 			c->par.samp_bits, w->toff + w->tn, w->tk + w->tn);
-	c->samp[k].worker = (size_t)tid;
-	c->samp[k].off = w->tn;
-	c->samp[k].cnt = cnt;
+	v->samp[k].worker = (size_t)tid;
+	v->samp[k].off = w->tn;
+	v->samp[k].cnt = cnt;
 	w->tn += cnt;
 }
 
+/// Build segments and DNA segment list of a freshly ingested wave.
 static void
-task_place(void *ctx, size_t k, int tid)
+wave_segments(gm_wave *v)
 {
-	(void)tid;
-	gm_comp *c = ctx;
-	const gx_seg *g = &c->segs.v[c->dseg[k]];
-	const gm_samp *sm = &c->samp[k];
-	const gm_worker *w = &c->wk[sm->worker];
-	const uint32_t a32 = (uint32_t)g->a;
-	const uint32_t mask = c->ix.s_mask;
-	for (size_t j = 0; j < sm->cnt; ++j) {
-		const uint64_t id = g->id0 + j;
-		c->ix.s_rec[id & mask].pos = a32 + w->toff[sm->off + j];
-		c->ix.s_rec[id & mask].key = w->tk[sm->off + j];
-		c->wkeys[id - c->sid0] = gx_dna_slot(&c->ix, w->tk[sm->off + j]);
+	gx_segs *sg = &v->segs;
+	sg->n = 0;
+	uint64_t x = v->ws;
+	for (size_t i = 0; i < v->dna.n; ++i) {
+		gx_segs_push(sg, x, v->dna.v[i].a, 0);
+		gx_segs_push(sg, v->dna.v[i].a, v->dna.v[i].b, 1);
+		x = v->dna.v[i].b;
+	}
+	gx_segs_push(sg, x, v->we, 0);
+	v->dna.n = 0;
+	v->ndseg = 0;
+	for (size_t i = 0; i < sg->n; ++i) {
+		if (!sg->v[i].dna)
+			continue;
+		if (v->ndseg == v->dseg_cap) {
+			v->dseg_cap = v->dseg_cap ? 2 * v->dseg_cap : 1024;
+			v->dseg = gxz_realloc(v->dseg, v->dseg_cap * sizeof(size_t));
+		}
+		v->dseg[v->ndseg++] = i;
+	}
+	if (v->ndseg > v->samp_cap) {
+		v->samp_cap = v->ndseg * 2;
+		v->samp = gxz_realloc(v->samp, v->samp_cap * sizeof(gm_samp));
 	}
 }
 
+/// After sampling: assign sample ids in stream order (main thread).
 static void
-task_link(void *ctx, size_t part, int tid)
+wave_assign_ids(gm_comp *c, gm_wave *v)
 {
-	(void)tid;
-	gm_comp *c = ctx;
-	gx_dna_link_part(&c->ix, c->sid0, c->ix.s_count, c->wkeys,
-			(uint32_t)part, (uint32_t)c->nth);
+	v->sid0 = c->ix.s_count;
+	uint64_t id = v->sid0;
+	for (size_t k = 0; k < v->ndseg; ++k) {
+		gx_seg *g = &v->segs.v[v->dseg[k]];
+		g->id0 = id;
+		id += v->samp[k].cnt;
+		g->id1 = id;
+	}
+	const size_t nw = (size_t)(id - v->sid0);
+	v->wkeys_n = nw;
+	if (nw > v->wkeys_cap) {
+		v->wkeys_cap = nw + nw / 2 + 1024;
+		free(v->wkeys);
+		v->wkeys = gxz_malloc(v->wkeys_cap * sizeof(uint32_t));
+	}
+	c->ix.s_count = id;
 }
 
-// --- parse phase -------------------------------------------------------------
+static void
+wave_text_index(gm_comp *c, gm_wave *v)
+{
+	for (size_t i = 0; i < v->segs.n; ++i) {
+		gx_seg *g = &v->segs.v[i];
+		if (!g->dna)
+			g->id0 = gx_text_add(&c->ix, c->sb, c->base, g->a, g->b);
+	}
+}
+
+// --- parse tasks ---------------------------------------------------------------
 
 static void
-task_parse(void *ctx, size_t k, int tid)
+parse_slice(gm_comp *c, gm_wave *v, size_t k, int tid)
 {
-	gm_comp *c = ctx;
 	gm_worker *w = &c->wk[tid];
 	lz_enc *e = &w->e;
-	const uint64_t s = c->ws + (uint64_t)k * c->slice;
-	const uint64_t t = s + c->slice < c->we ? s + c->slice : c->we;
-	// Seed the dry-run model with the coder's state at the wave start.
+	const uint64_t s = v->ws + (uint64_t)k * c->slice;
+	const uint64_t t = s + c->slice < v->we ? s + c->slice : v->we;
+	// Seed the dry-run model with the coder's state before this wave.
 	memcpy(&e->m, &c->snap, sizeof(e->m));
 	e->state = c->snap_state;
 	memcpy(e->reps, c->snap_reps, sizeof(e->reps));
@@ -384,42 +498,30 @@ task_parse(void *ctx, size_t k, int tid)
 	e->buf = c->sb;
 	e->base = c->base;
 	e->chunk_open = false;
-	lz_rec *r = &c->recs[k];
+	lz_rec *r = &v->recs[k];
 	r->n = 0;
 	gx_parse *ps = &w->ps;
 	ps->sb = c->sb;
 	ps->base = c->base;
-	// Warm-up: slices after the first of the wave first dry-parse the
-	// preceding bytes of this wave (unrecorded) to adapt prices and reps.
+	ps->s_lim = c->lim_s;
+	ps->t_lim = c->lim_t;
+	// Optional warm-up: dry-parse the preceding bytes of this wave
+	// (unrecorded) to adapt prices and reps.
 	uint64_t s0 = s;
-	if (k > 0 && c->warm) {
-		s0 = s - c->warm < c->ws ? c->ws : s - c->warm;
-		// Start at a segment boundary so that text/DNA state is clean.
-		size_t lo = 0, hi = c->segs.n;
-		while (lo < hi) {
-			const size_t mid = (lo + hi) / 2;
-			if (c->segs.v[mid].b <= s0)
-				lo = mid + 1;
-			else
-				hi = mid;
-		}
-		if (lo < c->segs.n && c->segs.v[lo].a > s0)
-			s0 = c->segs.v[lo].a;
-		if (s0 > s)
-			s0 = s;
-	}
+	if (k > 0 && c->warm)
+		s0 = s - c->warm < v->ws ? v->ws : s - c->warm;
 	e->pos = s0;
 	e->rec = s0 < s ? NULL : r;
-	size_t lo = 0, hi = c->segs.n;
+	size_t lo = 0, hi = v->segs.n;
 	while (lo < hi) {
 		const size_t mid = (lo + hi) / 2;
-		if (c->segs.v[mid].b <= s0)
+		if (v->segs.v[mid].b <= s0)
 			lo = mid + 1;
 		else
 			hi = mid;
 	}
-	for (size_t i = lo; i < c->segs.n && c->segs.v[i].a < t; ++i) {
-		const gx_seg *g = &c->segs.v[i];
+	for (size_t i = lo; i < v->segs.n && v->segs.v[i].a < t; ++i) {
+		const gx_seg *g = &v->segs.v[i];
 		// Parse up to the slice start without recording, then record.
 		for (int phase = 0; phase < 2; ++phase) {
 			const uint64_t lim = phase == 0 ? s : t;
@@ -451,7 +553,87 @@ task_parse(void *ctx, size_t k, int tid)
 	e->rec = NULL;
 }
 
-// --- code phase ----------------------------------------------------------------
+static void ingest_planned(gm_comp *c, gm_wave *v, struct gm_input *in,
+		size_t g1);
+
+/// Stage 0 of the pipeline job. Task order: [ingest], [text index],
+/// parse slices, sample segments (long single tasks first).
+static void
+task_stage0(void *ctx, size_t t, int tid)
+{
+	gm_comp *c = ctx;
+	if (c->ping) {
+		if (t == 0) {
+			ingest_planned(c, c->ping, c->in, c->ing_g1);
+			return;
+		}
+		--t;
+	}
+	if (c->pidx) {
+		if (t == 0) {
+			wave_text_index(c, c->pidx);
+			return;
+		}
+		--t;
+	}
+	if (c->pparse) {
+		if (t < c->pparse->ns) {
+			parse_slice(c, c->pparse, t, tid);
+			return;
+		}
+		t -= c->pparse->ns;
+	}
+	task_sample_w(c, c->pidx, t, tid);
+}
+
+static void
+task_sample_only(void *ctx, size_t t, int tid)
+{
+	gm_comp *c = ctx;
+	task_sample_w(c, c->pidx, t, tid);
+}
+
+static void
+task_place_idx(void *ctx, size_t k, int tid)
+{
+	(void)tid;
+	gm_comp *c = ctx;
+	gm_wave *v = c->pidx;
+	const gx_seg *g = &v->segs.v[v->dseg[k]];
+	const gm_samp *sm = &v->samp[k];
+	const gm_worker *w = &c->wk[sm->worker];
+	const uint32_t a32 = (uint32_t)g->a;
+	const uint32_t mask = c->ix.s_mask;
+	for (size_t j = 0; j < sm->cnt; ++j) {
+		const uint64_t id = g->id0 + j;
+		gx_srec *r = &c->ix.s_rec[id & mask];
+		r->pos = a32 + w->toff[sm->off + j];
+		r->key = w->tk[sm->off + j];
+		v->wkeys[id - v->sid0] = gx_dna_slot(&c->ix, r->key);
+	}
+}
+
+static void
+task_link_idx(void *ctx, size_t part, int tid)
+{
+	(void)tid;
+	gm_comp *c = ctx;
+	gm_wave *v = c->pidx;
+	gx_dna_link_part(&c->ix, v->sid0, v->sid0 + (uint64_t)(v->wkeys_n),
+			v->wkeys, (uint32_t)part, (uint32_t)c->nth);
+}
+
+static void wave_assign_ids(gm_comp *c, gm_wave *v);
+
+static void
+barrier_ids(void *ctx, int stage)
+{
+	gm_comp *c = ctx;
+	if (stage == 0 && c->pidx)
+		wave_assign_ids(c, c->pidx);
+}
+
+// --- code ------------------------------------------------------------------------
 
 static void
 code_records(gm_comp *c, const lz_rec *r)
@@ -494,108 +676,24 @@ code_records(gm_comp *c, const lz_rec *r)
 }
 
 static void
-gm_encode_wave(gm_comp *c, uint64_t ws, uint64_t we)
+code_wave(gm_comp *c, gm_wave *v)
 {
-	double t0 = gxz_now();
-	// Segments of the wave.
-	gx_segs *sg = &c->segs;
-	sg->n = 0;
-	uint64_t x = ws;
-	for (size_t i = 0; i < c->dna.n; ++i) {
-		gx_segs_push(sg, x, c->dna.v[i].a, 0);
-		gx_segs_push(sg, c->dna.v[i].a, c->dna.v[i].b, 1);
-		x = c->dna.v[i].b;
-	}
-	gx_segs_push(sg, x, we, 0);
-	c->dna.n = 0;
-	c->ndseg = 0;
-	for (size_t i = 0; i < sg->n; ++i) {
-		if (!sg->v[i].dna)
-			continue;
-		if (c->ndseg == c->dseg_cap) {
-			c->dseg_cap = c->dseg_cap ? 2 * c->dseg_cap : 1024;
-			c->dseg = gxz_realloc(c->dseg, c->dseg_cap * sizeof(size_t));
-		}
-		c->dseg[c->ndseg++] = i;
-	}
-	if (c->ndseg > c->samp_cap) {
-		c->samp_cap = c->ndseg * 2;
-		c->samp = gxz_realloc(c->samp, c->samp_cap * sizeof(gm_samp));
-	}
-	// Index: sample (parallel), assign ids (ordered), place + link (parallel).
-	for (int i = 0; i < c->nth; ++i)
-		c->wk[i].tn = 0;
-	double ta = gxz_now();
-	pool_run(&c->pool, c->ndseg, task_sample, c);
-	double tb = gxz_now();
-	c->sid0 = c->ix.s_count;
-	uint64_t id = c->sid0;
-	for (size_t k = 0; k < c->ndseg; ++k) {
-		gx_seg *g = &sg->v[c->dseg[k]];
-		g->id0 = id;
-		id += c->samp[k].cnt;
-		g->id1 = id;
-	}
-	const size_t nw = (size_t)(id - c->sid0);
-	if (nw > c->wkeys_cap) {
-		c->wkeys_cap = nw + nw / 2 + 1024;
-		free(c->wkeys);
-		c->wkeys = gxz_malloc(c->wkeys_cap * sizeof(uint32_t));
-	}
-	pool_run(&c->pool, c->ndseg, task_place, c);
-	c->ix.s_count = id;
-	double tc = gxz_now();
-	pool_run(&c->pool, (size_t)c->nth, task_link, c);
-	double td = gxz_now();
-	for (size_t i = 0; i < sg->n; ++i) {
-		gx_seg *g = &sg->v[i];
-		if (!g->dna)
-			g->id0 = gx_text_add(&c->ix, c->sb, c->base, g->a, g->b);
-	}
-	double t1 = gxz_now();
-	c->t_sample += tb - ta;
-	c->t_place += tc - tb;
-	c->t_link += td - tc;
-	c->t_textidx += t1 - td;
-	// Parse slices in parallel.
-	const size_t ns = (size_t)((we - ws + c->slice - 1) / c->slice);
-	if (ns > c->nrecs) {
-		c->recs = gxz_realloc(c->recs, ns * sizeof(lz_rec));
-		memset(c->recs + c->nrecs, 0, (ns - c->nrecs) * sizeof(lz_rec));
-		c->nrecs = ns;
-	}
-	memcpy(&c->snap, &c->e.m, sizeof(c->snap));
-	c->snap_state = c->e.state;
-	memcpy(c->snap_reps, c->e.reps, sizeof(c->snap_reps));
-	c->ws = ws;
-	c->we = we;
-	c->e.buf = c->sb;
-	c->e.base = c->base;
-	pool_run(&c->pool, ns, task_parse, c);
-	double t2 = gxz_now();
-	// Code in order (each slice must end exactly at its boundary).
-	for (size_t k = 0; k < ns; ++k) {
-		code_records(c, &c->recs[k]);
-		const uint64_t t = ws + (uint64_t)(k + 1) * c->slice < we
-				? ws + (uint64_t)(k + 1) * c->slice : we;
+	for (size_t k = 0; k < v->ns; ++k) {
+		code_records(c, &v->recs[k]);
+		const uint64_t t = v->ws + (uint64_t)(k + 1) * c->slice < v->we
+				? v->ws + (uint64_t)(k + 1) * c->slice : v->we;
 		if (c->e.pos != t)
 			gxz_die("internal error: slice %zu/%zu of wave [%llu, %llu) "
-					"ends at %llu, expected %llu", k, ns,
-					(unsigned long long)ws, (unsigned long long)we,
+					"ends at %llu, expected %llu", k, v->ns,
+					(unsigned long long)v->ws, (unsigned long long)v->we,
 					(unsigned long long)c->e.pos,
 					(unsigned long long)t);
 	}
-	if (c->e.pos != we)
-		gxz_die("internal error: coder position %llu != wave end %llu",
-				(unsigned long long)c->e.pos, (unsigned long long)we);
+	gxz_xzw_data(&c->w, c->sb + (v->ws - c->base), (size_t)(v->we - v->ws));
 	if (c->e.out_len) {
 		gxz_xzw_lzma2(&c->w, c->e.out, c->e.out_len);
 		lz_consume_out(&c->e);
 	}
-	double t3 = gxz_now();
-	c->t_index += t1 - t0;
-	c->t_parse += t2 - t1;
-	c->t_code += t3 - t2;
 }
 
 static uint64_t
@@ -603,6 +701,20 @@ gm_out_bytes(const gm_comp *c)
 {
 	return c->w.file_bytes + c->e.out_len
 			+ (c->e.chunk_open ? lz_chunk_bytes(&c->e) : 0);
+}
+
+static void
+wave_free(gm_wave *v)
+{
+	for (size_t k = 0; k < v->nrecs; ++k)
+		free(v->recs[k].v);
+	free(v->recs);
+	free(v->samp);
+	free(v->wkeys);
+	free(v->dseg);
+	free(v->dna.v);
+	free(v->segs.v);
+	memset(v, 0, sizeof(*v));
 }
 
 static uint64_t
@@ -620,13 +732,11 @@ gm_close(gm_comp *c)
 			hit += c->wk[i].ps.n_anchor_hits;
 		}
 		fprintf(stderr, "bxz-mt: %d threads, slice %llu MiB x %u; ingest %.2f s, "
-				"index %.2f s, parse %.2f s, code %.2f s; anchors %llu/%llu\n",
+				"phase A (parse+sample) %.2f s, phase B index %.2f s "
+				"(code %.2f s, wait %.2f s); anchors %llu/%llu\n",
 				c->nth, (unsigned long long)(c->slice >> 20), c->wave_slices,
-				c->t_ingest, c->t_index, c->t_parse, c->t_code,
+				c->t_ingest, c->t_a, c->t_b, c->t_code, c->t_wait,
 				(unsigned long long)hit, (unsigned long long)look);
-		fprintf(stderr, "bxz-mt: index = sample %.2f + place %.2f + link %.2f "
-				"+ text %.2f s\n", c->t_sample, c->t_place, c->t_link,
-				c->t_textidx);
 	}
 	pool_free(&c->pool);
 	for (int i = 0; i < c->nth; ++i) {
@@ -636,17 +746,11 @@ gm_close(gm_comp *c)
 		free(c->wk[i].tk);
 	}
 	free(c->wk);
-	for (size_t k = 0; k < c->nrecs; ++k)
-		free(c->recs[k].v);
-	free(c->recs);
-	free(c->samp);
-	free(c->wkeys);
-	free(c->dseg);
+	for (int i = 0; i < 4; ++i)
+		wave_free(&c->wave[i]);
 	gx_index_free(&c->ix);
 	lz_free(&c->e);
 	free(c->sb);
-	free(c->dna.v);
-	free(c->segs.v);
 	memset(c, 0, sizeof(*c));
 	return bytes;
 }
@@ -679,6 +783,258 @@ batch_dir(const char *dir, size_t k)
 	return p;
 }
 
+typedef struct gm_input {
+	const gxz_options *opt;
+	const char *const *genomes;
+	size_t n;
+	const char *dir;
+	gxz_rawbuf rb;
+	gxz_stats *st;
+} gm_input;
+
+/// Choose the genomes of the next wave (main thread): returns the end of
+/// the genome range, the buffer space it may need, and whether any input is
+/// gzip-compressed (then it is ingested synchronously).
+static size_t
+plan_wave(gm_comp *c, gm_input *in, size_t gi, size_t *need, bool *any_gz)
+{
+	const gxz_options *opt = in->opt;
+	uint64_t wave = c->slice * c->wave_slices;
+	if (opt->batch_size > 0) {
+		// First wave of an archive: one genome (calibrates the ratio);
+		// then the predicted remaining budget minus what is in flight.
+		uint64_t want = 0;
+		if (c->e.pos > 0) {
+			const uint64_t out = gm_out_bytes(c);
+			const double r = (double)out / (double)c->e.pos;
+			double left = out < opt->batch_size
+					? (double)(opt->batch_size - out) : 0.0;
+			left -= r * (double)(c->end - c->e.pos);
+			want = (r > 0 && left > 0) ? (uint64_t)(left / r) : 0;
+		}
+		if (want < wave)
+			wave = want;
+	}
+	size_t g = gi, nd = 4096;
+	uint64_t tot = 0;
+	*any_gz = false;
+	while (g < in->n && (tot < wave || g == gi)) {
+		uint64_t fsize;
+		if (gxz_probe_file(in->genomes[g], &fsize))
+			*any_gz = true;
+		tot += fsize + GXZ_TAR_BLOCK;
+		nd += 4 * GXZ_TAR_BLOCK + 8192 + gxz_norm_bound((size_t)fsize)
+				+ GXZ_TAR_BLOCK + 2048;
+		++g;
+	}
+	*need = nd;
+	return g;
+}
+
+/// Ingest genomes [in cursor, g1) into wave v (+ EOF after the last genome).
+static void
+ingest_planned(gm_comp *c, gm_wave *v, gm_input *in, size_t g1)
+{
+	v->used = true;
+	v->ws = c->end;
+	v->g0 = v->g1 = 0;
+	v->raw = 0;
+	v->dna.n = 0;
+	size_t gi = v->gnext;
+	v->g0 = gi;
+	while (gi < g1) {
+		if (gi + 1 < in->n)
+			gxz_prefetch_file(in->genomes[gi + 1]);
+		char *name = gxz_member_name(in->genomes[gi], in->dir);
+		const uint64_t rb = gm_ingest_one(c, &v->dna, name,
+				in->genomes[gi], &in->rb);
+		v->raw += rb;
+		free(name);
+		++gi;
+	}
+	v->g1 = gi;
+	v->last = gi == in->n;
+	if (v->last) {
+		gm_ensure_space(c, 2048);
+		memset(c->sb + (c->end - c->base), 0, 1024 + 64);
+		c->end += 1024;
+	}
+	v->we = c->end;
+	wave_segments(v);
+	v->ns = (size_t)((v->we - v->ws + c->slice - 1) / c->slice);
+	if (v->ns > v->nrecs) {
+		v->recs = gxz_realloc(v->recs, v->ns * sizeof(lz_rec));
+		memset(v->recs + v->nrecs, 0, (v->ns - v->nrecs) * sizeof(lz_rec));
+		v->nrecs = v->ns;
+	}
+}
+
+/// End the archive right after the coded data with the ustar EOF marker,
+/// coded directly (one literal and a distance-1 copy).
+static void
+encode_eof(gm_comp *c)
+{
+	gm_ensure_space(c, 2048);
+	const uint64_t at = c->e.pos;
+	uint8_t *p = c->sb + (at - c->base);
+	memset(p, 0, 1024 + 64);
+	c->end = at + 1024;
+	c->e.buf = c->sb;
+	c->e.base = c->base;
+	lz_literal(&c->e);
+	lz_copy(&c->e, 1, 1023);
+	gxz_xzw_data(&c->w, p, 1024);
+	if (c->e.out_len) {
+		gxz_xzw_lzma2(&c->w, c->e.out, c->e.out_len);
+		lz_consume_out(&c->e);
+	}
+}
+
+/// Launch the pipeline job: parse `pp`, index `pi`, ingest into `pg` (async
+/// when no gzip input), all on the workers.
+static void
+launch_job(gm_comp *c, gm_wave *pp, gm_wave *pi, gm_wave *pg, size_t g1)
+{
+	c->pparse = pp;
+	c->pidx = pi;
+	c->ping = pg;
+	c->ing_g1 = g1;
+	c->lim_s = c->ix.s_count;
+	c->lim_t = c->ix.t_count;
+	memcpy(&c->snap, &c->e.m, sizeof(c->snap));
+	c->snap_state = c->e.state;
+	memcpy(c->snap_reps, c->e.reps, sizeof(c->snap_reps));
+	for (int i = 0; i < c->nth; ++i)
+		c->wk[i].tn = 0;
+	gm_fn fn[3] = { task_stage0, task_place_idx, task_link_idx };
+	size_t nt[3];
+	nt[0] = (pg ? 1 : 0) + (pi ? 1 : 0) + (pp ? pp->ns : 0)
+			+ (pi ? pi->ndseg : 0);
+	nt[1] = pi ? pi->ndseg : 0;
+	nt[2] = pi ? (size_t)c->nth : 0;
+	pool_start(&c->pool, pi ? 3 : 1, fn, nt, barrier_ids, c);
+}
+
+/// Plan the next wave at *gi and make room for it (main thread, no job
+/// running). Gzip inputs are ingested synchronously here (*pg = NULL);
+/// otherwise *pg = v for asynchronous ingest by the next job.
+static void
+prepare_ingest(gm_comp *c, gm_wave *v, gm_input *in, size_t *gi,
+		gm_wave **pg, size_t *g1)
+{
+	size_t need;
+	bool gz;
+	*g1 = plan_wave(c, in, *gi, &need, &gz);
+	gm_ensure_space(c, need);
+	v->gnext = *gi;
+	*gi = *g1;
+	if (gz) {
+		ingest_planned(c, v, in, *g1);
+		in->st->fasta_bytes += v->raw;
+		*pg = NULL;
+	} else {
+		*pg = v;
+	}
+}
+
+/// Compress genomes [*gi, n) into one archive; returns at the end of the
+/// input or at a batch cut (genome index of the next archive in *gi).
+/// Pipeline invariant at the top of iteration w: wave w parsed, wave w+1
+/// indexed, wave w+2 ingested (when they exist).
+static void
+run_archive(gm_comp *c, gm_input *in, size_t *gi, bool *cut)
+{
+	const gxz_options *opt = in->opt;
+	c->in = in;
+	*cut = false;
+	gm_wave *W = c->wave;
+	for (int i = 0; i < 4; ++i)
+		W[i].used = false;
+	gm_wave *pg;
+	size_t g1;
+	// Prologue: ingest and index wave 0; ingest wave 1.
+	prepare_ingest(c, &W[0], in, gi, &pg, &g1);
+	if (pg) {
+		ingest_planned(c, &W[0], in, g1);
+		in->st->fasta_bytes += W[0].raw;
+	}
+	c->pidx = &W[0];
+	for (int i = 0; i < c->nth; ++i)
+		c->wk[i].tn = 0;
+	pool_run(&c->pool, W[0].ndseg, task_sample_only, c);
+	wave_assign_ids(c, &W[0]);
+	pool_run(&c->pool, W[0].ndseg, task_place_idx, c);
+	pool_run(&c->pool, (size_t)c->nth, task_link_idx, c);
+	wave_text_index(c, &W[0]);
+	if (!W[0].last) {
+		prepare_ingest(c, &W[1], in, gi, &pg, &g1);
+		if (pg) {
+			ingest_planned(c, &W[1], in, g1);
+			in->st->fasta_bytes += W[1].raw;
+		}
+	}
+	// Prologue job: parse wave 0, index wave 1, ingest wave 2.
+	{
+		gm_wave *pi = W[0].last ? NULL : &W[1];
+		pg = NULL;
+		g1 = 0;
+		if (pi && !W[1].last)
+			prepare_ingest(c, &W[2], in, gi, &pg, &g1);
+		c->e.buf = c->sb;
+		c->e.base = c->base;
+		launch_job(c, &W[0], pi, pg, g1);
+		pool_wait(&c->pool);
+		if (pg)
+			in->st->fasta_bytes += pg->raw;
+	}
+	for (size_t w = 0;; ++w) {
+		gm_wave *cur = &W[w & 3];
+		gm_wave *nxt = &W[(w + 1) & 3];
+		gm_wave *idx = &W[(w + 2) & 3];
+		gm_wave *ing = &W[(w + 3) & 3];
+		gm_wave *pp = (!cur->last && nxt->used) ? nxt : NULL;
+		gm_wave *pi = (pp && !nxt->last && idx->used) ? idx : NULL;
+		pg = NULL;
+		g1 = 0;
+		if (pi && !idx->last)
+			prepare_ingest(c, ing, in, gi, &pg, &g1);
+		else
+			ing->used = false;
+		c->e.buf = c->sb;
+		c->e.base = c->base;
+		const bool job = pp || pi || pg;
+		if (job)
+			launch_job(c, pp, pi, pg, g1);
+		const double tc = gxz_now();
+		code_wave(c, cur);
+		c->t_code += gxz_now() - tc;
+		if (!cur->last && opt->batch_size > 0
+				&& gm_out_bytes(c) >= opt->batch_size)
+			*cut = true;
+		const double tw = gxz_now();
+		if (job)
+			pool_wait(&c->pool);
+		c->t_wait += gxz_now() - tw;
+		if (pg)
+			in->st->fasta_bytes += pg->raw;
+		if (cur->last)
+			return;
+		if (*cut) {
+			// The next archive restarts at the first genome after cur;
+			// genomes ingested ahead are re-read there.
+			*gi = cur->g1;
+			for (int k = 1; k <= 3; ++k) {
+				gm_wave *v = &W[(w + (size_t)k) & 3];
+				if (v->used)
+					in->st->fasta_bytes -= v->raw;
+			}
+			encode_eof(c);
+			return;
+		}
+		cur->used = false;
+	}
+}
+
 void
 gxz_run_mt(const gxz_options *opt, const char *const *genomes, size_t n,
 		gxz_stats *st)
@@ -686,81 +1042,37 @@ gxz_run_mt(const gxz_options *opt, const char *const *genomes, size_t n,
 	const bool batching = opt->batch_size > 0;
 	gc_params par;
 	gc_params_default(&par, (int)opt->preset);
-	gxz_rawbuf rb = { 0 };
 	size_t batch = 1;
 	char *path = batching ? batch_path(opt->output, batch) : (char *)opt->output;
 	char *dir = batching ? batch_dir(opt->dir, batch) : (char *)opt->dir;
+	gm_input in;
+	memset(&in, 0, sizeof(in));
+	in.opt = opt;
+	in.genomes = genomes;
+	in.n = n;
+	in.st = st;
 	gm_comp *c = gxz_malloc(sizeof(gm_comp));
-	gm_open(c, &par, path, opt->threads);
-	size_t i = 0;
-	while (i < n) {
-		// Wave size: normally WAVE_SLICES slices; when batching, shrink it
-		// so that the predicted output stays near the remaining budget.
-		uint64_t wave = c->slice * c->wave_slices;
-		if (batching) {
-			// First wave of an archive: one genome (calibrates the
-			// compression ratio); then the predicted remaining budget
-			// (a wave always holds at least one genome).
-			uint64_t want = 0;
-			if (c->e.pos > 0) {
-				const uint64_t out = gm_out_bytes(c);
-				const double r = (double)out / (double)c->e.pos;
-				const double left = out < opt->batch_size
-						? (double)(opt->batch_size - out) : 0.0;
-				want = r > 0 ? (uint64_t)(left / r) : wave;
-			}
-			if (want < wave)
-				wave = want;
-		}
-		const double ti = gxz_now();
-		const uint64_t ws = c->end;
-		while (i < n && (c->end - ws < wave || c->end == ws)) {
-			if (i + 1 < n)
-				gxz_prefetch_file(genomes[i + 1]);
-			char *name = gxz_member_name(genomes[i], dir);
-			st->fasta_bytes += gm_ingest(c, name, genomes[i], &rb);
-			free(name);
-			++i;
-		}
-		const bool last = i == n;
-		bool cut = false;
-		if (last) {
-			// ustar end-of-archive marker.
-			gm_ensure_space(c, 2048);
-			memset(c->sb + (c->end - c->base), 0, 1024 + 64);
-			gxz_xzw_data(&c->w, c->sb + (c->end - c->base), 1024);
-			c->end += 1024;
-		}
-		c->t_ingest += gxz_now() - ti;
-		gm_encode_wave(c, ws, c->end);
-		if (!last && batching && gm_out_bytes(c) >= opt->batch_size)
-			cut = true;
-		if (cut) {
-			// Close this archive at the wave (= genome) boundary.
-			gm_ensure_space(c, 2048);
-			memset(c->sb + (c->end - c->base), 0, 1024 + 64);
-			gxz_xzw_data(&c->w, c->sb + (c->end - c->base), 1024);
-			const uint64_t ws2 = c->end;
-			c->end += 1024;
-			gm_encode_wave(c, ws2, c->end);
-			st->tar_bytes += c->end;
-			st->xz_bytes += gm_close(c);
-			st->archives++;
-			free(path);
-			free(dir);
-			++batch;
-			path = batch_path(opt->output, batch);
-			dir = batch_dir(opt->dir, batch);
-			gm_open(c, &par, path, opt->threads);
-		}
+	size_t gi = 0;
+	for (;;) {
+		in.dir = dir;
+		gm_open(c, &par, path, opt->threads);
+		bool cut;
+		run_archive(c, &in, &gi, &cut);
+		st->tar_bytes += c->end;
+		st->xz_bytes += gm_close(c);
+		st->archives++;
+		if (!cut)
+			break;
+		free(path);
+		free(dir);
+		++batch;
+		path = batch_path(opt->output, batch);
+		dir = batch_dir(opt->dir, batch);
 	}
-	st->tar_bytes += c->end;
-	st->xz_bytes += gm_close(c);
-	st->archives++;
 	if (batching) {
 		free(path);
 		free(dir);
 	}
 	free(c);
-	free(rb.raw);
+	free(in.rb.raw);
 }

@@ -236,7 +236,8 @@ text_search(gx_parse *ps, uint64_t x, uint64_t tid, uint32_t maxlen, tmatch *m)
 	const uint32_t dict = ps->par->dict;
 	for (uint32_t depth = ps->par->text_depth; depth && cand; --depth) {
 		const uint32_t id = cand - 1;
-		if ((uint32_t)((uint32_t)ix->t_count - id) > tmask + 1u)
+		if ((uint32_t)((uint32_t)(ps->t_lim ? ps->t_lim : ix->t_count) - id)
+				> tmask + 1u)
 			break;
 		const gx_trec *tr = &ix->t_rec[id & tmask];
 		const uint32_t d = (uint32_t)x - tr->pos;
@@ -629,12 +630,13 @@ dna_anchor_search(gx_parse *ps, dna_cursor *cur, uint64_t x, uint64_t b,
 		uint64_t s1)
 {
 	const gx_index *ix = ps->ix;
-	if (s1 > ix->s_count)
-		s1 = ix->s_count;
+	const uint64_t slim = ps->s_lim ? ps->s_lim : ix->s_count;
+	if (s1 > slim)
+		s1 = slim;
 	const gc_params *par = ps->par;
 	const uint32_t smask = ix->s_mask;
 	const uint32_t ring = smask + 1u;
-	const uint32_t scount = (uint32_t)ix->s_count;
+	const uint32_t scount = (uint32_t)slim;
 	uint64_t j = cur->lj;
 	while (j < s1 && gx_abs(x, ix->s_rec[j & smask].pos) < x)
 		++j;
