@@ -353,6 +353,10 @@ extern void lzma_mf_bt3_skip(lzma_mf *dict, uint32_t amount);
 #define BXZ_BUCKET_COUNT (UINT32_C(1) << 17)
 #define BXZ_WAYS 4
 #define BXZ_SEED_COUNT (UINT32_C(1) << 22)
+#define BXZ_BT10_ROOTS ((1U << 6) + (1U << 10) + (1U << 14) + (1U << 18) + (1U << 20))
+extern uint32_t lzma_mf_bxz_bt10_find(lzma_mf *mf, lzma_match *matches);
+extern void lzma_mf_bxz_bt10_skip(lzma_mf *mf, uint32_t amount);
+
 extern uint32_t lzma_mf_bxz_find(lzma_mf *mf, lzma_match *matches);
 extern void lzma_mf_bxz_skip(lzma_mf *mf, uint32_t amount);
 

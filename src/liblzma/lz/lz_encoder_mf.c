@@ -805,6 +805,69 @@ bxz_try_match(const uint8_t *cur, uint32_t delta, uint32_t window,
 	return count;
 }
 
+// Two bits of the original ASCII byte distinguish the four canonical
+// nucleotide symbols. Pack ten symbols into one tree root number. Every
+// candidate is compared as original bytes, including ambiguous bases.
+static inline uint32_t
+bxz_bt10_key(const uint8_t *cur)
+{
+	uint64_t x = (read64le(cur) >> 1) & UINT64_C(0x0303030303030303);
+	x = (x | (x >> 6)) & UINT64_C(0x000F000F000F000F);
+	x = (x | (x >> 12)) & UINT64_C(0x000000FF000000FF);
+	return ((uint32_t)(x | (x >> 24)) & 0xFFFF)
+			| ((uint32_t)((cur[8] >> 1) & 3) << 16)
+			| ((uint32_t)((cur[9] >> 1) & 3) << 18);
+}
+
+// A short head records the nearest occurrence of its packed prefix.
+// Successive heads start at offsets 0, 64, 1088, and 17472.
+static inline uint32_t
+bxz_bt10_insert(lzma_mf *mf, uint32_t key, uint32_t pos,
+		uint32_t previous[4])
+{
+	uint32_t *table = mf->hash;
+	for (unsigned i = 0; i < 4; ++i) {
+		const uint32_t size = 1U << (6 + i * 4);
+		uint32_t *slot = table + (key & (size - 1));
+		if (previous)
+			previous[i] = *slot;
+		*slot = pos;
+		table += size;
+	}
+	const uint32_t root = table[key];
+	table[key] = pos;
+	return root;
+}
+
+extern uint32_t
+lzma_mf_bxz_bt10_find(lzma_mf *mf, lzma_match *matches)
+{
+	header_find(true, 10);
+	uint32_t previous[4];
+	const uint32_t cur_match = bxz_bt10_insert(mf, bxz_bt10_key(cur),
+			pos, previous);
+	for (unsigned i = 0; i < 4; ++i)
+		matches_count = bxz_try_match(cur, pos - previous[i],
+				mf->cyclic_size, len_limit, matches, matches_count);
+	const uint32_t best = matches_count ? matches[matches_count - 1].len : 1;
+	if (best == len_limit) {
+		bt_skip();
+		return matches_count;
+	}
+	bt_find(best);
+}
+
+extern void
+lzma_mf_bxz_bt10_skip(lzma_mf *mf, uint32_t amount)
+{
+	do {
+		header_skip(true, 10);
+		const uint32_t cur_match = bxz_bt10_insert(mf,
+				bxz_bt10_key(cur), pos, NULL);
+		bt_skip();
+	} while (--amount);
+}
+
 // Bits 1 of A/T and C/G differ in ASCII. Mark a start when the
 // three bits are 0,0,1. Equal byte strings carry equal marks at any
 // alignment. Four starts fit in the low four bytes of the result.

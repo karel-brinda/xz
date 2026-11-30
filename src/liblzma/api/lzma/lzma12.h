@@ -130,7 +130,9 @@ typedef enum {
 		 *  - dict_size > 32 MiB: dict_size * 10.5
 		 */
 	/** bxz encoder extension: multi-length seed index for byte-stream matches. */
-	LZMA_MF_BXZ     = 0x34
+	LZMA_MF_BXZ     = 0x34,
+	/** bxz binary tree indexed by ten packed nucleotide symbols. */
+	LZMA_MF_BXZ_BT10 = 0x1A
 } lzma_match_finder;
 
 

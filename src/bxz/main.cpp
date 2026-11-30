@@ -232,7 +232,12 @@ public:
         }
         lzma_options_lzma options{};
         const bool invalid_preset = lzma_lzma_preset(&options, 9);
-        if (fast) options.mf = LZMA_MF_BXZ;
+        options.mf = fast ? LZMA_MF_BXZ : LZMA_MF_BXZ_BT10;
+        if (!fast) {
+            options.pb = 0;
+            options.lc = 4;
+            options.nice_len = 192;
+        }
         lzma_filter filters[] = {{LZMA_FILTER_LZMA2, &options}, {LZMA_VLI_UNKNOWN, nullptr}};
         if (invalid_preset || lzma_stream_encoder(&stream, filters, LZMA_CHECK_CRC64) != LZMA_OK) {
             if (file != stdout) { std::fclose(file); unlink(temporary.c_str()); }
