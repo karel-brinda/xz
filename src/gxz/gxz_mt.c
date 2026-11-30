@@ -367,7 +367,10 @@ gm_open(gm_comp *c, const gc_params *par, const char *path, int nth)
 		sl = (uint32_t)strtoul(ev, NULL, 0);
 	c->slice = (uint64_t)(sl ? sl : 2) << 20;
 	ev = getenv("GXZ_WAVE");
-	c->wave_slices = (ev && *ev) ? (uint32_t)strtoul(ev, NULL, 0) : 8;
+	// 16 slices of 2 MiB per wave: enough tasks per stage for 4-5 threads
+	// (8 left threads idle in a second round); fixed, so that archives do
+	// not depend on N (milestone 18: -6 to -9% wall at -T5, sizes +-0.03%).
+	c->wave_slices = (ev && *ev) ? (uint32_t)strtoul(ev, NULL, 0) : 16;
 	if (c->wave_slices < 1)
 		c->wave_slices = 1;
 	ev = getenv("GXZ_WARM");
