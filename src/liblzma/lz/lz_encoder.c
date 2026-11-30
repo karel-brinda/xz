@@ -12,6 +12,7 @@
 
 #include "lz_encoder.h"
 #include "lz_encoder_hash.h"
+#include "bxz_mf.h"
 
 // See lz_encoder_hash.h. This is a bit hackish but avoids making
 // endianness a conditional in makefiles.
@@ -254,7 +255,7 @@ lz_encoder_prepare(lzma_mf *mf, const lzma_allocator *allocator,
 	mf->cyclic_size = lz_options->dict_size + 1;
 
 	// Validate the match finder ID and setup the function pointers.
-	switch (lz_options->match_finder) {
+	switch ((uint32_t)lz_options->match_finder) {
 #ifdef HAVE_MF_HC3
 	case LZMA_MF_HC3:
 		mf->find = &lzma_mf_hc3_find;
@@ -285,6 +286,18 @@ lz_encoder_prepare(lzma_mf *mf, const lzma_allocator *allocator,
 		mf->skip = &lzma_mf_bt4_skip;
 		break;
 #endif
+	case BXZ_MF_DNA_FAST:
+		if (lz_options->dict_size < (UINT32_C(1) << 24))
+			return true;
+		mf->find = &lzma_mf_dna_fast_find;
+		mf->skip = &lzma_mf_dna_fast_skip;
+		break;
+	case BXZ_MF_DNA_SMALL:
+		if (lz_options->dict_size < (UINT32_C(1) << 24))
+			return true;
+		mf->find = &lzma_mf_dna_small_find;
+		mf->skip = &lzma_mf_dna_small_skip;
+		break;
 
 	default:
 		return true;
@@ -300,37 +313,48 @@ lz_encoder_prepare(lzma_mf *mf, const lzma_allocator *allocator,
 			= mf_get_hash_bytes(lz_options->match_finder);
 	assert(hash_bytes <= mf->nice_len);
 
-	const bool is_bt = (lz_options->match_finder & 0x10) != 0;
+	const bool is_dna_fast = (lz_options->match_finder == BXZ_MF_DNA_FAST);
+	const bool is_dna_small = (lz_options->match_finder == BXZ_MF_DNA_SMALL);
+	const bool is_dna_mf = is_dna_fast || is_dna_small;
+	const bool is_bt = !is_dna_mf && ((lz_options->match_finder & 0x10) != 0);
 	uint32_t hs;
 
-	if (hash_bytes == 2) {
-		hs = 0xFFFF;
+	if (is_dna_fast) {
+		mf->hash_mask = 0;
+		hs = BXZ_DNA_FAST_HASH_COUNT;
+	} else if (is_dna_small) {
+		mf->hash_mask = 0;
+		hs = BXZ_DNA_SMALL_HASH_COUNT;
 	} else {
-		// Round dictionary size up to the next 2^n - 1 so it can
-		// be used as a hash mask.
-		hs = lz_options->dict_size - 1;
-		hs |= hs >> 1;
-		hs |= hs >> 2;
-		hs |= hs >> 4;
-		hs |= hs >> 8;
-		hs >>= 1;
-		hs |= 0xFFFF;
+		if (hash_bytes == 2) {
+			hs = 0xFFFF;
+		} else {
+			// Round dictionary size up to the next 2^n - 1 so it can
+			// be used as a hash mask.
+			hs = lz_options->dict_size - 1;
+			hs |= hs >> 1;
+			hs |= hs >> 2;
+			hs |= hs >> 4;
+			hs |= hs >> 8;
+			hs >>= 1;
+			hs |= 0xFFFF;
 
-		if (hs > (UINT32_C(1) << 24)) {
-			if (hash_bytes == 3)
-				hs = (UINT32_C(1) << 24) - 1;
-			else
-				hs >>= 1;
+			if (hs > (UINT32_C(1) << 24)) {
+				if (hash_bytes == 3)
+					hs = (UINT32_C(1) << 24) - 1;
+				else
+					hs >>= 1;
+			}
 		}
+
+		mf->hash_mask = hs;
+
+		++hs;
+		if (hash_bytes > 2)
+			hs += HASH_2_SIZE;
+		if (hash_bytes > 3)
+			hs += HASH_3_SIZE;
 	}
-
-	mf->hash_mask = hs;
-
-	++hs;
-	if (hash_bytes > 2)
-		hs += HASH_2_SIZE;
-	if (hash_bytes > 3)
-		hs += HASH_3_SIZE;
 /*
 	No match finder uses this at the moment.
 	if (mf->hash_bytes > 4)
@@ -340,9 +364,10 @@ lz_encoder_prepare(lzma_mf *mf, const lzma_allocator *allocator,
 	const uint32_t old_hash_count = mf->hash_count;
 	const uint32_t old_sons_count = mf->sons_count;
 	mf->hash_count = hs;
-	mf->sons_count = mf->cyclic_size;
-	if (is_bt)
-		mf->sons_count *= 2;
+	if (is_dna_fast)
+		mf->sons_count = 0;
+	else
+		mf->sons_count = is_bt ? (mf->cyclic_size * 2) : mf->cyclic_size;
 
 	// Deallocate the old hash array if it exists and has different size
 	// than what is needed now.
@@ -358,7 +383,11 @@ lz_encoder_prepare(lzma_mf *mf, const lzma_allocator *allocator,
 	// Maximum number of match finder cycles
 	mf->depth = lz_options->depth;
 	if (mf->depth == 0) {
-		if (is_bt)
+		if (lz_options->match_finder == BXZ_MF_DNA_FAST)
+			mf->depth = 6;
+		else if (lz_options->match_finder == BXZ_MF_DNA_SMALL)
+			mf->depth = 24;
+		else if (is_bt)
 			mf->depth = 16 + mf->nice_len / 2;
 		else
 			mf->depth = 4 + mf->nice_len / 4;
@@ -420,10 +449,11 @@ lz_encoder_init(lzma_mf *mf, const lzma_allocator *allocator,
 	if (mf->hash == NULL) {
 		mf->hash = lzma_alloc_zero(mf->hash_count * sizeof(uint32_t),
 				allocator);
-		mf->son = lzma_alloc(mf->sons_count * sizeof(uint32_t),
-				allocator);
+		mf->son = mf->sons_count > 0
+				? lzma_alloc(mf->sons_count * sizeof(uint32_t), allocator)
+				: NULL;
 
-		if (mf->hash == NULL || mf->son == NULL) {
+		if (mf->hash == NULL || (mf->sons_count > 0 && mf->son == NULL)) {
 			lzma_free(mf->hash, allocator);
 			mf->hash = NULL;
 

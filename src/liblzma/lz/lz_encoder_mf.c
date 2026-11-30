@@ -145,8 +145,8 @@ normalize(lzma_mf *mf)
 
 
 /// Mark the current byte as processed from point of view of the match finder.
-static void
-move_pos(lzma_mf *mf)
+extern void
+lzma_mf_move_pos(lzma_mf *mf)
 {
 	if (++mf->cyclic_pos == mf->cyclic_size)
 		mf->cyclic_pos = 0;
@@ -156,6 +156,12 @@ move_pos(lzma_mf *mf)
 
 	if (unlikely(mf->read_pos + mf->offset == UINT32_MAX))
 		normalize(mf);
+}
+
+static inline void
+move_pos(lzma_mf *mf)
+{
+	lzma_mf_move_pos(mf);
 }
 
 
@@ -173,12 +179,18 @@ move_pos(lzma_mf *mf)
 /// Due to this rewinding, we don't touch cyclic_pos or test for
 /// normalization. It will be done when the match finder's skip function
 /// catches up after a flush.
-static void
-move_pending(lzma_mf *mf)
+extern void
+lzma_mf_move_pending(lzma_mf *mf)
 {
 	++mf->read_pos;
 	assert(mf->read_pos <= mf->write_pos);
 	++mf->pending;
+}
+
+static inline void
+move_pending(lzma_mf *mf)
+{
+	lzma_mf_move_pending(mf);
 }
 
 

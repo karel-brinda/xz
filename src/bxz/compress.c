@@ -2,6 +2,7 @@
 #include "compress.h"
 #include "fasta.h"
 #include "ustar.h"
+#include "bxz_mf.h"
 
 #include "lzma.h"
 
@@ -85,9 +86,19 @@ writer_open(bxz_writer *w, const bxz_config *cfg, const char *path)
 		goto err;
 	}
 	// Preset --small / --fast / default all keep <= 64 MiB dictionary.
-	if (cfg->preset == BXZ_PRESET_SMALL || cfg->preset == BXZ_PRESET_FAST
-			|| cfg->preset == BXZ_PRESET_DEFAULT) {
+	if (cfg->preset == BXZ_PRESET_SMALL) {
 		opt_lzma2.dict_size = UINT32_C(1) << 26; // 64 MiB
+		opt_lzma2.mf = BXZ_MF_DNA_SMALL;
+		opt_lzma2.mode = LZMA_MODE_NORMAL;
+		opt_lzma2.nice_len = 64;
+		opt_lzma2.depth = 24;
+	} else {
+		// --fast or default (aliases --fast)
+		opt_lzma2.dict_size = UINT32_C(1) << 26; // 64 MiB
+		opt_lzma2.mf = BXZ_MF_DNA_FAST;
+		opt_lzma2.mode = LZMA_MODE_NORMAL;
+		opt_lzma2.nice_len = 48;
+		opt_lzma2.depth = 6;
 	}
 
 	lzma_filter filters[] = {

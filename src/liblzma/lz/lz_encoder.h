@@ -349,4 +349,13 @@ extern void lzma_mf_bt3_skip(lzma_mf *dict, uint32_t amount);
 extern uint32_t lzma_mf_bt4_find(lzma_mf *dict, lzma_match *matches);
 extern void lzma_mf_bt4_skip(lzma_mf *dict, uint32_t amount);
 
+extern uint32_t lzma_mf_dna_fast_find(lzma_mf *dict, lzma_match *matches);
+extern void lzma_mf_dna_fast_skip(lzma_mf *dict, uint32_t amount);
+
+extern uint32_t lzma_mf_dna_small_find(lzma_mf *dict, lzma_match *matches);
+extern void lzma_mf_dna_small_skip(lzma_mf *dict, uint32_t amount);
+
+extern void lzma_mf_move_pos(lzma_mf *mf);
+extern void lzma_mf_move_pending(lzma_mf *mf);
+
 #endif
