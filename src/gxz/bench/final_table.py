@@ -35,7 +35,9 @@ def load(path, cutoff="9999"):
     if os.path.exists(path):
         with open(path, newline="") as fh:
             for r in csv.DictReader(fh, delimiter="\t"):
-                if r.get("status") == "ok" and r["datetime"] < cutoff:
+                # The cutoff applies to compression runs only.
+                if r.get("status") == "ok" and (r["datetime"] < cutoff
+                        or not r["experiment"].endswith(".c")):
                     runs.setdefault(r["experiment"], []).append(r)
     return runs
 
