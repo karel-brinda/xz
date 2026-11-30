@@ -460,24 +460,25 @@ rc_shift_low(rc_t *rc)
 GXZ_INLINE void
 rc_bit(rc_t *rc, prob_t *prob, uint32_t bit)
 {
-	// Branch-free form (as in the LZMA SDK encoder): data-dependent
-	// bits of DNA literals are unpredictable.
-	uint32_t p = *prob;
-	const uint32_t bound = (rc->range >> 11) * p;
-	uint32_t mask = 0U - bit;
-	uint32_t range = rc->range & mask;
-	mask &= bound;
-	range -= mask;
-	rc->low += mask;
-	mask = bit - 1;
-	range += bound & mask;
-	mask &= 2048 - 31;
-	mask += 31;
-	p += (uint32_t)((int32_t)(mask - p) >> 5);
-	*prob = (prob_t)p;
-	rc->range = range;
-	if (rc->range < (UINT32_C(1) << 24)) {
-		rc->range <<= 8;
+	// Selects instead of branches: data-dependent bits of DNA literals
+	// are unpredictable. The range is the loop-carried value of every
+	// coding loop; its path is shift, multiply, subtract, select.
+	const uint32_t p = *prob;
+	const uint32_t range = rc->range;
+	const uint32_t bound = (range >> 11) * p;
+	uint32_t nr = bound;
+	uint32_t np = p + ((2048 - p) >> 5);
+	uint64_t add = 0;
+	if (bit) {
+		nr = range - bound;
+		np = p - (p >> 5);
+		add = bound;
+	}
+	*prob = (prob_t)np;
+	rc->low += add;
+	rc->range = nr;
+	if (nr < (UINT32_C(1) << 24)) {
+		rc->range = nr << 8;
 		rc_shift_low(rc);
 	}
 }
@@ -1249,7 +1250,27 @@ enc_lit_run(genc *e, lzenc *z, size_t off, size_t n)
 					* 0x300;
 				const uint32_t sym = buf[off + i];
 				uint32_t m = 1;
-				for (int b = 7; b >= 0; --b) {
+				int b = 7;
+				if ((sym & 0xE0) == 0x40) {
+					// Uppercase letter (every base): the three
+					// high bits are 0, 1, 0. Coding known
+					// bits as constants shortens the range
+					// update of each (no select).
+					rc_bit(&rc, &probs[1], 0);
+					rc_bit(&rc, &probs[2], 1);
+					rc_bit(&rc, &probs[5], 0);
+					const uint32_t b4 = (sym >> 4) & 1;
+					rc_bit(&rc, &probs[10], b4);
+					m = 20 | b4;
+					b = 3;
+					if ((sym & 8) == 0) {
+						// A, C, G, T: bit 3 is 0 as well.
+						rc_bit(&rc, &probs[m], 0);
+						m <<= 1;
+						b = 2;
+					}
+				}
+				for (; b >= 0; --b) {
 					const uint32_t bit = (sym >> b) & 1;
 					rc_bit(&rc, &probs[m], bit);
 					m = (m << 1) | bit;
@@ -1878,22 +1899,68 @@ diag_back(const genc *e, const uint8_t *D, size_t lit, size_t ms,
 /// Estimated cost of coding [x, end) on diagonal d, with x at the first
 /// byte after a match: mismatch runs cost literals plus a rep0 match; a
 /// run of 8 mismatches is taken as the end of the diagonal.
+///
+/// The bytes are compared eight at a time: per word, a bit mask of the
+/// mismatching bytes gives the number of mismatches, the number of
+/// mismatch runs that end inside [x, end) (each followed by a rep0 match)
+/// and the length of the run that is open at the end of the word.
 static uint32_t
 diag_cost(const uint8_t *D, size_t x, size_t end, uint32_t d)
 {
 	uint32_t c = 0;
-	while (x < end) {
-		unsigned m = 0;
-		while (x < end && D[x] != D[x - d]) {
-			++x;
-			if (++m >= 8)
-				return c + m * C_LIT
+	unsigned m = 0; // length of the mismatch run that ends just before x
+
+	while (x + 8 <= end) {
+		const uint64_t v = ld64(D + x) ^ ld64(D + x - d);
+		if (v == 0) {
+			if (m > 0) {
+				c += C_SNP;
+				m = 0;
+			}
+			x += 8;
+			continue;
+		}
+		// Bit i of mm: byte i of the word differs.
+		const uint64_t nz = ((v & UINT64_C(0x7F7F7F7F7F7F7F7F))
+				+ UINT64_C(0x7F7F7F7F7F7F7F7F)) | v;
+		const unsigned mm = (unsigned)(((nz & UINT64_C(0x8080808080808080))
+				>> 7) * UINT64_C(0x0102040810204080) >> 56);
+		// Mismatches that continue the open run.
+		const unsigned lead = (unsigned)__builtin_ctz(~mm & 0x1FF);
+		if (m + lead >= 8) {
+			// The 8th mismatch of the run is byte 7 - m.
+			x += 8 - m;
+			return c + (uint32_t)__builtin_popcount(mm
+						& ((1U << (8 - m)) - 1)) * C_LIT
 					+ (uint32_t)(end - x) * C_LIT + C_NEW;
 		}
-		c += m * C_LIT + (m > 0 && x < end ? C_SNP : 0);
-		if (x >= end)
-			break;
-		x += mlen(D + x, D + x - d, end - x);
+		// Runs ending in this word: a matching byte preceded by a
+		// mismatching one (the byte before the word counts through m).
+		const unsigned prev = (mm << 1) | (m > 0);
+		c += (uint32_t)__builtin_popcount(mm) * C_LIT
+				+ (uint32_t)__builtin_popcount(prev & ~mm & 0xFF)
+					* C_SNP;
+		// Open run at the end of the word (mm != 0xFF here).
+		const unsigned trail = (unsigned)__builtin_clz(
+				(~mm & 0xFF) << 24);
+		m = trail == 8 ? m + 8 : trail;
+		x += 8;
+	}
+
+	// Tail: byte by byte.
+	while (x < end) {
+		if (D[x] != D[x - d]) {
+			++x;
+			c += C_LIT;
+			if (++m >= 8)
+				return c + (uint32_t)(end - x) * C_LIT + C_NEW;
+		} else {
+			if (m > 0) {
+				c += C_SNP;
+				m = 0;
+			}
+			++x;
+		}
 	}
 	return c;
 }
