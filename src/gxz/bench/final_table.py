@@ -6,15 +6,17 @@ Usage (from the xz-bact root): final_table.py <tag>
 
 One table per collection: xz-baseline -9 -T1, bxz presets and thread
 counts, and the mbgc2 / agc reference rows that exist in
-benchmarking-files/baseline/timings.tsv. Times are medians over the
-recorded runs; sizes are read from the archives. A size delta marked with
+benchmarking-files/baseline/timings.tsv. Every timing is a single run
+(n=1): the most recent run of the experiment, or the most recent one
+started before the datetime in BXZ_CUTOFF ("YYYY-MM-DD HH:MM") when that
+environment variable is set; reference rows use the first run on record.
+Sizes are read from the archives. A size delta marked with
 a double dagger is relative to the Zenodo .tar.xz of the collection
 because no shared xz-baseline archive exists for it.
 """
 
 import csv
 import os
-import statistics
 import sys
 
 DATASETS = {
@@ -28,18 +30,14 @@ DATASETS = {
 }
 
 
-def load(path):
+def load(path, cutoff="9999"):
     runs = {}
     if os.path.exists(path):
         with open(path, newline="") as fh:
             for r in csv.DictReader(fh, delimiter="\t"):
-                if r.get("status") == "ok":
+                if r.get("status") == "ok" and r["datetime"] < cutoff:
                     runs.setdefault(r["experiment"], []).append(r)
     return runs
-
-
-def med(rows, key):
-    return statistics.median(float(r[key]) for r in rows)
 
 
 def fmt_row(label, size, raw, ngen, bsize, mark, c, d, btime):
@@ -48,25 +46,23 @@ def fmt_row(label, size, raw, ngen, bsize, mark, c, d, btime):
     kbg = f"{size / 1e3 / ngen:.2f}" if size else "–"
     delta = f"{100.0 * (size / bsize - 1):+.2f}%{mark}" if size and bsize else "–"
     if c:
-        ct = med(c, "real_s")
+        ct = float(c["real_s"])
         ctime = f"{ct:.2f}"
         spg = f"{ct / ngen:.4f}"
         gps = f"{ngen / ct:.1f}"
         sp = f"{btime / ct:.1f}x" if btime else "n/a"
         mbs = f"{raw / 1e6 / ct:.1f}"
-        cmem = f"{max(float(r['max_ram_kb']) for r in c) / 1e3:.0f}"
-        n = len(c)
-        load1 = c[-1]["load1"]
+        cmem = f"{float(c['max_ram_kb']) / 1e3:.0f}"
+        load1 = c["load1"]
     else:
         ctime = spg = gps = sp = mbs = cmem = "–"
-        n = 0
         load1 = "–"
     if d:
-        dtime = f"{med(d, 'real_s'):.2f}"
-        dmem = f"{max(float(r['max_ram_kb']) for r in d) / 1e3:.0f}"
+        dtime = f"{float(d['real_s']):.2f}"
+        dmem = f"{float(d['max_ram_kb']) / 1e3:.0f}"
     else:
         dtime = dmem = "–"
-    return (f"| {label} | {ratio} | {mb} | {kbg} | {delta} | {ctime} | {n} | {load1} "
+    return (f"| {label} | {ratio} | {mb} | {kbg} | {delta} | {ctime} | {load1} "
             f"| {spg} | {gps} | {sp} | {mbs} | {dtime} | {cmem} | {dmem} |")
 
 
@@ -74,8 +70,9 @@ def main():
     tag = sys.argv[1]
     out = f"benchmarking-files/{tag}"
     base = "benchmarking-files/baseline"
-    mine = load(f"{out}/timings.tsv")
-    ref = load(f"{base}/timings.tsv")
+    mine = {k: v[-1] for k, v in load(f"{out}/timings.tsv",
+            os.environ.get("BXZ_CUTOFF", "9999")).items()}
+    ref = {k: v[0] for k, v in load(f"{base}/timings.tsv").items()}
 
     for ds, (ngen, raw, zen) in DATASETS.items():
         barch = f"{base}/baseline_{ds}.tar.xz"
@@ -85,12 +82,12 @@ def main():
             bsize, mark = os.path.getsize(f"benchmarking-files/{zen}.tar.xz"), "‡"
         bc = ref.get(f"xz.9.t1.{ds}.c")
         bd = ref.get(f"xz.9.t1.{ds}.d")
-        btime = float(bc[0]["real_s"]) if bc else None
+        btime = float(bc["real_s"]) if bc else None
 
         print(f"\n**`{ds}`** ({ngen:,} genomes, {raw:,} B raw FASTA)\n")
-        print("| Tool / mode | `ratio` | MB | kB/genome | Δ size | `ctime` (s) | n | `load1` "
+        print("| Tool / mode | `ratio` | MB | kB/genome | Δ size | `ctime` (s) | `load1` "
               "| sec/genome | genomes/s | Speedup | MB/s | `dtime` (s) | `cmem` (MB) | `dmem` (MB) |")
-        print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
         print(fmt_row("`xz-baseline -9 -T1`" + ("" if not mark else " (size: Zenodo archive‡)"),
                       bsize, raw, ngen, bsize, "", bc, bd, btime))
         for mode in ("fast", "small", "default"):

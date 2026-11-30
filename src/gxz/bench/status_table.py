@@ -5,6 +5,11 @@ benchmarking-files/<tag>/timings.tsv (scripts/timed_run.sh) and verify.tsv
 
 Usage: status_table.py <tag> <commit-sha> [experiment-prefix ...]
 
+Timings are single runs (AGENTS.md Section 4.3, "one run"): the row shows
+the most recent run of each experiment, or the most recent run started
+before the datetime in the environment variable BXZ_CUTOFF
+("YYYY-MM-DD HH:MM") when it is set. All runs stay in timings.tsv.
+
 Baseline sizes and times come from benchmarking-files/baseline/ when the
 shared archive / timing row exists. Otherwise the size of the Zenodo
 .tar.xz of the collection (produced by MiniPhy with xz -9) is used as a
@@ -41,9 +46,10 @@ def main():
     out = f"benchmarking-files/{tag}"
     base = "benchmarking-files/baseline"
 
+    cutoff = os.environ.get("BXZ_CUTOFF", "9999")
     runs = {}
     for r in read_tsv(f"{out}/timings.tsv"):
-        if r.get("status") != "ok":
+        if r.get("status") != "ok" or r["datetime"] >= cutoff:
             continue
         runs.setdefault(r["experiment"], []).append(r)
 
@@ -75,9 +81,9 @@ def main():
         if kind != "c" or tool not in ("gxz", "bxz"):
             continue
         rows = runs[exp]
-        real = statistics.median(float(r["real_s"]) for r in rows)
+        real = float(rows[-1]["real_s"])
         load = rows[-1]["load1"]
-        ram = max(float(r["max_ram_kb"]) for r in rows) / 1000.0
+        ram = float(rows[-1]["max_ram_kb"]) / 1000.0
         ngen = DATASETS[ds][0]
         bexp = f"xz.9.t1.{ds}.c"
         speed = f"{base_time[bexp] / real:.1f}x" if bexp in base_time else "n/a"
@@ -91,7 +97,7 @@ def main():
             mark = "‡"
         delta = f"{100.0 * (size / bsize - 1):+.2f}%{mark}" if size else "n/a"
         flag = "--" + mode if mode != "default" else "default"
-        print(f"| `{ds}` | `{flag} -T{thr[1:]}` | `{sha}` | {real:.2f} | {len(rows)} "
+        print(f"| `{ds}` | `{flag} -T{thr[1:]}` | `{sha}` | {real:.2f} | 1 "
               f"| {load} | {ngen / real:.1f} | {speed} | {size:,} | {delta} "
               f"| {ram:.0f} | {ok} |")
 
