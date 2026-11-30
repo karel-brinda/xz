@@ -31,14 +31,31 @@ buf_reserve(gxz_buf *g, size_t cap)
 
 
 // Uppercase copy; dst <= src or disjoint. The loop auto-vectorizes.
-static void
-copy_upper(uint8_t *restrict_free_dst, const uint8_t *src, size_t n)
+GXZ_INLINE uint8_t
+upper(uint8_t c)
 {
-	uint8_t *dst = restrict_free_dst;
+	return (uint8_t)(c - (((uint8_t)(c - 'a') < 26) << 5));
+}
+
+
+/// Uppercase copy within one buffer, dst <= src.
+static void
+copy_upper(uint8_t *dst, const uint8_t *src, size_t n)
+{
 	if (dst == src) {
-		for (size_t i = 0; i < n; ++i) {
-			const uint8_t c = dst[i];
-			dst[i] = (uint8_t)(c - (((uint8_t)(c - 'a') < 26) << 5));
+		// In place. Sequence lines are normally uppercase already:
+		// look first (a read-only pass that the compiler vectorizes)
+		// and rewrite only blocks that contain lowercase letters.
+		size_t i = 0;
+		while (i < n) {
+			const size_t m = n - i < 4096 ? n - i : 4096;
+			unsigned any = 0;
+			for (size_t j = 0; j < m; ++j)
+				any |= (uint8_t)(dst[i + j] - 'a') < 26;
+			if (any != 0)
+				for (size_t j = 0; j < m; ++j)
+					dst[i + j] = upper(dst[i + j]);
+			i += m;
 		}
 	} else {
 		// Overlapping forward copy (dst < src): process in blocks so
@@ -47,11 +64,8 @@ copy_upper(uint8_t *restrict_free_dst, const uint8_t *src, size_t n)
 		while (i < n) {
 			uint8_t tmp[256];
 			size_t m = n - i < sizeof(tmp) ? n - i : sizeof(tmp);
-			for (size_t j = 0; j < m; ++j) {
-				const uint8_t c = src[i + j];
-				tmp[j] = (uint8_t)(c
-					- (((uint8_t)(c - 'a') < 26) << 5));
-			}
+			for (size_t j = 0; j < m; ++j)
+				tmp[j] = upper(src[i + j]);
 			memcpy(dst + i, tmp, m);
 			i += m;
 		}

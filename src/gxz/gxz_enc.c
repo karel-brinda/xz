@@ -690,6 +690,7 @@ typedef struct {
 	unsigned k;          // anchor k-mer length (bytes)
 	unsigned s_log;      // log2 of the fine reference sampling step
 	unsigned c_log;      // log2 of the coarse step (pre-parse index)
+	unsigned c_log_mt;   // largest coarse log2 step in waves of several slices
 	unsigned wave_c_log; // coarse step of the wave being processed
 	unsigned fine_max;   // matches shorter than this get fine sampling
 	unsigned hbits;      // hash table bits
@@ -706,6 +707,7 @@ typedef struct {
 	unsigned switch_len; // bridged runs below this trigger a re-probe
 	unsigned horizon;    // look-ahead of the candidate cost model
 	size_t accel_after;  // failed probes before probing gets sparser
+	size_t accel_keep;   // diagonal runs shorter than this keep the probe step
 	unsigned sw_backoff; // max log2 of skipped re-probe checks
 	unsigned sw_probes;  // positions probed at a weak mismatch
 	unsigned sw_probes_coarse; // same, after a long (coarse-indexed) copy
@@ -755,6 +757,14 @@ typedef struct {
 	uint32_t pt_slot[4][64];
 	uint32_t pt_align[16];
 	unsigned cur_nslices; // slices of the next wave (ramps up to nslices)
+	// -T<N>: a parsed wave is range coded while the next wave is parsed.
+	slice_t *lag_slices; // slices of the wave waiting for range coding
+	size_t lag_nsl;      // their number (0: no wave is waiting)
+	size_t lag_w0;       // buffer offset where the waiting wave starts
+	uint64_t lag_end;    // stream position where it ends
+	bool lag_par;        // it is range coded per slice (state resets)
+	size_t enc_jobs;     // range coding jobs at the head of a job list
+	uint64_t parsed;     // stream position parsed so far (>= done)
 
 	// Main LZMA encoder
 	lzenc z0;
@@ -765,6 +775,8 @@ typedef struct {
 	bool fine_pre;      // next wave: fine grid before parsing
 	bool incr;          // this wave: index each piece as it is parsed
 	bool incr_ok;       // incremental indexing allowed (tuning switch)
+	unsigned text_gta_skip; // text: the arena of earlier waves is searched
+	                        // only if the local one has no match this long
 	unsigned fine_pre_pct; // weak-byte share of a wave that triggers it
 	size_t par_min;     // compressed bytes per slice that justify it
 
@@ -2197,6 +2209,8 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec)
 	unsigned sw_fail = 0;  // consecutive re-probe checks without switch
 	unsigned sw_skip = 0;  // weak mismatches to pass without a check
 	size_t run_before = 0; // length of the match that just ended
+	size_t misses_kept = 0; // literal-mode misses before the last anchor
+	size_t anchor_at = a;   // start of the diagonal run in progress
 	// Hashes of the literal-mode prefetch pipeline: the k-mer hashed for
 	// the bucket prefetch is the one of the second stage 8 probes later
 	// and of the probe 16 probes later (while the probe step is
@@ -2342,6 +2356,11 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec)
 			}
 			on = false;
 			lit = p;
+			// A diagonal that covered little (a chance k-mer hit in
+			// novel or highly divergent sequence) does not end the
+			// sparse probing of a long novel run.
+			if (p - anchor_at < e->accel_keep)
+				misses = misses_kept;
 			continue;
 		}
 
@@ -2445,6 +2464,7 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec)
 			p += pstep;
 			continue;
 		}
+		misses_kept = misses;
 		misses = 0;
 		sw_fail = 0;
 		sw_skip = 0;
@@ -2465,6 +2485,7 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec)
 				tok_push(sl, tmp[ntmp].len, tmp[ntmp].dist);
 			}
 			tok_match(sl, best.len, best.d);
+			anchor_at = y;
 			d = best.d;
 			rec_use(rec, d);
 			p = best.ms + best.len;
@@ -2881,7 +2902,8 @@ dp_block(const genc *e, slice_t *sl, simctx *sim, size_t off, size_t n,
 				ta_gather(L, lsi, buf + cur, cur + e->base, avail,
 						e->text_depth, nd->reps, &best, mlens,
 						mdist, &nm);
-				if (nm < DP_CANDS && best < avail)
+				if (nm < DP_CANDS && best < avail
+						&& best < e->text_gta_skip)
 					ta_gather(&e->gta, SIZE_MAX, buf + cur,
 						cur + e->base, avail, e->text_depth,
 						nd->reps, &best, mlens, mdist, &nm);
@@ -3277,12 +3299,11 @@ piece_push(slice_t *sl, size_t off, size_t len, uint8_t type)
 }
 
 
+/// Range code one slice with its own encoder (first chunk: LZMA state
+/// reset, the dictionary is kept).
 static void
-encode_job(void *arg, size_t job, unsigned tid)
+encode_one(genc *e, slice_t *sl)
 {
-	(void)tid;
-	genc *e = arg;
-	slice_t *sl = &e->slices[job];
 	lzenc *z = &sl->z;
 	if (z->cbuf == NULL) {
 		z->cbuf = xmalloc(LZMA2_CMAX + 1024);
@@ -3335,12 +3356,89 @@ parse_job(void *arg, size_t job, unsigned tid)
 }
 
 
+/// Jobs of one -T<N> wave: the range coding of the waiting wave (one job
+/// for the main encoder, or one per slice when it is coded with state
+/// resets), then the parse of the slices of the current wave. The two do
+/// not share data: the range coder reads the tokens and bytes of the
+/// waiting wave; the parser prices with the snapshot taken before the
+/// jobs start.
+static void
+wave_job(void *arg, size_t job, unsigned tid)
+{
+	(void)tid;
+	genc *e = arg;
+	if (job >= e->enc_jobs) {
+		parse_slice(e, &e->slices[job - e->enc_jobs]);
+	} else if (e->lag_par) {
+		encode_one(e, &e->lag_slices[job]);
+	} else {
+		for (size_t j = 0; j < e->lag_nsl; ++j)
+			encode_slice(e, &e->z0, &e->lag_slices[j]);
+	}
+}
+
+
+/// The waiting wave has been range coded: collect per-slice output,
+/// advance the encoded position, decide how the next wave is coded.
+static int
+lag_finish(genc *e, uint64_t out_before)
+{
+	lzenc *const z = &e->z0;
+	const size_t nsl = e->lag_nsl;
+	if (e->lag_par) {
+		for (size_t j = 0; j < nsl; ++j) {
+			slice_t *sl = &e->lag_slices[j];
+			out_reserve(e, z, sl->z.olen);
+			memcpy(z->obuf + z->olen, sl->z.obuf, sl->z.olen);
+			z->olen += sl->z.olen;
+			z->csize += sl->z.olen;
+			e->st.lits += sl->zst.lits;
+			e->st.matches += sl->zst.matches;
+			e->st.reps += sl->zst.reps;
+			e->st.match_bytes += sl->zst.match_bytes;
+			e->st.chunks += sl->zst.chunks;
+		}
+		// The stream continues from the state of the last slice.
+		const lzenc *last = &e->lag_slices[nsl - 1].z;
+		memcpy(&z->m, &last->m, sizeof(z->m));
+		z->state = last->state;
+		memcpy(z->reps, last->reps, sizeof(z->reps));
+		z->need_state_reset = false;
+	}
+	e->done = e->lag_end;
+	// Parallel range coding costs one state reset per slice: use it
+	// for the next wave only if slices are large in compressed terms
+	// (deterministic for a given thread count).
+	e->par_encode = (z->csize - out_before + (z->chunk_open
+			? (size_t)(z->rc.out - z->cbuf) : 0)) / nsl >= e->par_min;
+	e->lag_nsl = 0;
+	return out_flush(e);
+}
+
+
+/// Range code the waiting wave now (before a window slide, a batch
+/// decision or the end of the stream).
+static int
+lag_drain(genc *e)
+{
+	if (e->lag_nsl == 0)
+		return 0;
+	lzenc *const z = &e->z0;
+	const uint64_t out_before = z->csize;
+	if (e->lag_par)
+		chunk_end(e, z, e->lag_w0);
+	e->enc_jobs = e->lag_par ? e->lag_nsl : 1;
+	pool_run(e->pool, &wave_job, e, e->enc_jobs);
+	return lag_finish(e, out_before);
+}
+
+
 static int
 run_wave(genc *e)
 {
 	lzenc *const z = &e->z0;
-	const size_t w0 = (size_t)(e->done - e->base);
-	const size_t total = (size_t)(e->fill - e->done);
+	const size_t w0 = (size_t)(e->parsed - e->base);
+	const size_t total = (size_t)(e->fill - e->parsed);
 	if (total == 0)
 		return 0;
 
@@ -3389,7 +3487,8 @@ run_wave(genc *e)
 	// Coarse step of this wave: slices of one wave see each other only
 	// through the coarse grid, so waves of several slices keep the
 	// denser one (at most every 16th position).
-	e->wave_c_log = nsl > 1 && e->c_log > 4 && e->s_log <= 4 ? 4 : e->c_log;
+	e->wave_c_log = nsl > 1 && e->c_log > e->c_log_mt ? e->c_log_mt
+			: e->c_log;
 	e->incr = nsl == 1 && e->incr_ok;
 	e->wave_sw_probes = nsl > 1 ? e->sw_probes_coarse_mt
 			: e->sw_probes_coarse;
@@ -3421,8 +3520,23 @@ run_wave(genc *e)
 	double t2 = now_sec();
 	e->st.t_index += t2 - t1;
 
-	// Stage 2: parse
-	pool_run(e->pool, &parse_job, e, nsl);
+	// Stage 2: parse. With a pool, the wave parsed before this one is
+	// range coded at the same time; the parser then prices with the
+	// model as it stands now (the end of the wave before that one).
+	int lag_ret = 0;
+	if (e->pool != NULL) {
+		memcpy(&e->snap, &z->m, sizeof(e->snap));
+		price_tables(e);
+		const uint64_t out_before = z->csize;
+		e->enc_jobs = e->lag_nsl == 0 ? 0 : e->lag_par ? e->lag_nsl : 1;
+		if (e->lag_nsl != 0 && e->lag_par)
+			chunk_end(e, z, e->lag_w0);
+		pool_run(e->pool, &wave_job, e, e->enc_jobs + nsl);
+		if (e->lag_nsl != 0)
+			lag_ret = lag_finish(e, out_before);
+	} else {
+		pool_run(e->pool, &parse_job, e, nsl);
+	}
 	for (size_t j = 0; j < nsl; ++j) {
 		e->st.lookups += e->slices[j].lookups;
 		e->st.cands += e->slices[j].cands;
@@ -3474,48 +3588,30 @@ run_wave(genc *e)
 	e->st.t_arena += t3 - t2c;
 	e->st.t_parse += t2b - t2;
 
-	// Stage 3: encode
-	const uint64_t out_before = z->csize;
-	if (e->par_encode && e->pool != NULL && nsl > 1) {
-		// Every slice is range coded by its own encoder, starting
-		// with an LZMA state reset (the dictionary is never reset).
-		chunk_end(e, z, w0);
-		pool_run(e->pool, &encode_job, e, nsl);
-		for (size_t j = 0; j < nsl; ++j) {
-			slice_t *sl = &e->slices[j];
-			out_reserve(e, z, sl->z.olen);
-			memcpy(z->obuf + z->olen, sl->z.obuf, sl->z.olen);
-			z->olen += sl->z.olen;
-			z->csize += sl->z.olen;
-			e->st.lits += sl->zst.lits;
-			e->st.matches += sl->zst.matches;
-			e->st.reps += sl->zst.reps;
-			e->st.match_bytes += sl->zst.match_bytes;
-			e->st.chunks += sl->zst.chunks;
-		}
-		// The stream continues from the state of the last slice.
-		const lzenc *last = &e->slices[nsl - 1].z;
-		memcpy(&z->m, &last->m, sizeof(z->m));
-		z->state = last->state;
-		memcpy(z->reps, last->reps, sizeof(z->reps));
-		z->need_state_reset = false;
-	} else {
-		for (size_t j = 0; j < nsl; ++j)
-			encode_slice(e, z, &e->slices[j]);
+	if (e->pool != NULL) {
+		// Stage 3 of this wave runs with stage 2 of the next one.
+		slice_t *const sw = e->slices;
+		e->slices = e->lag_slices;
+		e->lag_slices = sw;
+		e->lag_nsl = nsl;
+		e->lag_w0 = w0;
+		e->lag_end = e->fill;
+		e->lag_par = e->par_encode && nsl > 1;
+		e->parsed = e->fill;
+		if (e->cur_nslices < e->nslices)
+			e->cur_nslices = e->cur_nslices * 2 < e->nslices
+					? e->cur_nslices * 2 : e->nslices;
+		return lag_ret;
 	}
+
+	// Stage 3: encode
+	for (size_t j = 0; j < nsl; ++j)
+		encode_slice(e, z, &e->slices[j]);
 	e->done = e->fill;
-	// Parallel range coding costs one state reset per slice: use it
-	// for the next wave only if slices are large in compressed terms
-	// (deterministic for a given thread count).
-	e->par_encode = (z->csize - out_before + (z->chunk_open
-			? (size_t)(z->rc.out - z->cbuf) : 0)) / nsl >= e->par_min;
-	// Price model of the next wave; the first waves are short so that
-	// the model warms up before whole waves are parsed with it.
+	e->parsed = e->fill;
+	// Price model of the next wave.
 	memcpy(&e->snap, &z->m, sizeof(e->snap));
 	price_tables(e);
-	if (e->cur_nslices < e->nslices)
-		e->cur_nslices = e->cur_nslices * 2 < e->nslices
-				? e->cur_nslices * 2 : e->nslices;
 	double t4 = now_sec();
 	e->st.t_encode += t4 - t3;
 
@@ -3529,7 +3625,7 @@ feed(genc *e, uint8_t type, const uint8_t *data, size_t n)
 	lzenc *const z = &e->z0;
 	while (n > 0) {
 		const size_t wave = e->slice_size * e->cur_nslices;
-		size_t pending = (size_t)(e->fill - e->done);
+		size_t pending = (size_t)(e->fill - e->parsed);
 		if (pending >= wave) {
 			if (run_wave(e) != 0)
 				return -1;
@@ -3542,7 +3638,10 @@ feed(genc *e, uint8_t type, const uint8_t *data, size_t n)
 		size_t foff = (size_t)(e->fill - e->base);
 		if (foff + take > e->cap) {
 			// Slide: keep the dictionary before `done` plus the
-			// pending bytes.
+			// pending bytes (a wave waiting for range coding goes
+			// out first, so that no stored offset moves).
+			if (lag_drain(e) != 0)
+				return -1;
 			const size_t doff = (size_t)(e->done - e->base);
 			const size_t keep_from = doff > GXZ_DICT_SIZE
 					? doff - GXZ_DICT_SIZE : 0;
@@ -3630,7 +3729,7 @@ genc_emitted(gxz_archive *a, uint64_t limit)
 		const uint64_t est = in > 0 && out < in
 				? pending / (in / (out + 1) + 1) : pending / 4;
 		if (out + est + (64U << 10) >= limit) {
-			if (run_wave(e) != 0)
+			if (run_wave(e) != 0 || lag_drain(e) != 0)
 				gxz_die("write error");
 		}
 	}
@@ -3648,6 +3747,8 @@ genc_finish(gxz_archive *a)
 	int ret = feed(e, SEG_TEXT, zeros, sizeof(zeros));
 	if (ret == 0)
 		ret = run_wave(e);
+	if (ret == 0)
+		ret = lag_drain(e);
 
 	if (ret == 0) {
 		chunk_end(e, z, (size_t)(e->done - e->base));
@@ -3733,25 +3834,28 @@ genc_finish(gxz_archive *a)
 				(unsigned long long)z->st->mat_hist[b][1]);
 	}
 
-	for (unsigned j = 0; j < e->nslices; ++j) {
-		free(e->slices[j].pieces);
-		free(e->slices[j].toks);
-		free(e->slices[j].ftoks);
-		if (e->slices[j].ixp != NULL) {
-			for (unsigned t = 0; t < e->pool->nthreads; ++t)
-				free(e->slices[j].ixp[t]);
-			free(e->slices[j].ixp);
-			free(e->slices[j].nixp);
-			free(e->slices[j].ixp_cap);
+	for (unsigned w = 0; w < 2; ++w) {
+		slice_t *const set = w == 0 ? e->slices : e->lag_slices;
+		for (unsigned j = 0; j < e->nslices; ++j) {
+			free(set[j].pieces);
+			free(set[j].toks);
+			free(set[j].ftoks);
+			if (set[j].ixp != NULL) {
+				for (unsigned t = 0; t < e->pool->nthreads; ++t)
+					free(set[j].ixp[t]);
+				free(set[j].ixp);
+				free(set[j].nixp);
+				free(set[j].ixp_cap);
+			}
+			free(set[j].z.cbuf);
+			free(set[j].z.obuf);
+			free(set[j].dp);
+			free(set[j].dp_edges);
+			if (set[j].dp != NULL)
+				ta_free(&set[j].lta);
 		}
-		free(e->slices[j].z.cbuf);
-		free(e->slices[j].z.obuf);
-		free(e->slices[j].dp);
-		free(e->slices[j].dp_edges);
-		if (e->slices[j].dp != NULL)
-			ta_free(&e->slices[j].lta);
+		free(set);
 	}
-	free(e->slices);
 	pool_destroy(e->pool);
 	free(e->segs);
 	free(e->buf);
@@ -3808,6 +3912,9 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->c_log = tune(opts, 18, small ? 2 : fast ? 6 : 4);
 	if (e->c_log < e->s_log)
 		e->c_log = e->s_log;
+	e->c_log_mt = tune(opts, 28, 4);
+	if (e->c_log_mt < e->s_log)
+		e->c_log_mt = e->s_log;
 	e->wave_c_log = e->c_log;
 	e->fine_max = tune(opts, 19, 64);
 	// 2^25 buckets (128 MiB): on divergent data the index holds up to
@@ -3830,6 +3937,9 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->accel_after = tune(opts, 20, fast ? 64 : small ? 0 : 1024);
 	if (e->accel_after == 0)
 		e->accel_after = SIZE_MAX / 16;
+	// --fast: a diagonal that covers fewer than 32 bytes is taken as a
+	// chance hit inside a novel run and leaves the probe step sparse.
+	e->accel_keep = tune(opts, 31, fast ? 32 : 0);
 	e->sw_backoff = tune(opts, 21, fast ? 4 : small ? 0 : 2);
 	e->sw_probes = tune(opts, 22, 1U << e->s_log);
 	// After a long copy a re-probe check covers one coarse step (at most
@@ -3837,10 +3947,17 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->sw_probes_coarse = tune(opts, 23, 1U << e->c_log);
 	e->sw_probes_coarse_mt = e->sw_probes_coarse < 32
 			? e->sw_probes_coarse : 32;
+	if (e->sw_probes_coarse_mt < (1U << e->c_log_mt)
+			&& (1U << e->c_log_mt) <= e->sw_probes_coarse)
+		e->sw_probes_coarse_mt = 1U << e->c_log_mt;
 	e->par_min = (size_t)tune(opts, 24, 96) << 10;
 	e->par_index = tune(opts, 25, 1) != 0;
 	e->fine_pre_pct = tune(opts, 29, 50);
 	e->incr_ok = tune(opts, 30, 1) != 0;
+	// --fast: text of earlier waves is searched only where the text of
+	// the current slice offers no match at all (nearer sources code
+	// more cheaply; -0.2...-0.7% size at equal time).
+	e->text_gta_skip = tune(opts, 26, fast ? 3 : 1U << 20);
 	if (e->sw_probes < 1 || e->sw_probes > SW_PROBES_MAX
 			|| e->sw_probes_coarse < 1
 			|| e->sw_probes_coarse > SW_PROBES_MAX)
@@ -3860,7 +3977,12 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 			|| e->slice_size < (1U << 16))
 		gxz_die("invalid tuning parameters");
 	e->ring_bits = 27 - e->s_log;
-	e->nslices = (unsigned)opts->threads;
+	// One slice per pool thread: with a read-ahead loader (-T4 and above)
+	// the pool has threads - 1 members, and a wave of `threads` slices
+	// would leave one of them a second slice to parse while the others
+	// wait.
+	e->nslices = (unsigned)(opts->pool_threads > 0 ? opts->pool_threads
+			: opts->threads);
 	if (e->slice_size * e->nslices > (GXZ_DICT_SIZE / 2))
 		e->slice_size = (GXZ_DICT_SIZE / 2) / e->nslices;
 	e->pb_mask = (1U << e->pb) - 1;
@@ -3870,6 +3992,7 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->cap = (size_t)GXZ_DICT_SIZE * 3 + e->slice_size * e->nslices;
 	e->buf = xmalloc(e->cap + 64);
 	e->slices = xcalloc(e->nslices, sizeof(slice_t));
+	e->lag_slices = xcalloc(e->nslices, sizeof(slice_t));
 	if (opts->pool_threads > 1)
 		e->pool = pool_create((unsigned)opts->pool_threads);
 	e->head = xcalloc((size_t)1 << e->hbits, sizeof(uint32_t));
