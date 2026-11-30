@@ -5,7 +5,7 @@ set -u
 T=$1; SZ=$2; LIST=$3; DIR=$4; REF=$5
 ROOT=${XZ_BACT_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}
 A=stage1-claude-opus-5.5-extra
-OUT=$ROOT/benchmarking-files/$A/batch_t$T
+OUT=$ROOT/benchmarking-files/$A/${BATCH_DIR:-batch_t$T}   # BATCH_DIR: separate scratch for dev checks
 XZ=$ROOT/xz-baseline/build/xz
 cd "$ROOT" || exit 1
 rm -rf "$OUT"; mkdir -p "$OUT"

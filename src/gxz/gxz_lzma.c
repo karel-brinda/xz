@@ -591,6 +591,60 @@ lz_rep(lz_enc *e, uint32_t rep, uint32_t len)
 		lz_update_len_prices(e);
 }
 
+/// k rep0 symbols of length 273 (state >= 7, real coding, no recording);
+/// equivalent to k calls of lz_rep(e, 0, 273).
+static void
+lz_rep0_full(lz_enc *e, uint64_t k)
+{
+	lz_len_model *lm = &e->m.rep_len;
+	const uint32_t psm = e->pos_mask;
+	while (k > 0) {
+		begin_symbol(e, LZ_MATCH_LEN_MAX);
+		// Pieces that fit the chunk: uncompressed room, and compressed room
+		// at the worst case of 12 bytes per piece (14 bits of at most
+		// log2(2048/31) = 6.05 bits each; adapted pieces cost < 0.1 byte),
+		// so a batch never crosses the size check of begin_symbol() and the
+		// chunk boundaries equal those of per-symbol coding.
+		uint64_t room = (LZMA2_UNC_MAX - (e->pos - e->chunk_start))
+				/ LZ_MATCH_LEN_MAX;
+		const size_t cb = lz_chunk_bytes(e);
+		const uint64_t room_c = cb + 512 < LZMA2_CHUNK_MAX
+				? (LZMA2_CHUNK_MAX - 512 - cb) / 12 : 1;
+		if (room > room_c)
+			room = room_c;
+		if (room == 0)
+			room = 1;
+		uint64_t m = k < room ? k : room;
+		k -= m;
+		e->n_rep[0] += m;
+		uint32_t s = e->state;
+		uint64_t pos = e->pos;
+		rc_loc r;
+		rcl_load(&r, e);
+		while (m-- > 0) {
+			const uint32_t ps = (uint32_t)pos & psm;
+			rcl_bit(&r, &e->m.is_match[s][ps], 1);
+			rcl_bit(&r, &e->m.is_rep[s], 1);
+			rcl_bit(&r, &e->m.is_rep0[s], 0);
+			rcl_bit(&r, &e->m.is_rep0_long[s][ps], 1);
+			rcl_bit(&r, &lm->choice, 1);
+			rcl_bit(&r, &lm->choice2, 1);
+			// high tree, symbol 255: nodes 1, 3, 7, ..., 255, all bits 1
+			for (uint32_t node = 1; node < 256; node = (node << 1) | 1)
+				rcl_bit(&r, &lm->high[node], 1);
+			s = LZ_UPDATE_REP(s);
+			pos += LZ_MATCH_LEN_MAX;
+			// Same price-refresh schedule as lz_rep() (prices read only
+			// the probabilities, which are stored as they change).
+			if (++e->len_price_count >= 1024)
+				lz_update_len_prices(e);
+		}
+		rcl_store(&r, e);
+		e->state = s;
+		e->pos = pos;
+	}
+}
+
 void
 lz_copy(lz_enc *e, uint32_t dist, uint64_t len)
 {
@@ -609,6 +663,20 @@ lz_copy(lz_enc *e, uint32_t dist, uint64_t len)
 	else
 		lz_match(e, dist, first);
 	len -= first;
+	// Full 273-byte rep0 pieces after the first symbol (state >= 7): a fixed
+	// sequence of 14 binary decisions with fixed probability slots per
+	// position state; coded in batches with the coder state in locals.
+	if (!e->dry && e->rec == NULL && e->state >= LZ_LIT_STATES) {
+		// Same split as the loop below: full pieces while the remainder
+		// is >= 273 and not 274 (which becomes 272 + 2).
+		uint64_t k = len / LZ_MATCH_LEN_MAX;
+		if (k > 0 && len % LZ_MATCH_LEN_MAX == 1)
+			--k;
+		if (k > 0) {
+			lz_rep0_full(e, k);
+			len -= k * LZ_MATCH_LEN_MAX;
+		}
+	}
 	while (len > 0) {
 		uint32_t n = len > LZ_MATCH_LEN_MAX ? LZ_MATCH_LEN_MAX : (uint32_t)len;
 		if (len - n == 1)
