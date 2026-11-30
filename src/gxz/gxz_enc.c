@@ -2038,16 +2038,22 @@ cand_eval(const uint8_t *D, size_t lo, size_t q, size_t pp, size_t z,
 	size_t fmax = z - (pp + 8);
 	if (fmax > 64 * horizon)
 		fmax = 64 * horizon;
-	const size_t f = 8 + mlen(D + pp + 8, D + pp + 8 - d, fmax);
 	size_t bmax = pp - lo;
 	if (bmax > pp - d)
 		bmax = pp - d;
 	const size_t b = mlen_back(D + pp, D + pp - d, bmax);
 	const size_t ms = pp - b;
+	int32_t cost = entry + ((int32_t)ms - (int32_t)q) * C_LIT;
+	// The forward comparison (up to 16 kB) can only add cost and at
+	// most 8 + fmax bytes: skip it when even a match up to the bound
+	// would not replace the best candidate.
+	if (cost > best->cost
+			|| (cost == best->cost && b + 8 + fmax <= best->len))
+		return pp + 8;
+	const size_t f = 8 + mlen(D + pp + 8, D + pp + 8 - d, fmax);
 	size_t end = pp + horizon;
 	if (end > z)
 		end = z;
-	int32_t cost = entry + ((int32_t)ms - (int32_t)q) * C_LIT;
 	if (pp + f < end)
 		cost += (int32_t)diag_cost(D, pp + f, end, d);
 	if (cost < best->cost || (cost == best->cost && b + f > best->len)) {
@@ -2156,6 +2162,17 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec)
 	unsigned sw_fail = 0;  // consecutive re-probe checks without switch
 	unsigned sw_skip = 0;  // weak mismatches to pass without a check
 	size_t run_before = 0; // length of the match that just ended
+	// Hashes of the literal-mode prefetch pipeline: the k-mer hashed for
+	// the bucket prefetch is the one of the second stage 8 probes later
+	// and of the probe 16 probes later (while the probe step is
+	// unchanged; the stored position tells).
+	struct {
+		size_t pos;
+		uint64_t h;
+	} hq[16];
+	for (unsigned i = 0; i < 16; ++i)
+		hq[i].pos = SIZE_MAX;
+	unsigned it = 0;
 
 	const size_t need_tail = k > 9 ? k : 9;
 	if (z - a < need_tail + 1) {
@@ -2316,12 +2333,19 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec)
 		// ones that will be probed.
 		const size_t pstep = misses < e->accel_after ? 1
 				: misses < 8 * e->accel_after ? 3 : 5;
+		const uint64_t h0 = hq[it & 15].pos == p ? hq[it & 15].h
+				: kmer_hash64(D + p, k);
 		if (p + 16 * pstep <= last) {
 			const size_t p2 = p + 16 * pstep;
 			const size_t p1 = p + 8 * pstep;
-			prefetch_r(&e->head[kmer_hash(D + p2, k, e->hbits)]);
+			const uint64_t h2 = kmer_hash64(D + p2, k);
+			hq[it & 15].pos = p2;
+			hq[it & 15].h = h2;
+			prefetch_r(&e->head[HASH_BUCKET(h2, e->hbits)]);
 			const uint32_t tm = (UINT32_C(1) << e->s_log) - 1;
-			const uint64_t h1 = kmer_hash64(D + p1, k);
+			const uint64_t h1 = hq[(it + 8) & 15].pos == p1
+					? hq[(it + 8) & 15].h
+					: kmer_hash64(D + p1, k);
 			const uint32_t ct = e->head[HASH_BUCKET(h1, e->hbits)];
 			const uint32_t c = ct & ~tm;
 			const uint32_t dd = (uint32_t)p1 + (uint32_t)e->base - c;
@@ -2334,8 +2358,9 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec)
 		}
 
 		cand_t best = { C_INF, 0, 0, 0, false };
+		++it;
 		probe(e, D, lit, p, p, z, rec, 0, &best, &lookups, &ncands,
-				kmer_hash64(D + p, k), NULL, false);
+				h0, NULL, false);
 		bool shared = false;
 		if (p == a && a > 0 && D[a - 1] == '\n'
 				&& z - a >= 2 * CS_K) {

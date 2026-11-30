@@ -11,9 +11,11 @@ before the datetime in the environment variable BXZ_CUTOFF
 ("YYYY-MM-DD HH:MM") when it is set. All runs stay in timings.tsv.
 
 Baseline sizes and times come from benchmarking-files/baseline/ when the
-shared archive / timing row exists. Otherwise the size of the Zenodo
-.tar.xz of the collection (produced by MiniPhy with xz -9) is used as a
-proxy and marked with a double dagger.
+shared archive / timing row exists on this host. Archive bytes are
+deterministic across hosts (AGENTS.md Section 3.5), so a missing shared
+archive is replaced by the size measured on another host (BASE_SIZE,
+engineering log Section 1.4; marked with a section sign). A missing
+baseline timing gives "n/a": speed-ups are host-specific.
 """
 
 import csv
@@ -31,6 +33,18 @@ DATASETS = {
     "dustbin": (1000, 3803461950, "dustbin__01"),
 }
 ORDER = list(DATASETS)
+
+# make_ustar.py | xz-baseline -9 -T1 archive bytes (host macbookpro-praskly,
+# 2026-11-30; identical on every host).
+BASE_SIZE = {
+    "mpneumo": 965988,
+    "spneumo": 24222620,
+    "mtb": 55706512,
+    "salmonella": 59150132,
+    "ecoli": 50110396,
+    "kpneumo": 84764332,
+    "dustbin": 289071628,
+}
 
 
 def read_tsv(path):
@@ -93,8 +107,8 @@ def main():
         if os.path.exists(barch):
             bsize = os.path.getsize(barch)
         else:
-            bsize = os.path.getsize(f"benchmarking-files/{DATASETS[ds][2]}.tar.xz")
-            mark = "‡"
+            bsize = BASE_SIZE[ds]
+            mark = "§"
         delta = f"{100.0 * (size / bsize - 1):+.2f}%{mark}" if size else "n/a"
         flag = "--" + mode if mode != "default" else "default"
         print(f"| `{ds}` | `{flag} -T{thr[1:]}` | `{sha}` | {real:.2f} | 1 "
