@@ -666,6 +666,8 @@ typedef struct {
 	uint64_t text_bytes;
 	uint64_t text_price;
 	uint64_t demoted;
+	uint64_t weak_bytes; // DNA bytes outside matches >= fine_max
+	uint64_t dna_bytes;
 	// Index entries collected for partitioned insertion (-T<N>): one
 	// list per bucket partition, each in position order.
 	uint64_t **ixp; // bucket << 32 | position with tag
@@ -687,6 +689,7 @@ typedef struct {
 	unsigned k;          // anchor k-mer length (bytes)
 	unsigned s_log;      // log2 of the fine reference sampling step
 	unsigned c_log;      // log2 of the coarse step (pre-parse index)
+	unsigned wave_c_log; // coarse step of the wave being processed
 	unsigned fine_max;   // matches shorter than this get fine sampling
 	unsigned hbits;      // hash table bits
 	unsigned ring_bits;  // chain ring bits
@@ -756,6 +759,8 @@ typedef struct {
 	uint32_t lp_mask;
 	bool par_encode;    // range code the next wave in parallel
 	bool par_index;     // partitioned parallel index insertion
+	bool fine_pre;      // next wave: fine grid before parsing
+	unsigned fine_pre_pct; // weak-byte share of a wave that triggers it
 	size_t par_min;     // compressed bytes per slice that justify it
 
 	// Output
@@ -1385,7 +1390,7 @@ index_fine(genc *e, size_t a, size_t b)
 {
 	const unsigned k = e->k;
 	const uint32_t step = UINT32_C(1) << e->s_log;
-	const uint32_t cmask = (UINT32_C(1) << e->c_log) - 1;
+	const uint32_t cmask = (UINT32_C(1) << e->wave_c_log) - 1;
 	const uint32_t ring_mask = (UINT32_C(1) << e->ring_bits) - 1;
 	const uint8_t *buf = e->buf;
 	uint32_t *head = e->head;
@@ -1458,7 +1463,7 @@ collect_range(const genc *e, slice_t *sl, size_t a, size_t b,
 	const unsigned k = e->k;
 	const uint32_t step = UINT32_C(1) << step_log;
 	const uint32_t tmask = (UINT32_C(1) << e->s_log) - 1;
-	const uint32_t cmask = (UINT32_C(1) << e->c_log) - 1;
+	const uint32_t cmask = (UINT32_C(1) << e->wave_c_log) - 1;
 	const uint8_t *buf = e->buf;
 	const uint32_t delta = (uint32_t)e->base;
 	const uint64_t nparts = e->pool->nthreads;
@@ -1611,7 +1616,7 @@ index_slice_fine(genc *e, slice_t *sl, bool collect)
 {
 	if (collect)
 		collect_begin(e, sl);
-	if (e->s_log >= e->c_log)
+	if (e->s_log >= e->wave_c_log)
 		return;
 	const size_t k = e->k;
 	size_t off = sl->off;
@@ -2950,6 +2955,19 @@ parse_slice(const genc *e, slice_t *sl)
 			parse_dna(e, sl, pc->off, pc->off + pc->len, rec);
 		}
 	}
+	// Share of weakly matched DNA (drives the index mode of the next
+	// wave).
+	uint64_t weak = 0, dna = 0;
+	for (size_t i = 0; i < sl->ntoks; ++i) {
+		const tok_t t = sl->toks[i];
+		if (t.dist == TOK_TEXT)
+			continue;
+		dna += t.len;
+		if (t.dist == 0 || t.len < e->fine_max)
+			weak += t.len;
+	}
+	sl->weak_bytes = weak;
+	sl->dna_bytes = dna;
 	resolve_slice(e, sl);
 }
 
@@ -3051,7 +3069,7 @@ collect_coarse_job(void *arg, size_t job, unsigned tid)
 		const piece_t *pc = &sl->pieces[i];
 		if (pc->type == SEG_DNA && pc->len >= e->k)
 			collect_range(e, sl, pc->off, pc->off + pc->len - e->k + 1,
-					e->c_log, false);
+					e->fine_pre ? e->s_log : e->wave_c_log, false);
 	}
 }
 
@@ -3119,6 +3137,16 @@ run_wave(genc *e)
 
 	// Stage 1: index
 	const bool par_index = e->pool != NULL && nsl > 1 && e->par_index;
+	// Divergent regime (most bytes of the previous wave were novel or
+	// weakly matched): the whole wave goes onto the fine grid before
+	// parsing, so that its slices can anchor on each other and on
+	// themselves; otherwise the coarse grid first and the fine grid for
+	// weak bytes afterwards.
+	const bool fine_pre = e->fine_pre;
+	// Coarse step of this wave: slices of one wave see each other only
+	// through the coarse grid, so waves of several slices keep the
+	// denser one (at most every 16th position).
+	e->wave_c_log = nsl > 1 && e->c_log > 4 && e->s_log <= 4 ? 4 : e->c_log;
 	if (par_index) {
 		// Hash in parallel per slice, insert in parallel per bucket
 		// range.
@@ -3137,7 +3165,8 @@ run_wave(genc *e)
 			if (pc->type != SEG_DNA)
 				continue;
 			if (!par_index)
-				index_piece(e, pc->off, pc->len, e->c_log);
+				index_piece(e, pc->off, pc->len,
+						fine_pre ? e->s_log : e->wave_c_log);
 			if (pc->len >= 2 * CS_K && pc->off > 0
 					&& e->buf[pc->off - 1] == '\n')
 				cs_insert(e, pc->off);
@@ -3153,7 +3182,8 @@ run_wave(genc *e)
 		e->st.cands += e->slices[j].cands;
 	}
 	double t2b = now_sec();
-	if (par_index) {
+	uint64_t weak = 0, dna = 0;
+	if (par_index && !fine_pre) {
 		e->ix_sorted = true;
 		pool_run(e->pool, &collect_fine_job, e, nsl);
 		pool_run(e->pool, &index_apply_job, e, e->pool->nthreads);
@@ -3164,9 +3194,13 @@ run_wave(genc *e)
 		e->st.text_bytes += sl->text_bytes;
 		e->st.text_out += sl->text_price >> (PRICE_SHIFT + 3);
 		e->st.demoted += sl->demoted;
-		if (!par_index)
+		if (!par_index && !fine_pre)
 			index_slice_fine(e, sl, false);
+		weak += sl->weak_bytes;
+		dna += sl->dna_bytes;
 	}
+	e->fine_pre = e->fine_pre_pct <= 100
+			&& weak * 100 > dna * e->fine_pre_pct;
 	double t2c = now_sec();
 	e->st.t_fine += t2c - t2b;
 	// The text of the wave joins the global arena (same spans as the
@@ -3522,9 +3556,12 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	const bool small = opts->mode == GXZ_MODE_SMALL;
 	e->k = tune(opts, 0, 16);
 	e->s_log = tune(opts, 1, fast ? 3 : 2);
-	e->c_log = tune(opts, 18, small ? 2 : 4);
+	// Coarse grid: every 16th position (default), every 32nd for --fast
+	// (index stage -40%, sizes +0.1...+0.8%), none for --small.
+	e->c_log = tune(opts, 18, small ? 2 : fast ? 5 : 4);
 	if (e->c_log < e->s_log)
 		e->c_log = e->s_log;
+	e->wave_c_log = e->c_log;
 	e->fine_max = tune(opts, 19, 64);
 	e->hbits = tune(opts, 2, 24);
 	e->max_cands = tune(opts, 3, fast ? 2 : 8);
@@ -3549,6 +3586,7 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->sw_probes_coarse = tune(opts, 23, 1U << e->c_log);
 	e->par_min = (size_t)tune(opts, 24, 96) << 10;
 	e->par_index = tune(opts, 25, 1) != 0;
+	e->fine_pre_pct = tune(opts, 29, 50);
 	if (e->sw_probes < 1 || e->sw_probes > 64)
 		gxz_die("invalid tuning parameters");
 	e->text_nice = tune(opts, 13, fast ? 16 : 32);
