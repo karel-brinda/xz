@@ -2,8 +2,17 @@
 // bxz: continuous-dictionary multi-threaded compression (-T<N>, N > 1).
 //
 // One .xz Stream, one Block, one LZMA2 chunk sequence with a single
-// dictionary reset at the start and no state resets: parallelism comes from
-// splitting the *parse* (match finding and symbol choice), not the coding.
+// dictionary reset at the start and no state resets. Parallelism comes from
+// splitting the *parse* (match finding and symbol choice) and, since every
+// LZMA2 chunk restarts the range coder while the model carries over, from
+// range-coding the chunks in parallel: the coder thread replays a wave's
+// symbols in a model-only pass (probabilities, state, reps, and a
+// price-based size estimate that places the chunk boundaries with a 4 KiB
+// margin), snapshotting the model at each chunk start; the next job's
+// workers range-code the chunks from their snapshots (splitting further only
+// if a real chunk would exceed 64 KiB); the coder thread emits them in order.
+// The symbol stream is the one of serial coding; only chunk boundaries
+// differ (GXZ_PARCODE=0 restores serial coding).
 // The stream is processed in waves of WAVE_SLICES slices of SLICE bytes;
 // three waves are in flight (pipelined):
 //   phase A (all threads)   parse the slices of wave w (dry-run models
@@ -221,6 +230,7 @@ pool_free(gm_pool *p)
 
 typedef struct {
 	lz_enc e;               // dry-run encoder (prices, rep state)
+	lz_enc ce;              // chunk coder (real range coding)
 	gx_parse ps;
 	uint32_t *toff, *tk;    // sampling arena (appended per segment)
 	size_t tn, tcap;
@@ -230,6 +240,31 @@ typedef struct {
 	size_t worker;          // which worker arena holds the samples
 	size_t off, cnt;        // range in that arena
 } gm_samp;
+
+/// One LZMA2 chunk planned by the coder's model pass: uncompressed range,
+/// control class, and the model/state/reps at its start; coded (range
+/// coder only) by a worker into `out`.
+typedef struct {
+	uint64_t a, b;
+	uint8_t ctrl;
+	uint32_t state, reps[LZ_REPS];
+	lz_model *snap;
+	uint64_t est;           // model-pass size estimate (bytes)
+	uint8_t *out;           // LZMA2 chunk(s): headers + payloads
+	size_t out_len, out_cap;
+	bool split;             // real size exceeded the plan: several chunks
+} gm_chunk;
+
+/// The chunks of one wave between its model pass and their emission, with
+/// the wave's records (taken over from the wave slot, which is reused).
+typedef struct {
+	gm_chunk *v;
+	size_t n, cap;
+	uint64_t ws, we, crc;
+	lz_rec *recs;
+	size_t ns, nrecs;
+	uint64_t est;           // sum of chunk estimates (bytes)
+} gm_cset;
 
 typedef struct {
 	bool used;
@@ -275,6 +310,16 @@ typedef struct {
 	uint64_t lim_s, lim_t;  // index-count snapshots for parse tasks
 	lz_model snap;          // coder model at the start of the parsed wave
 	uint32_t snap_state, snap_reps[4];
+	// Parallel chunk coding: the coder thread runs a model pass (dry
+	// encoder with size estimate) that plans the chunks of a wave; the
+	// next job's workers range-code them; the coder emits them in order.
+	bool parcode;
+	gm_cset cs[2];
+	gm_cset *cs_model;      // set filled by the running model pass
+	gm_cset *pend;          // planned, not yet coded/emitted
+	gm_cset *pcode;         // set coded by the current job
+	uint64_t pend_bytes;    // estimated bytes planned but not emitted
+	uint64_t n_split;
 	double t_ingest, t_a, t_b, t_code, t_wait;
 } gm_comp;
 
@@ -311,9 +356,16 @@ gm_open(gm_comp *c, const gc_params *par, const char *path, int nth)
 	pool_init(&c->pool, nth);
 	c->wk = gxz_malloc((size_t)nth * sizeof(gm_worker));
 	memset(c->wk, 0, (size_t)nth * sizeof(gm_worker));
+	ev = getenv("GXZ_PARCODE");
+	c->parcode = !(ev && *ev && atoi(ev) == 0);
+	ev = getenv("GXZ_EST_SHIFT");   // test hook: under-estimate, force splits
+	if (ev && *ev)
+		c->e.est_shift = (uint32_t)atoi(ev);
 	for (int i = 0; i < nth; ++i) {
 		gm_worker *w = &c->wk[i];
 		lz_init(&w->e, par->lc, par->lp, par->pb, 0xE0);
+		if (c->parcode)
+			lz_init(&w->ce, par->lc, par->lp, par->pb, 0x80);
 		w->e.dry = true;
 		gx_parse_init(&w->ps, &c->par, &c->ix, &w->e);
 		w->ps.timing = false;
@@ -328,7 +380,10 @@ gm_ensure_space(gm_comp *c, size_t need)
 		return;
 	// Keep the dictionary window before the coder position (all later data
 	// belongs to waves in flight).
-	uint64_t keep = c->e.pos > c->par.dict ? c->e.pos - c->par.dict : 0;
+	uint64_t oldest = c->e.pos;
+	if (c->pend && c->pend->ws < oldest)
+		oldest = c->pend->ws;
+	uint64_t keep = oldest > c->par.dict ? oldest - c->par.dict : 0;
 	keep &= ~(uint64_t)63;
 	if (keep < c->base)
 		keep = c->base;
@@ -557,6 +612,7 @@ parse_slice(gm_comp *c, gm_wave *v, size_t k, int tid)
 
 static void ingest_planned(gm_comp *c, gm_wave *v, struct gm_input *in,
 		size_t g1);
+static void task_code_chunk(gm_comp *c, gm_cset *set, size_t i, int tid);
 
 /// Stage 0 of the pipeline job. Task order: [ingest], [text index],
 /// parse slices, sample segments (long single tasks first).
@@ -570,6 +626,13 @@ task_stage0(void *ctx, size_t t, int tid)
 			return;
 		}
 		--t;
+	}
+	if (c->pcode) {
+		if (t < c->pcode->n) {
+			task_code_chunk(c, c->pcode, t, tid);
+			return;
+		}
+		t -= c->pcode->n;
 	}
 	if (c->pidx) {
 		if (t == 0) {
@@ -675,6 +738,255 @@ code_records(gm_comp *c, const lz_rec *r)
 	}
 }
 
+// --- parallel chunk coding -------------------------------------------------
+
+static void
+chunk_cb(void *ctx, int open)
+{
+	gm_comp *c = ctx;
+	gm_cset *set = c->cs_model;
+	lz_enc *e = &c->e;
+	if (open) {
+		if (set->n == set->cap) {
+			const size_t nc = set->cap ? 2 * set->cap : 64;
+			set->v = gxz_realloc(set->v, nc * sizeof(gm_chunk));
+			memset(set->v + set->cap, 0, (nc - set->cap) * sizeof(gm_chunk));
+			set->cap = nc;
+		}
+		gm_chunk *ch = &set->v[set->n++];
+		if (ch->snap == NULL)
+			ch->snap = gxz_malloc(sizeof(lz_model));
+		memcpy(ch->snap, &e->m, sizeof(lz_model));
+		ch->a = ch->b = e->pos;
+		ch->ctrl = e->next_ctrl;
+		ch->state = e->state;
+		memcpy(ch->reps, e->reps, sizeof(ch->reps));
+		ch->out_len = 0;
+		ch->split = false;
+	} else {
+		gm_chunk *ch = &set->v[set->n - 1];
+		ch->b = e->pos;
+		ch->est = e->est >> (PRICE_SHIFT + 3);
+		set->est += ch->est;
+		c->pend_bytes += ch->est;
+	}
+}
+
+/// Code (or, in a model pass, model) one record; `e->pos` is its start.
+static inline void
+code_one(lz_enc *e, uint32_t dist, uint32_t lenw)
+{
+	const uint32_t len = lenw & 0xFFFF;
+	const uint32_t kind = lenw >> 16;
+	if (kind > 0 && e->reps[kind - 1] + 1 == dist) {
+		lz_rep(e, kind - 1, len);
+		return;
+	}
+	uint32_t rep = 4;
+	if (kind > 0)
+		for (uint32_t k = 0; k < 4; ++k)
+			if (e->reps[k] + 1 == dist) {
+				rep = k;
+				break;
+			}
+	if (rep < 4 && (len > 1 || rep == 0))
+		lz_rep(e, rep, len);   // a 1-byte rep exists only for rep0
+	else if (len == 1)
+		lz_literal(e);
+	else
+		lz_match(e, dist, len);
+}
+
+/// Replay the records of `set` covering [a, b) into e (e->pos == a).
+static void
+replay_range(gm_comp *c, const gm_cset *set, uint64_t a, uint64_t b, lz_enc *e)
+{
+	size_t k = (size_t)((a - set->ws) / c->slice);
+	uint64_t p = set->ws + (uint64_t)k * c->slice;
+	size_t i = 0;
+	// Find the record containing a.
+	for (;;) {
+		const lz_rec *r = &set->recs[k];
+		if (i >= r->n) {
+			++k;
+			i = 0;
+			continue;
+		}
+		const uint64_t len = r->v[i] == 0 ? r->v[i + 1] : (r->v[i + 1] & 0xFFFF);
+		if (p + len > a)
+			break;
+		p += len;
+		i += 2;
+	}
+	while (e->pos < b) {
+		const lz_rec *r = &set->recs[k];
+		if (i >= r->n) {
+			++k;
+			i = 0;
+			continue;
+		}
+		const uint32_t dist = r->v[i];
+		if (dist == 0) {
+			const uint64_t run_end = p + r->v[i + 1];
+			const uint64_t to = run_end < b ? run_end : b;
+			lz_literals(e, to - e->pos);
+			if (to == run_end) {
+				p = run_end;
+				i += 2;
+			}
+			continue;
+		}
+		if (e->pos != p)
+			gxz_die("internal error: chunk replay at %llu, record at %llu",
+					(unsigned long long)e->pos, (unsigned long long)p);
+		code_one(e, dist, r->v[i + 1]);
+		p += r->v[i + 1] & 0xFFFF;
+		i += 2;
+	}
+	if (e->pos != b)
+		gxz_die("internal error: chunk replay ended at %llu, expected %llu",
+				(unsigned long long)e->pos, (unsigned long long)b);
+}
+
+/// Number of LZMA chunks in an LZMA2 byte string (headers + payloads).
+static size_t
+lz_count_chunks(const uint8_t *p, size_t n)
+{
+	size_t k = 0, i = 0;
+	while (i < n) {
+		const uint8_t ctrl = p[i];
+		const size_t packed = ((size_t)p[i + 3] << 8 | p[i + 4]) + 1;
+		i += 5 + (ctrl >= 0xC0 ? 1 : 0) + packed;
+		++k;
+	}
+	return k;
+}
+
+static void
+chunk_restore(gm_comp *c, const gm_chunk *ch, lz_enc *e)
+{
+	memcpy(&e->m, ch->snap, sizeof(lz_model));
+	e->state = ch->state;
+	memcpy(e->reps, ch->reps, sizeof(e->reps));
+	e->buf = c->sb;
+	e->base = c->base;
+	e->pos = ch->a;
+	e->chunk_open = false;
+	e->next_ctrl = ch->ctrl;
+	e->out_len = 0;
+}
+
+static void
+task_code_chunk(gm_comp *c, gm_cset *set, size_t i, int tid)
+{
+	gm_chunk *ch = &set->v[i];
+	lz_enc *e = &c->wk[tid].ce;
+	chunk_restore(c, ch, e);
+	// The normal size-driven chunk logic: the plan keeps every range below
+	// 2 MiB, and a range whose real size would exceed the LZMA2 limit (the
+	// estimate was low) is split at that point, which keeps the output
+	// valid and deterministic.
+	replay_range(c, set, ch->a, ch->b, e);
+	lz_finish(e, false);
+	ch->split = lz_count_chunks(e->out, e->out_len) > 1;
+	if (ch->out_cap < e->out_len) {
+		ch->out_cap = e->out_len + 4096;
+		ch->out = gxz_realloc(ch->out, ch->out_cap);
+	}
+	memcpy(ch->out, e->out, e->out_len);
+	ch->out_len = e->out_len;
+	e->out_len = 0;
+}
+
+static void
+task_code_chunk_only(void *ctx, size_t t, int tid)
+{
+	gm_comp *c = ctx;
+	task_code_chunk(c, c->pcode, t, tid);
+}
+
+/// Model pass of wave v on the coder thread: plans its chunks into a set
+/// and takes over its records (the wave slot is reused by later ingests).
+static gm_cset *
+model_wave(gm_comp *c, gm_wave *v)
+{
+	gm_cset *set = (c->pend == &c->cs[0]) ? &c->cs[1] : &c->cs[0];
+	set->n = 0;
+	set->est = 0;
+	set->ws = v->ws;
+	set->we = v->we;
+	set->crc = v->crc;
+	c->cs_model = set;
+	lz_enc *e = &c->e;
+	e->dry = true;
+	e->model = true;
+	e->chunk_cb = chunk_cb;
+	e->chunk_ctx = c;
+	for (size_t k = 0; k < v->ns; ++k) {
+		const lz_rec *r = &v->recs[k];
+		for (size_t i = 0; i < r->n; i += 2) {
+			if (r->v[i] == 0)
+				lz_literals(e, r->v[i + 1]);
+			else
+				code_one(e, r->v[i], r->v[i + 1]);
+		}
+		const uint64_t t = v->ws + (uint64_t)(k + 1) * c->slice < v->we
+				? v->ws + (uint64_t)(k + 1) * c->slice : v->we;
+		if (e->pos != t)
+			gxz_die("internal error: model pass of slice %zu ends at %llu, "
+					"expected %llu", k, (unsigned long long)e->pos,
+					(unsigned long long)t);
+	}
+	lz_finish(e, false);   // close the wave's last chunk (model)
+	// Swap record arrays: the set keeps this wave's records; the slot gets
+	// the set's previous (no longer needed) buffers for reuse.
+	lz_rec *tr = set->recs;
+	const size_t tn = set->nrecs;
+	set->recs = v->recs;
+	set->nrecs = v->nrecs;
+	set->ns = v->ns;
+	v->recs = tr;
+	v->nrecs = tn;
+	c->cs_model = NULL;
+	return set;
+}
+
+/// Emit a coded set in order (main thread, no job running on it).
+static void
+emit_set(gm_comp *c, gm_cset *set)
+{
+	for (size_t i = 0; i < set->n; ++i) {
+		gm_chunk *ch = &set->v[i];
+		gxz_xzw_lzma2(&c->w, ch->out, ch->out_len);
+		c->n_split += ch->split;
+	}
+	gxz_xzw_data_crc(&c->w, set->crc, set->we - set->ws);
+	c->pend_bytes -= set->est;
+	set->n = 0;
+}
+
+/// Code and emit the pending set synchronously (end of archive or cut).
+static void
+flush_pending(gm_comp *c)
+{
+	if (c->pend == NULL)
+		return;
+	c->pcode = c->pend;
+	pool_run(&c->pool, c->pend->n, task_code_chunk_only, c);
+	c->pcode = NULL;
+	emit_set(c, c->pend);
+	c->pend = NULL;
+}
+
+/// Switch the coder from model passes back to real coding (EOF, end marker).
+static void
+coder_real(gm_comp *c)
+{
+	c->e.dry = false;
+	c->e.model = false;
+	c->e.chunk_cb = NULL;
+}
+
 static void
 code_wave(gm_comp *c, gm_wave *v)
 {
@@ -708,6 +1020,8 @@ code_wave(gm_comp *c, gm_wave *v)
 static uint64_t
 gm_out_bytes(const gm_comp *c)
 {
+	if (c->parcode)
+		return c->w.file_bytes + c->pend_bytes;
 	return c->w.file_bytes + c->e.out_len
 			+ (c->e.chunk_open ? lz_chunk_bytes(&c->e) : 0);
 }
@@ -742,15 +1056,30 @@ gm_close(gm_comp *c)
 		}
 		fprintf(stderr, "bxz-mt: %d threads, slice %llu MiB x %u; ingest %.2f s, "
 				"phase A (parse+sample) %.2f s, phase B index %.2f s "
-				"(code %.2f s, wait %.2f s); anchors %llu/%llu\n",
+				"(code %.2f s, wait %.2f s); anchors %llu/%llu; "
+				"parallel chunk coding %s (%llu split ranges)\n",
 				c->nth, (unsigned long long)(c->slice >> 20), c->wave_slices,
 				c->t_ingest, c->t_a, c->t_b, c->t_code, c->t_wait,
-				(unsigned long long)hit, (unsigned long long)look);
+				(unsigned long long)hit, (unsigned long long)look,
+				c->parcode ? "on" : "off", (unsigned long long)c->n_split);
 	}
 	pool_free(&c->pool);
+	for (int k = 0; k < 2; ++k) {
+		gm_cset *set = &c->cs[k];
+		for (size_t i = 0; i < set->cap; ++i) {
+			free(set->v[i].snap);
+			free(set->v[i].out);
+		}
+		free(set->v);
+		for (size_t i = 0; i < set->nrecs; ++i)
+			free(set->recs[i].v);
+		free(set->recs);
+	}
 	for (int i = 0; i < c->nth; ++i) {
 		gx_parse_free(&c->wk[i].ps);
 		lz_free(&c->wk[i].e);
+		if (c->parcode)
+			lz_free(&c->wk[i].ce);
 		free(c->wk[i].toff);
 		free(c->wk[i].tk);
 	}
@@ -918,8 +1247,8 @@ launch_job(gm_comp *c, gm_wave *pp, gm_wave *pi, gm_wave *pg, size_t g1)
 		c->wk[i].tn = 0;
 	gm_fn fn[3] = { task_stage0, task_place_idx, task_link_idx };
 	size_t nt[3];
-	nt[0] = (pg ? 1 : 0) + (pi ? 1 : 0) + (pp ? pp->ns : 0)
-			+ (pi ? pi->ndseg : 0);
+	nt[0] = (pg ? 1 : 0) + (c->pcode ? c->pcode->n : 0) + (pi ? 1 : 0)
+			+ (pp ? pp->ns : 0) + (pi ? pi->ndseg : 0);
 	nt[1] = pi ? pi->ndseg : 0;
 	nt[2] = pi ? (size_t)c->nth : 0;
 	pool_start(&c->pool, pi ? 3 : 1, fn, nt, barrier_ids, c);
@@ -1012,11 +1341,16 @@ run_archive(gm_comp *c, gm_input *in, size_t *gi, bool *cut)
 			ing->used = false;
 		c->e.buf = c->sb;
 		c->e.base = c->base;
-		const bool job = pp || pi || pg;
+		c->pcode = c->parcode ? c->pend : NULL;
+		const bool job = pp || pi || pg || c->pcode;
 		if (job)
 			launch_job(c, pp, pi, pg, g1);
 		const double tc = gxz_now();
-		code_wave(c, cur);
+		gm_cset *mset = NULL;
+		if (c->parcode)
+			mset = model_wave(c, cur);
+		else
+			code_wave(c, cur);
 		c->t_code += gxz_now() - tc;
 		if (!cur->last && opt->batch_size > 0
 				&& gm_out_bytes(c) >= opt->batch_size)
@@ -1025,8 +1359,18 @@ run_archive(gm_comp *c, gm_input *in, size_t *gi, bool *cut)
 		if (job)
 			pool_wait(&c->pool);
 		c->t_wait += gxz_now() - tw;
+		if (c->pcode) {
+			emit_set(c, c->pcode);
+			c->pcode = NULL;
+		}
+		if (c->parcode)
+			c->pend = mset;
 		if (pg)
 			in->st->fasta_bytes += pg->raw;
+		if (c->parcode && (cur->last || *cut)) {
+			flush_pending(c);
+			coder_real(c);
+		}
 		if (cur->last)
 			return;
 		if (*cut) {

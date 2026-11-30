@@ -113,6 +113,17 @@ typedef struct {
 	bool dry;
 	struct lz_rec *rec;
 
+	// Model pass (MT, with dry): probabilities/state/reps only, plus a
+	// price-based estimate of the open chunk's compressed size (1/16 bit)
+	// that places chunk boundaries; chunk_cb(ctx, 1) runs when a chunk
+	// opens (before its first symbol), chunk_cb(ctx, 0) when it closes.
+	bool model;
+	uint64_t est;
+	uint32_t est_shift;     // debug: under-estimate by 2^est_shift (tests)
+	void (*chunk_cb)(void *ctx, int open);
+	void *chunk_ctx;
+
+
 	// Statistics.
 	uint64_t dbg_price;   // sum of coded bit prices (GXZ_DBG_STATS builds)
 	uint64_t n_lit, n_match, n_rep[4], n_shortrep;
@@ -174,7 +185,17 @@ void lz_finish(lz_enc *e, bool final);
 static inline void lz_consume_out(lz_enc *e) { e->out_len = 0; }
 
 /// Bytes the decoder needs for the open chunk so far (approx.).
-static inline size_t lz_chunk_bytes(const lz_enc *e) { return e->cpos + e->cache_size + 4; }
+/// In a model pass: the estimate plus a 4 KiB safety margin, so that the
+/// size checks place boundaries that real coding keeps below 64 KiB.
+#define LZ_MODEL_MARGIN 4096u
+static inline size_t lz_chunk_bytes(const lz_enc *e)
+{
+	if (e->model)
+		return (size_t)(e->est >> (PRICE_SHIFT + 3 + e->est_shift))
+				+ LZ_MODEL_MARGIN;
+	return e->cpos + e->cache_size + 4;
+}
+
 
 // Prices -------------------------------------------------------------------
 

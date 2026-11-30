@@ -66,6 +66,8 @@ static inline void
 rc_bit(lz_enc *e, prob_t *p, uint32_t bit)
 {
 	if (e->dry) {
+		if (e->model)
+			e->est += price_bit(*p, bit);
 		prob_update(p, bit);
 		return;
 	}
@@ -188,8 +190,11 @@ rc_bittree_rev(lz_enc *e, prob_t *probs, uint32_t nbits, uint32_t sym)
 static inline void
 rc_direct(lz_enc *e, uint32_t value, uint32_t nbits)
 {
-	if (e->dry)
+	if (e->dry) {
+		if (e->model)
+			e->est += (uint64_t)nbits << PRICE_SHIFT;
 		return;   // direct bits carry no model state
+	}
 	do {
 #ifdef GXZ_DBG_STATS
 		e->dbg_price += 16;
@@ -284,6 +289,11 @@ chunk_close(lz_enc *e)
 		return;
 	if (e->dry) {
 		e->chunk_open = false;
+		if (e->model) {
+			if (e->chunk_cb)
+				e->chunk_cb(e->chunk_ctx, 0);
+			e->next_ctrl = 0x80;
+		}
 		return;
 	}
 	for (int i = 0; i < 5; ++i)
@@ -322,8 +332,11 @@ begin_symbol(lz_enc *e, uint32_t len)
 		chunk_close(e);
 	}
 	rc_reset(e);
+	e->est = 0;
 	e->chunk_start = e->pos;
 	e->chunk_open = true;
+	if (e->model && e->chunk_cb)
+		e->chunk_cb(e->chunk_ctx, 1);
 }
 
 void
@@ -426,14 +439,21 @@ lz_literals(lz_enc *e, uint64_t n)
 		uint32_t state = e->state;
 		uint32_t prev = pos ? buf[pos - 1 - base] : 0;
 		if (e->dry) {
+			const bool est = e->model;
+			uint64_t acc = 0;
 			while (k-- > 0) {
-				prob_update(&e->m.is_match[state][(uint32_t)pos & psm], 0);
+				prob_t *pm = &e->m.is_match[state][(uint32_t)pos & psm];
+				if (est)
+					acc += price0(*pm);
+				prob_update(pm, 0);
 				const uint32_t ctx = (((uint32_t)pos & lpm) << lc) + (prev >> (8 - lc));
 				prob_t *probs = e->m.literal + 0x300 * ctx;
 				const uint32_t sym = buf[pos - base];
 				uint32_t m = 1;
 				for (int b = 7; b >= 0; --b) {
 					const uint32_t bit = (sym >> b) & 1;
+					if (est)
+						acc += price_bit(probs[m], bit);
 					prob_update(&probs[m], bit);
 					m = (m << 1) | bit;
 				}
@@ -441,6 +461,7 @@ lz_literals(lz_enc *e, uint64_t n)
 				prev = sym;
 				++pos;
 			}
+			e->est += acc;
 			e->state = state;
 			e->pos = pos;
 			continue;
