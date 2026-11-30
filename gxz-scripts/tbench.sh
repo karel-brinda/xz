@@ -4,9 +4,10 @@
 # Usage: tbench.sh <mode: fast|small|default> <threads> <target> <list> <dir> [gxz args]
 # Prints one TSV line:
 #   target mode T bytes real_s load1 max_ram_kb sha members blocks
+fsize() { stat -f%z "$@" 2>/dev/null || stat -c%s "$@"; }
 set -u
 MODE=$1; T=$2; TARGET=$3; LIST=$4; DIR=$5; shift 5
-ROOT=/Users/karel/git/xz-bact
+ROOT=${XZ_BACT_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}
 A=stage1-claude-opus-5.5-extra
 OUT=$ROOT/benchmarking-files/$A
 XZ=$ROOT/xz-baseline/build/xz
@@ -28,7 +29,7 @@ hdr=$(head -n 1 "$OUT/timings.tsv")
 col() { printf '%s\n' "$hdr" | tr '\t' '\n' | grep -n -x "$1" | cut -d: -f1; }
 real=$(printf '%s\n' "$row" | cut -f "$(col real_s)")
 ram=$(printf '%s\n' "$row" | cut -f "$(col max_ram_kb)")
-size=$(stat -f%z "$ARC" 2>/dev/null || stat -c%s "$ARC")
+size=$(fsize "$ARC" 2>/dev/null || stat -c%s "$ARC")
 REFF=$OUT/ref_sha_$TARGET.txt
 if [ ! -s "$REFF" ]; then
 	xargs cat < "$LIST" | shasum -a 256 | cut -d' ' -f1 > "$REFF"

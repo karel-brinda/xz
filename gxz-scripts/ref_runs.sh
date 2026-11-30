@@ -6,7 +6,7 @@
 # archives are never overwritten.
 # Usage: ref_runs.sh [target ...]   (default: all 7)
 set -u
-ROOT=/Users/karel/git/xz-bact
+ROOT=${XZ_BACT_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}
 BASE=$ROOT/benchmarking-files/baseline
 BIN=$ROOT/benchmarking-files/ref-tools/bin
 J=$(( $(sysctl -n hw.logicalcpu 2>/dev/null || nproc) / 2 ))

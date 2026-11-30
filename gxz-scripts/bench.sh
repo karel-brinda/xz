@@ -4,9 +4,10 @@
 # Env: GXZ (binary), XZ (stock xz), REF_SHA (expected payload SHA-256; computed
 #      from the list if unset), OUTDIR, KEEP=1 to keep the archive.
 # Output (one line): tag size_B ctime_s user_s maxrss_B sha_ok members_ok blocks
+fsize() { stat -f%z "$@" 2>/dev/null || stat -c%s "$@"; }
 set -u
 TAG=$1; LIST=$2; DIR=$3; shift 3
-ROOT=/Users/karel/git/xz-bact
+ROOT=${XZ_BACT_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}
 GXZ=${GXZ:-$ROOT/xz-stage1-claude-opus-5.5-extra/build/bxz}
 XZ=${XZ:-$ROOT/xz-baseline/build/xz}
 OUTDIR=${OUTDIR:-$ROOT/benchmarking-files/stage1-claude-opus-5.5-extra/bench}
@@ -18,7 +19,7 @@ TIMEF=$OUTDIR/$TAG.time
 real=$(awk '/ real /{print $1}' "$TIMEF")
 user=$(awk '/ real /{print $3}' "$TIMEF")
 rss=$(awk '/maximum resident set size/{print $1}' "$TIMEF")
-size=$(stat -f%z "$ARC")
+size=$(fsize "$ARC")
 if [ -z "${REF_SHA:-}" ]; then
   REF_SHA=$(xargs cat < "$LIST" | shasum -a 256 | cut -d' ' -f1)
 fi

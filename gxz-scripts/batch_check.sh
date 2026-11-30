@@ -1,8 +1,9 @@
 #!/bin/sh
 # --batch-size validation: batch_check.sh <T> <size> <list> <dir> <expected sha256>
+fsize() { stat -f%z "$@" 2>/dev/null || stat -c%s "$@"; }
 set -u
 T=$1; SZ=$2; LIST=$3; DIR=$4; REF=$5
-ROOT=/Users/karel/git/xz-bact
+ROOT=${XZ_BACT_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}
 A=stage1-claude-opus-5.5-extra
 OUT=$ROOT/benchmarking-files/$A/batch_t$T
 XZ=$ROOT/xz-baseline/build/xz
@@ -24,5 +25,5 @@ done
 got=$(for f in "$OUT"/b__*.tar.xz; do "$XZ" -dc "$f" | tar -xOf -; done | shasum -a 256 | cut -d' ' -f1)
 sed 's|^.*/||' "$LIST" | cmp -s - "$OUT/names.txt" || { echo "batch T$T: member order mismatch"; ok=0; }
 [ "$got" = "$REF" ] || { echo "batch T$T: SHA mismatch"; ok=0; }
-sizes=$(stat -f%z "$OUT"/b__*.tar.xz | tr '\n' ' ')
+sizes=$(fsize "$OUT"/b__*.tar.xz | tr '\n' ' ')
 echo "batch T$T size=$SZ archives=$n ok=$ok sizes: $sizes"
