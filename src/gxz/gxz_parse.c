@@ -59,18 +59,23 @@ gc_params_default(gc_params *p, int preset)
 	p->text_depth = 16;
 	p->text_nice = 64;
 	p->text_dp = 1;
-	if (preset == 2) {          // fast
-		p->samp_bits = 3;
+	if (preset == 2 || preset == 0) {   // fast; the default mode aliases it
+		// 1/16 sampling halves the per-sample index work (linking,
+		// ring traffic); the deeper candidate walk (cheap with the early
+		// exit in dna_anchor_search) recovers and exceeds the ratio of
+		// 1/8 sampling at depth 4 on clonal collections.
+		p->samp_bits = 4;
 		p->head_bits = 22;
-		p->anchor_depth = 4;
+		p->anchor_depth = 16;
+		p->lookahead = 128;
 		p->fwd_cap = 1024;
-		p->snp_take = 32;
+		p->snp_take = 128;
 		p->text_depth = 4;
 		p->text_nice = 32;
 	} else if (preset == 1) {   // small
 		p->fwd_cap = 65536;
 		p->snp_take = 65536;
-		p->anchor_depth = 16;
+		p->anchor_depth = 64;
 		p->text_depth = 64;
 		p->text_nice = 128;
 	}
@@ -591,14 +596,127 @@ text_parse_greedy(gx_parse *ps, uint64_t y, uint64_t tid0)
 	}
 }
 
+// Distance pair heuristic of liblzma's fast mode (0-based distances there;
+// actual distances here, the threshold shifts by one).
+static inline bool
+change_pair(uint32_t small_dist, uint32_t big_dist)
+{
+	return (big_dist >> 7) > small_dist;
+}
+
+/// Heuristic (non-DP) text parse after liblzma `lzma_lzma_optimum_fast()`
+/// (lzma_encoder_optimum_fast.c): longest rep vs. longest match with
+/// distance-aware length thresholds and a one-byte lazy look-ahead.
+static void
+text_parse_fast(gx_parse *ps, uint64_t y, uint64_t tid0)
+{
+	lz_enc *e = ps->e;
+	tmatch m[256], m2[256];
+	const uint32_t nice = ps->par->text_nice;
+	const uint64_t x0 = e->pos;
+	uint32_t nm = 0;
+	bool have = false;     // m[] already holds the matches at e->pos
+	while (e->pos < y) {
+		const uint64_t x = e->pos;
+		const uint64_t avail = y - x;
+		const uint32_t room = avail > LZ_MATCH_LEN_MAX ? LZ_MATCH_LEN_MAX
+				: (uint32_t)avail;
+		if (!have)
+			nm = text_search(ps, x, tid0 + (x - x0), room, m);
+		have = false;
+		if (room < 2) {
+			lz_literal(e);
+			continue;
+		}
+		const uint8_t *px = P(ps, x);
+		uint32_t rep_len = 0, rep_idx = 0;
+		bool done = false;
+		for (uint32_t i = 0; i < LZ_REPS; ++i) {
+			const uint32_t d = e->reps[i] + 1;
+			if (d > x || px[0] != px[-(int64_t)d] || px[1] != px[1 - (int64_t)d])
+				continue;
+			const uint32_t l = mlen(px, px - d, room);
+			if (l >= nice) {
+				lz_rep(e, i, l);
+				done = true;
+				break;
+			}
+			if (l > rep_len) {
+				rep_len = l;
+				rep_idx = i;
+			}
+		}
+		if (done)
+			continue;
+		uint32_t len_main = nm ? m[nm - 1].len : 0;
+		uint32_t back_main = nm ? m[nm - 1].dist : 0;
+		if (len_main >= nice) {
+			emit_rep_or_match(e, back_main, len_main);
+			continue;
+		}
+		if (len_main >= 2) {
+			while (nm > 1 && len_main == m[nm - 2].len + 1u) {
+				if (!change_pair(m[nm - 2].dist, back_main))
+					break;
+				--nm;
+				len_main = m[nm - 1].len;
+				back_main = m[nm - 1].dist;
+			}
+			if (len_main == 2 && back_main > 0x80)
+				len_main = 1;
+		}
+		if (rep_len >= 2 && (rep_len + 1 >= len_main
+				|| (rep_len + 2 >= len_main && back_main > (1u << 9) + 1)
+				|| (rep_len + 3 >= len_main && back_main > (1u << 15) + 1))) {
+			lz_rep(e, rep_idx, rep_len);
+			continue;
+		}
+		if (len_main < 2 || room <= 2) {
+			lz_literal(e);
+			continue;
+		}
+		// Matches at the next byte: a better one makes this byte a literal.
+		const uint32_t nm2 = text_search(ps, x + 1, tid0 + (x + 1 - x0),
+				room - 1, m2);
+		bool lit = false;
+		if (nm2) {
+			const uint32_t l2 = m2[nm2 - 1].len, d2 = m2[nm2 - 1].dist;
+			lit = (l2 >= len_main && d2 < back_main)
+					|| (l2 == len_main + 1 && !change_pair(back_main, d2))
+					|| l2 > len_main + 1
+					|| (l2 + 1 >= len_main && len_main >= 3
+						&& change_pair(d2, back_main));
+		}
+		if (!lit) {
+			const uint32_t limit = len_main - 1 > 2 ? len_main - 1 : 2;
+			for (uint32_t i = 0; i < LZ_REPS && !lit; ++i) {
+				const uint32_t d = e->reps[i] + 1;
+				if (d <= x + 1 && limit <= room - 1
+						&& memcmp(px + 1, px + 1 - d, limit) == 0)
+					lit = true;
+			}
+		}
+		if (lit) {
+			lz_literal(e);
+			memcpy(m, m2, nm2 * sizeof(m[0]));
+			nm = nm2;
+			have = true;
+			continue;
+		}
+		emit_rep_or_match(e, back_main, len_main);
+	}
+}
+
 void
 gx_parse_text(gx_parse *ps, uint64_t y, uint64_t tid)
 {
 	const double t0 = ps->timing ? gxz_now() : 0;
 	const uint64_t cy0 = __builtin_readcyclecounter();
 	const uint64_t o0 = out_now(ps), p0 = ps->e->pos, q0 = ps->e->dbg_price;
-	if (ps->par->text_dp)
+	if (ps->par->text_dp == 1)
 		text_parse_dp(ps, y, tid);
+	else if (ps->par->text_dp == 2)
+		text_parse_fast(ps, y, tid);
 	else
 		text_parse_greedy(ps, y, tid);
 	ps->bytes_text += out_now(ps) - o0;
@@ -686,6 +804,10 @@ dna_anchor_search(gx_parse *ps, dna_cursor *cur, uint64_t x, uint64_t b,
 				cur->pid = id;
 				cur->pq = q;
 			}
+			// Maximal score (starts at x, reaches the forward cap): older
+			// candidates can only tie at a larger distance.
+			if (start == x && fw >= fcap)
+				break;
 		}
 		if (cur->pend) {
 			++ps->n_anchor_hits;

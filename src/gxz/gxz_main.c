@@ -28,7 +28,7 @@ usage(FILE *f)
 "                       64 MiB dictionary\n"
 "  -d, --dir=DIR        archive directory prefix (alias --prefix)\n"
 "      --small          tightest-ratio preset\n"
-"      --fast           maximum-throughput preset\n"
+"      --fast           maximum-throughput preset (also the default)\n"
 "  -0 .. -9             accepted for compatibility (64 MiB dictionary is kept)\n"
 "      --batch-size=SZ  soft compressed size per archive (decimal MB; suffixes\n"
 "                       K, M, G); writes <prefix>__0001.tar.xz, ... (alias\n"

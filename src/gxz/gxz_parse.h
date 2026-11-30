@@ -25,7 +25,7 @@ typedef struct {
 	// text (tar/FASTA header) parser
 	uint32_t text_depth;    // hash-chain depth
 	uint32_t text_nice;     // stop DP at matches this long
-	uint32_t text_dp;       // 1 = optimal parse, 0 = greedy
+	uint32_t text_dp;       // 1 = optimal parse, 2 = fast heuristic, 0 = greedy
 	uint32_t text_lcap;     // DP: relax lengths <= lcap and the full length (0 = all)
 	uint32_t text_skip;     // DP: skip chain search if a rep matches >= this (0 = off)
 } gc_params;
