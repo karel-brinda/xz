@@ -3966,7 +3966,9 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	const bool fast = opts->mode == GXZ_MODE_FAST;
 	const bool small = opts->mode == GXZ_MODE_SMALL;
 	e->k = tune(opts, 0, 16);
-	e->s_log = tune(opts, 1, fast ? 3 : 2);
+	// Fine grid: every 4th position; --fast every 16th (every 8th until
+	// 5e32a96c: -9% time on divergent sequence for +0.2...+0.8% size).
+	e->s_log = tune(opts, 1, fast ? 4 : 2);
 	// Coarse grid: every 16th position (default), every 64th for --fast
 	// in waves of one slice (every 16th in waves of several slices, see
 	// run_wave), none for --small.
@@ -4002,7 +4004,8 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	// chance hit inside a novel run and leaves the probe step sparse.
 	e->accel_keep = tune(opts, 31, fast ? 32 : 0);
 	e->sw_backoff = tune(opts, 21, fast ? 4 : small ? 0 : 2);
-	e->sw_probes = tune(opts, 22, 1U << e->s_log);
+	// A re-probe check covers one fine step; --fast half of one.
+	e->sw_probes = tune(opts, 22, fast ? 8 : 1U << e->s_log);
 	// After a long copy a re-probe check covers one coarse step (at most
 	// 32 positions in waves of several slices, whose step is 16).
 	e->sw_probes_coarse = tune(opts, 23, 1U << e->c_log);
