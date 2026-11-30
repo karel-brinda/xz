@@ -237,6 +237,7 @@ typedef struct {
 	size_t g0, g1;          // genome indices [g0, g1)
 	bool last;              // ends with the ustar EOF marker
 	uint64_t raw;           // raw input bytes of its genomes
+	uint64_t crc;           // CRC64 of [ws, we) (computed at ingest)
 	gx_segs dna;            // DNA intervals collected during ingest
 	gx_segs segs;           // text/DNA segments with index ids
 	size_t *dseg;           // indices of DNA segments in segs
@@ -294,9 +295,10 @@ gm_open(gm_comp *c, const gc_params *par, const char *path, int nth)
 		c->wave_slices = 1;
 	ev = getenv("GXZ_WARM");
 	c->warm = (uint64_t)((ev && *ev) ? strtoul(ev, NULL, 0) : 0) << 10;
-	// Window + four waves in flight + one large genome.
+	// Window + four waves in flight + slack: a shift (on the coder thread)
+	// moves the live window, so make shifts rare.
 	c->cap = (size_t)par->dict + 4 * (size_t)c->slice * c->wave_slices
-			+ (96u << 20);
+			+ (320u << 20);
 	c->sb = gxz_malloc(c->cap + 64);
 	lz_init(&c->e, par->lc, par->lp, par->pb, 0xE0);
 	c->e.buf = c->sb;
@@ -476,7 +478,7 @@ wave_text_index(gm_comp *c, gm_wave *v)
 	for (size_t i = 0; i < v->segs.n; ++i) {
 		gx_seg *g = &v->segs.v[i];
 		if (!g->dna)
-			g->id0 = gx_text_add(&c->ix, c->sb, c->base, g->a, g->b);
+			g->id0 = gx_text_add(&c->ix, c->sb, c->base, g->a, g->b, v->we);
 	}
 }
 
@@ -648,9 +650,7 @@ code_records(gm_comp *c, const lz_rec *r)
 		if (dist == 0) {
 			// Literal runs use the full 32-bit count (runs can exceed
 			// 65,535 bytes in novel sequence).
-			const uint32_t run = r->v[i + 1];
-			for (uint32_t j = 0; j < run; ++j)
-				lz_literal(e);
+			lz_literals(e, r->v[i + 1]);
 			continue;
 		}
 		const uint32_t len = r->v[i + 1] & 0xFFFF;
@@ -678,6 +678,15 @@ code_records(gm_comp *c, const lz_rec *r)
 static void
 code_wave(gm_comp *c, gm_wave *v)
 {
+	if (getenv("GXZ_DBG_REC")) {
+		uint64_t h = 1469598103934665603ull;
+		for (size_t k = 0; k < v->ns; ++k)
+			for (size_t i = 0; i < v->recs[k].n; ++i)
+				h = (h ^ v->recs[k].v[i]) * 1099511628211ull;
+		fprintf(stderr, "wave %llu-%llu recs %016llx\n",
+				(unsigned long long)v->ws, (unsigned long long)v->we,
+				(unsigned long long)h);
+	}
 	for (size_t k = 0; k < v->ns; ++k) {
 		code_records(c, &v->recs[k]);
 		const uint64_t t = v->ws + (uint64_t)(k + 1) * c->slice < v->we
@@ -689,7 +698,7 @@ code_wave(gm_comp *c, gm_wave *v)
 					(unsigned long long)c->e.pos,
 					(unsigned long long)t);
 	}
-	gxz_xzw_data(&c->w, c->sb + (v->ws - c->base), (size_t)(v->we - v->ws));
+	gxz_xzw_data_crc(&c->w, v->crc, v->we - v->ws);
 	if (c->e.out_len) {
 		gxz_xzw_lzma2(&c->w, c->e.out, c->e.out_len);
 		lz_consume_out(&c->e);
@@ -860,6 +869,7 @@ ingest_planned(gm_comp *c, gm_wave *v, gm_input *in, size_t g1)
 		c->end += 1024;
 	}
 	v->we = c->end;
+	v->crc = gxz_crc64(c->sb + (v->ws - c->base), (size_t)(v->we - v->ws));
 	wave_segments(v);
 	v->ns = (size_t)((v->we - v->ws + c->slice - 1) / c->slice);
 	if (v->ns > v->nrecs) {

@@ -158,6 +158,8 @@ void lz_reset_state(lz_enc *e);
 
 /// Symbol encoders. `e->pos` must equal the symbol's absolute position.
 void lz_literal(lz_enc *e);
+/// n consecutive literals (batched chunk checks; one record).
+void lz_literals(lz_enc *e, uint64_t n);
 void lz_match(lz_enc *e, uint32_t dist, uint32_t len);   // dist >= 1 (actual)
 void lz_rep(lz_enc *e, uint32_t rep, uint32_t len);      // rep 0..3, len >= 1
 /// Encode a long copy at actual distance `dist` (>= 1) of arbitrary length

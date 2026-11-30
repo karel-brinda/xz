@@ -22,6 +22,10 @@ void gxz_xzw_open(gxz_xzw *w, const char *path, uint32_t dict_size,
 void gxz_xzw_lzma2(gxz_xzw *w, const uint8_t *p, size_t n);
 /// Account uncompressed bytes for the integrity check (in stream order).
 void gxz_xzw_data(gxz_xzw *w, const uint8_t *p, size_t n);
+/// Account a chunk whose CRC64 was computed elsewhere (in stream order).
+void gxz_xzw_data_crc(gxz_xzw *w, uint64_t crc, uint64_t n);
+uint64_t gxz_crc64(const uint8_t *p, size_t n);
+uint64_t gxz_crc64_combine(uint64_t crc1, uint64_t crc2, uint64_t len2);
 void gxz_xzw_close(gxz_xzw *w);
 
 #endif

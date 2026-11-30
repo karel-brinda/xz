@@ -69,9 +69,10 @@ void gx_dna_link_part(gx_index *ix, uint64_t id0, uint64_t id1,
 void gx_dna_simd_init(void);
 
 /// Append and link text records for every position in [a, b). Returns the
-/// record id of position a (record id of x is that + (x - a)).
+/// record id of position a (record id of x is that + (x - a)). Bytes at or
+/// beyond `lim` are hashed as zero.
 uint64_t gx_text_add(gx_index *ix, const uint8_t *buf, uint64_t base,
-		uint64_t a, uint64_t b);
+		uint64_t a, uint64_t b, uint64_t lim);
 
 /// Lazy, copy-aware DNA indexing for the single-threaded parser.
 /// Samples are created in position order just ahead of the parser

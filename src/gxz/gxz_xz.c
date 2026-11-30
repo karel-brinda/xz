@@ -84,6 +84,70 @@ gxz_xzw_data(gxz_xzw *w, const uint8_t *p, size_t n)
 	w->unc_bytes += n;
 }
 
+// CRC-64/XZ combination (GF(2) operator squaring, after zlib's
+// crc32_combine; reflected ECMA-182 polynomial).
+static uint64_t
+gf2_times(const uint64_t *mat, uint64_t vec)
+{
+	uint64_t sum = 0;
+	while (vec) {
+		if (vec & 1)
+			sum ^= *mat;
+		vec >>= 1;
+		++mat;
+	}
+	return sum;
+}
+
+static void
+gf2_square(uint64_t *sq, const uint64_t *mat)
+{
+	for (int n = 0; n < 64; ++n)
+		sq[n] = gf2_times(mat, mat[n]);
+}
+
+uint64_t
+gxz_crc64_combine(uint64_t crc1, uint64_t crc2, uint64_t len2)
+{
+	if (len2 == 0)
+		return crc1;
+	uint64_t even[64], odd[64];
+	odd[0] = UINT64_C(0xC96C5795D7870F42);
+	uint64_t row = 1;
+	for (int n = 1; n < 64; ++n) {
+		odd[n] = row;
+		row <<= 1;
+	}
+	gf2_square(even, odd);
+	gf2_square(odd, even);
+	do {
+		gf2_square(even, odd);
+		if (len2 & 1)
+			crc1 = gf2_times(even, crc1);
+		len2 >>= 1;
+		if (len2 == 0)
+			break;
+		gf2_square(odd, even);
+		if (len2 & 1)
+			crc1 = gf2_times(odd, crc1);
+		len2 >>= 1;
+	} while (len2);
+	return crc1 ^ crc2;
+}
+
+void
+gxz_xzw_data_crc(gxz_xzw *w, uint64_t crc, uint64_t n)
+{
+	w->crc = gxz_crc64_combine(w->crc, crc, n);
+	w->unc_bytes += n;
+}
+
+uint64_t
+gxz_crc64(const uint8_t *p, size_t n)
+{
+	return lzma_crc64(p, n, 0);
+}
+
 void
 gxz_xzw_close(gxz_xzw *w)
 {

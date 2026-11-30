@@ -295,6 +295,64 @@ lz_literal(lz_enc *e)
 	++e->n_lit;
 }
 
+void
+lz_literals(lz_enc *e, uint64_t n)
+{
+	if (n == 0)
+		return;
+	if (e->rec)
+		lz_rec_push(e->rec, 0, (uint32_t)n);
+	e->n_lit += n;
+	// The first literal may follow a match (matched coding); then the
+	// state is a literal state and the rest use the plain bit tree.
+	if (e->state >= LZ_LIT_STATES) {
+		lz_rec *r = e->rec;
+		e->rec = NULL;
+		lz_literal(e);
+		e->rec = r;
+		--e->n_lit;
+		--n;
+	}
+	const uint8_t *buf = e->buf;
+	const uint64_t base = e->base;
+	const uint32_t lc = e->lc, lpm = e->lit_pos_mask, psm = e->pos_mask;
+	while (n > 0) {
+		begin_symbol(e, 1);
+		// Literals that fit without re-checking chunk limits: one
+		// literal produces at most ~8 bytes of range-coder output.
+		uint64_t room = LZMA2_UNC_MAX - (e->pos - e->chunk_start);
+		const size_t cb = lz_chunk_bytes(e);
+		const uint64_t room_c = cb + 512 < LZMA2_CHUNK_MAX
+				? (LZMA2_CHUNK_MAX - 512 - cb) / 8 : 1;
+		if (room > room_c)
+			room = room_c;
+		if (room == 0)
+			room = 1;
+		uint64_t k = n < room ? n : room;
+		n -= k;
+		uint64_t pos = e->pos;
+		uint32_t state = e->state;
+		uint32_t prev = pos ? buf[pos - 1 - base] : 0;
+		while (k-- > 0) {
+			rc_bit(e, &e->m.is_match[state][(uint32_t)pos & psm], 0);
+			const uint32_t ctx = (((uint32_t)pos & lpm) << lc) + (prev >> (8 - lc));
+			prob_t *probs = e->m.literal + 0x300 * ctx;
+			const uint32_t sym = buf[pos - base];
+			uint32_t m = 1;
+			for (int b = 7; b >= 0; --b) {
+				const uint32_t bit = (sym >> b) & 1;
+				rc_bit(e, &probs[m], bit);
+				m = (m << 1) | bit;
+			}
+			state = state < 4 ? 0 : state - 3;
+			prev = sym;
+			++pos;
+		}
+		e->state = state;
+		e->pos = pos;
+	}
+}
+
 static inline void
 len_encode(lz_enc *e, lz_len_model *lm, uint32_t len, uint32_t ps)
 {

@@ -814,8 +814,10 @@ gx_parse_dna(gx_parse *ps, uint64_t b, uint64_t s0, uint64_t s1, gx_lazy *lz)
 			}
 			if (stop + 4 > b)
 				stop = b > 4 ? b - 4 : 0;
-			while (e->pos < stop) {
-				const uint64_t y = e->pos;
+			// Find the run first (reps are fixed during a literal run),
+			// then code it in one batch.
+			uint64_t y = e->pos;
+			while (y < stop) {
 				const uint8_t *py = P(ps, y);
 				const uint32_t w = ld32(py);
 				bool hit = false;
@@ -828,8 +830,9 @@ gx_parse_dna(gx_parse *ps, uint64_t b, uint64_t s0, uint64_t s1, gx_lazy *lz)
 				}
 				if (hit)
 					break;
-				lz_literal(e);
+				++y;
 			}
+			lz_literals(e, y - e->pos);
 		}
 	}
 	if (lz)

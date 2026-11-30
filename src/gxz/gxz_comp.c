@@ -118,7 +118,7 @@ index_and_encode(gc_comp *c, uint64_t start, uint64_t end)
 	for (size_t i = 0; i < sg->n; ++i) {
 		gx_seg *g = &sg->v[i];
 		if (!g->dna)
-			g->id0 = gx_text_add(&c->ix, c->sb, c->base, g->a, g->b);
+			g->id0 = gx_text_add(&c->ix, c->sb, c->base, g->a, g->b, end);
 		else if (!lazy)
 			g->id0 = gx_dna_add(&c->ix, c->sb, c->base, g->a, g->b, &g->id1);
 	}

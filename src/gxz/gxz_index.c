@@ -497,7 +497,7 @@ ld32u(const uint8_t *p)
 
 uint64_t
 gx_text_add(gx_index *ix, const uint8_t *buf, uint64_t base, uint64_t a,
-		uint64_t b)
+		uint64_t b, uint64_t lim)
 {
 	const uint64_t first = ix->t_count;
 	const uint32_t mask = ix->t_mask;
@@ -506,7 +506,12 @@ gx_text_add(gx_index *ix, const uint8_t *buf, uint64_t base, uint64_t a,
 	const uint8_t *s = buf + (a - base);
 	uint64_t id = first;
 	for (uint64_t x = a; x < b; ++x, ++s, ++id) {
-		const uint32_t h = (ld32u(s) * 2654435761u) >> (32 - hb);
+		// Bytes at or beyond `lim` count as zero (they may belong to data
+		// ingested concurrently; -T1 has zero slack there anyway).
+		uint32_t v = ld32u(s);
+		if (x + 4 > lim)
+			v &= (uint32_t)((UINT64_C(1) << (8 * (lim - x))) - 1);
+		const uint32_t h = (v * 2654435761u) >> (32 - hb);
 		ix->t_rec[id & mask].pos = (uint32_t)x;
 		ix->t_rec[id & mask].prev = head[h];
 		head[h] = (uint32_t)id + 1;
