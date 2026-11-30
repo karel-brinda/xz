@@ -346,6 +346,7 @@ typedef struct {
 	// next job's workers range-code them; the coder emits them in order.
 	bool parcode;
 	bool help;              // coder thread helps with stage 0 when idle
+	uint32_t link_parts;    // slot-range partitions of the linking stage
 	gm_cset cs[2];
 	gm_cset *cs_model;      // set filled by the running model pass
 	gm_cset *pend;          // planned, not yet coded/emitted
@@ -722,7 +723,7 @@ task_link_idx(void *ctx, size_t part, int tid)
 	gm_comp *c = ctx;
 	gm_wave *v = c->pidx;
 	gx_dna_link_part(&c->ix, v->sid0, v->sid0 + (uint64_t)(v->wkeys_n),
-			v->wkeys, (uint32_t)part, (uint32_t)c->nth);
+			v->wkeys, (uint32_t)part, c->link_parts);
 }
 
 static void wave_assign_ids(gm_comp *c, gm_wave *v);
@@ -1287,7 +1288,11 @@ launch_job(gm_comp *c, gm_wave *pp, gm_wave *pi, gm_wave *pg, size_t g1)
 	nt[0] = (pg ? 1 : 0) + (c->pcode ? c->pcode->n : 0) + (pi ? 1 : 0)
 			+ (pp ? pp->ns : 0) + (pi ? pi->ndseg : 0);
 	nt[1] = pi ? pi->ndseg : 0;
-	nt[2] = pi ? (size_t)c->nth : 0;
+	// Linking runs on the workers only (the caller joins stage 0 at most):
+	// one slot-range partition per worker (disjoint ranges, so the result
+	// does not depend on the partition count).
+	c->link_parts = c->nth > 1 ? (uint32_t)(c->nth - 1) : 1;
+	nt[2] = pi ? (size_t)c->link_parts : 0;
 	pool_start(&c->pool, pi ? 3 : 1, fn, nt, barrier_ids, c);
 }
 
@@ -1340,6 +1345,7 @@ run_archive(gm_comp *c, gm_input *in, size_t *gi, bool *cut)
 	pool_run(&c->pool, W[0].ndseg, task_sample_only, c);
 	wave_assign_ids(c, &W[0]);
 	pool_run(&c->pool, W[0].ndseg, task_place_idx, c);
+	c->link_parts = (uint32_t)c->nth;   // synchronous: caller participates
 	pool_run(&c->pool, (size_t)c->nth, task_link_idx, c);
 	wave_text_index(c, &W[0]);
 	if (!W[0].last) {
