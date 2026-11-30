@@ -4013,7 +4013,10 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->lc = tune(opts, 4, 4);
 	e->lp = tune(opts, 5, 0);
 	e->pb = tune(opts, 6, 0);
-	e->slice_size = (size_t)tune(opts, 7, 4) << 20;
+	// One 4 MiB slice per wave at -T1; with a pool, three 2 MiB slices
+	// per thread (see nslices below).
+	e->slice_size = (size_t)tune(opts, 7, opts->pool_threads > 1 ? 2 : 4)
+			<< 20;
 	e->min_match = tune(opts, 8, e->k);
 	e->diag_limit = tune(opts, 9, 24);
 	e->diag_accept = tune(opts, 10, 8);
@@ -4071,6 +4074,11 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	// wait.
 	e->nslices = (unsigned)(opts->pool_threads > 0 ? opts->pool_threads
 			: opts->threads);
+	// Three slices per pool thread: smaller parse jobs pack better
+	// around the single range-coding and read-ahead jobs of a wave
+	// (-T4, 12 x 2 MiB instead of 4 x 4 MiB: -2...-13% wall time).
+	if (e->nslices > 1)
+		e->nslices *= tune(opts, 12, 3);
 	if (e->slice_size * e->nslices > (GXZ_DICT_SIZE / 2))
 		e->slice_size = (GXZ_DICT_SIZE / 2) / e->nslices;
 	e->pb_mask = (1U << e->pb) - 1;
