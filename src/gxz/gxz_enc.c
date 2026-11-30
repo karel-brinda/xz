@@ -709,6 +709,8 @@ typedef struct {
 	unsigned sw_backoff; // max log2 of skipped re-probe checks
 	unsigned sw_probes;  // positions probed at a weak mismatch
 	unsigned sw_probes_coarse; // same, after a long (coarse-indexed) copy
+	unsigned sw_probes_coarse_mt; // same, waves of several slices
+	unsigned wave_sw_probes;      // value for the current wave
 
 	// Window: buf[0] is absolute stream position `base`.
 	uint8_t *buf;
@@ -761,6 +763,8 @@ typedef struct {
 	bool par_encode;    // range code the next wave in parallel
 	bool par_index;     // partitioned parallel index insertion
 	bool fine_pre;      // next wave: fine grid before parsing
+	bool incr;          // this wave: index each piece as it is parsed
+	bool incr_ok;       // incremental indexing allowed (tuning switch)
 	unsigned fine_pre_pct; // weak-byte share of a wave that triggers it
 	size_t par_min;     // compressed bytes per slice that justify it
 
@@ -1688,6 +1692,37 @@ index_slice_fine(genc *e, slice_t *sl, bool collect)
 }
 
 
+/// Incremental variant for waves of one slice: fine-index the weak bytes
+/// of one parsed DNA piece, whose tokens are toks[ti..ntoks).
+static void
+index_piece_fine(genc *e, const slice_t *sl, const piece_t *pc, size_t ti)
+{
+	const size_t k = e->k;
+	if (e->s_log >= e->wave_c_log || pc->len < k)
+		return;
+	const size_t pend = pc->off + pc->len;
+	const size_t kend = pend - k + 1; // k-mer starts are < kend
+	size_t off = pc->off;
+	size_t ia = 0, ib = 0; // open interval of weak bytes
+	for (; ti < sl->ntoks && off < pend; ++ti) {
+		const tok_t t = sl->toks[ti];
+		if (t.dist == 0 || t.len < e->fine_max) {
+			if (ib == 0)
+				ia = off;
+			ib = off + t.len;
+		} else if (ib != 0) {
+			index_fine(e, ia > pc->off + (k - 1) ? ia - (k - 1)
+					: pc->off, ib < kend ? ib : kend);
+			ib = 0;
+		}
+		off += t.len;
+	}
+	if (ib != 0)
+		index_fine(e, ia > pc->off + (k - 1) ? ia - (k - 1) : pc->off,
+				ib < kend ? ib : kend);
+}
+
+
 #define CS_HBITS 14
 #define CS_K 16
 
@@ -2202,7 +2237,7 @@ parse_dna(const genc *e, slice_t *sl, size_t a, size_t z, uint32_t *rec)
 				// After a long copy the source was indexed on the
 				// coarse grid only: probe a full coarse step.
 				const size_t probes = run_before >= e->fine_max
-						? e->sw_probes_coarse : e->sw_probes;
+						? e->wave_sw_probes : e->sw_probes;
 				cand_t best = { C_INF, 0, 0, 0, false };
 				size_t pe = p + probes;
 				if (pe > last + 1)
@@ -3123,7 +3158,7 @@ resolve_slice(const genc *e, slice_t *sl)
 
 
 static void
-parse_slice(const genc *e, slice_t *sl)
+parse_slice(genc *e, slice_t *sl)
 {
 	sl->ntoks = 0;
 	sl->lookups = 0;
@@ -3143,6 +3178,22 @@ parse_slice(const genc *e, slice_t *sl)
 				tok_push(sl, l, TOK_TEXT);
 				n -= l;
 			}
+		} else if (e->incr) {
+			// Wave of one slice (always at -T1): the index follows
+			// the parse piece by piece, so that a contig finds the
+			// weak (finely indexed) bytes of every earlier contig
+			// of the wave, not only their coarse grid. The piece
+			// itself goes onto its pre-parse grid first (matches
+			// within the contig).
+			const size_t ti = sl->ntoks;
+			index_piece(e, pc->off, pc->len,
+					e->fine_pre ? e->s_log : e->wave_c_log);
+			parse_dna(e, sl, pc->off, pc->off + pc->len, rec);
+			if (!e->fine_pre)
+				index_piece_fine(e, sl, pc, ti);
+			if (pc->len >= 2 * CS_K && pc->off > 0
+					&& e->buf[pc->off - 1] == '\n')
+				cs_insert(e, pc->off);
 		} else {
 			parse_dna(e, sl, pc->off, pc->off + pc->len, rec);
 		}
@@ -3339,6 +3390,9 @@ run_wave(genc *e)
 	// through the coarse grid, so waves of several slices keep the
 	// denser one (at most every 16th position).
 	e->wave_c_log = nsl > 1 && e->c_log > 4 && e->s_log <= 4 ? 4 : e->c_log;
+	e->incr = nsl == 1 && e->incr_ok;
+	e->wave_sw_probes = nsl > 1 ? e->sw_probes_coarse_mt
+			: e->sw_probes_coarse;
 	if (par_index) {
 		// Hash in parallel per slice, insert in parallel per bucket
 		// range.
@@ -3350,7 +3404,7 @@ run_wave(genc *e)
 		pool_run(e->pool, &index_apply_job, e, e->pool->nthreads);
 		pool_run(e->pool, &index_chain_job, e, nsl);
 	}
-	for (size_t j = 0; j < nsl; ++j) {
+	for (size_t j = 0; j < nsl && !e->incr; ++j) {
 		const slice_t *sl = &e->slices[j];
 		for (size_t i = 0; i < sl->npieces; ++i) {
 			const piece_t *pc = &sl->pieces[i];
@@ -3386,7 +3440,7 @@ run_wave(genc *e)
 		e->st.text_bytes += sl->text_bytes;
 		e->st.text_out += sl->text_price >> (PRICE_SHIFT + 3);
 		e->st.demoted += sl->demoted;
-		if (!par_index && !fine_pre)
+		if (!par_index && !fine_pre && !e->incr)
 			index_slice_fine(e, sl, false);
 		weak += sl->weak_bytes;
 		dna += sl->dna_bytes;
@@ -3748,14 +3802,17 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	const bool small = opts->mode == GXZ_MODE_SMALL;
 	e->k = tune(opts, 0, 16);
 	e->s_log = tune(opts, 1, fast ? 3 : 2);
-	// Coarse grid: every 16th position (default), every 32nd for --fast
-	// (index stage -40%, sizes +0.1...+0.8%), none for --small.
-	e->c_log = tune(opts, 18, small ? 2 : fast ? 5 : 4);
+	// Coarse grid: every 16th position (default), every 64th for --fast
+	// in waves of one slice (every 16th in waves of several slices, see
+	// run_wave), none for --small.
+	e->c_log = tune(opts, 18, small ? 2 : fast ? 6 : 4);
 	if (e->c_log < e->s_log)
 		e->c_log = e->s_log;
 	e->wave_c_log = e->c_log;
 	e->fine_max = tune(opts, 19, 64);
-	e->hbits = tune(opts, 2, 24);
+	// 2^25 buckets (128 MiB): on divergent data the index holds up to
+	// 2^24 live entries, and shorter chains outweigh the larger table.
+	e->hbits = tune(opts, 2, 25);
 	e->max_cands = tune(opts, 3, fast ? 2 : 8);
 	// DNA has no byte alignment (pb=0); lc=4 lets the literal coder see
 	// whether the previous base was T (A, C, G share the high nibble).
@@ -3775,10 +3832,15 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 		e->accel_after = SIZE_MAX / 16;
 	e->sw_backoff = tune(opts, 21, fast ? 4 : small ? 0 : 2);
 	e->sw_probes = tune(opts, 22, 1U << e->s_log);
+	// After a long copy a re-probe check covers one coarse step (at most
+	// 32 positions in waves of several slices, whose step is 16).
 	e->sw_probes_coarse = tune(opts, 23, 1U << e->c_log);
+	e->sw_probes_coarse_mt = e->sw_probes_coarse < 32
+			? e->sw_probes_coarse : 32;
 	e->par_min = (size_t)tune(opts, 24, 96) << 10;
 	e->par_index = tune(opts, 25, 1) != 0;
 	e->fine_pre_pct = tune(opts, 29, 50);
+	e->incr_ok = tune(opts, 30, 1) != 0;
 	if (e->sw_probes < 1 || e->sw_probes > SW_PROBES_MAX
 			|| e->sw_probes_coarse < 1
 			|| e->sw_probes_coarse > SW_PROBES_MAX)
