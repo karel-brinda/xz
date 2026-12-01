@@ -810,8 +810,9 @@ typedef struct {
 	size_t wave_nsl;     // parse jobs that follow them
 	size_t bg_off, bg_len; // bytes of the wave for the background CRC
 	bool bg_encode;      // the background job range codes the waiting wave
-	void (*side_job)(void *ctx); // extra job of every wave (read-ahead)
+	void (*side_job)(void *ctx); // extra job(s) of every wave (read-ahead)
 	void *side_ctx;
+	size_t side_jobs;
 	size_t wave_members; // tar members begun since the last wave
 	uint64_t parsed;     // stream position parsed so far (>= done)
 
@@ -3478,9 +3479,12 @@ wave_job(void *arg, size_t job, unsigned tid)
 	(void)tid;
 	genc *e = arg;
 	if (job >= e->enc_jobs + e->wave_nsl) {
-		const double ts = now_sec();
+		// (timed for the first of the read-ahead jobs only)
+		const bool first = job == e->enc_jobs + e->wave_nsl;
+		const double ts = first ? now_sec() : 0.0;
 		e->side_job(e->side_ctx);
-		e->st.t_side += now_sec() - ts;
+		if (first)
+			e->st.t_side += now_sec() - ts;
 	} else if (job >= e->enc_jobs) {
 		parse_slice(e, &e->slices[job - e->enc_jobs]);
 	} else if (e->lag_par) {
@@ -3688,7 +3692,7 @@ run_wave(genc *e)
 			chunk_end(e, z, e->lag_w0);
 		e->wave_nsl = nsl;
 		pool_run(e->pool, &wave_job, e, e->enc_jobs + nsl
-				+ (e->side_job != NULL ? 1 : 0));
+				+ (e->side_job != NULL ? e->side_jobs : 0));
 	} else {
 		pool_run(e->pool, &parse_job, e, nsl);
 	}
@@ -4067,6 +4071,7 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->verbose = opts->verbose;
 	e->side_job = opts->side_job;
 	e->side_ctx = opts->side_ctx;
+	e->side_jobs = opts->side_jobs > 0 ? (size_t)opts->side_jobs : 1;
 
 	// Presets: --small = uniform fine sampling and exhaustive probing;
 	// default = adaptive index density; --fast = sparser sampling, fewer

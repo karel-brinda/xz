@@ -92,6 +92,7 @@ typedef struct {
 	// into the archive, never at the same time as the caller's own code.
 	void (*side_job)(void *ctx);
 	void *side_ctx;
+	int side_jobs; // how many such jobs a wave may run at once (>= 1)
 	// Tuning overrides (0 / negative = preset default); see gxz_enc.c.
 	int tune[32];
 } gxz_opts;

@@ -8,6 +8,7 @@
 #include "gxz.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -231,24 +232,27 @@ typedef struct {
 	size_t loaded; // genomes 0 .. loaded - 1 are ready or failed
 	size_t taken;  // genomes 0 .. taken - 1 have been consumed
 	size_t advised; // genomes 0 .. advised - 1 were named to the kernel
+	// Read-ahead jobs of one wave claim genomes under the mutex and load
+	// them in parallel; all of them have finished when the wave returns.
+	pthread_mutex_t mu;
+	size_t wave_bytes; // bytes read ahead since the main loop last ran
 	gxz_buf buf[LOADER_SLOTS];
 	int status[LOADER_SLOTS];
 } loader_t;
 
 
-/// Load the next genome into its slot. The caller checked that a slot
-/// is free.
-static size_t
+/// Load the next genome into its slot (main loop; no read-ahead job is
+/// running). The caller checked that a slot is free.
+static void
 loader_step(loader_t *L)
 {
 	const size_t k = L->loaded;
 	// The kernel reads the files of the following waves meanwhile.
 	while (L->advised < L->n && L->advised < k + 1 + 2 * LOADER_SLOTS)
 		gxz_advise_file(L->paths[L->advised++]);
-	gxz_buf *b = &L->buf[k % LOADER_SLOTS];
-	L->status[k % LOADER_SLOTS] = gxz_load_genome(L->paths[k], b);
+	L->status[k % LOADER_SLOTS] = gxz_load_genome(L->paths[k],
+			&L->buf[k % LOADER_SLOTS]);
 	L->loaded = k + 1;
-	return L->status[k % LOADER_SLOTS] == 0 ? b->len : 0;
 }
 
 
@@ -260,10 +264,27 @@ static void
 loader_side(void *vp)
 {
 	loader_t *L = vp;
-	size_t bytes = 0;
+	pthread_mutex_lock(&L->mu);
+	// Several of these jobs run at once: each claims the next genome,
+	// loads it without the lock, and accounts for it afterwards.
 	while (L->loaded < L->n && L->loaded - L->taken < LOADER_SLOTS
-			&& bytes < LOADER_AHEAD)
-		bytes += loader_step(L);
+			&& L->wave_bytes < LOADER_AHEAD) {
+		const size_t k = L->loaded++;
+		while (L->advised < L->n
+				&& L->advised < k + 1 + 2 * LOADER_SLOTS)
+			gxz_advise_file(L->paths[L->advised++]);
+		gxz_buf *b = &L->buf[k % LOADER_SLOTS];
+		// Count the claim at once (by the size of the previous
+		// occupant of the slot or 1 MiB), so that the jobs together
+		// stop near the budget.
+		const size_t guess = b->len > 0 ? b->len : (size_t)1 << 20;
+		L->wave_bytes += guess;
+		pthread_mutex_unlock(&L->mu);
+		const int st = gxz_load_genome(L->paths[k], b);
+		pthread_mutex_lock(&L->mu);
+		L->status[k % LOADER_SLOTS] = st;
+	}
+	pthread_mutex_unlock(&L->mu);
 }
 
 
@@ -477,8 +498,13 @@ main(int argc, char **argv)
 			gxz_die("out of memory");
 		L->paths = inputs.v;
 		L->n = inputs.n;
+		pthread_mutex_init(&L->mu, NULL);
 		opts.side_job = &loader_side;
 		opts.side_ctx = L;
+		// Two read-ahead jobs per wave from four threads on (one job
+		// reads and normalizes about 2.7 GB/s, less than four threads
+		// parse on clonal collections).
+		opts.side_jobs = opts.threads >= 4 ? 2 : 1;
 	}
 	gxz_archive *ar = NULL;
 	FILE *out = NULL;
@@ -551,6 +577,7 @@ main(int argc, char **argv)
 			// Slots below k are free; genome k is loaded here if
 			// the pool has not read that far ahead.
 			L->taken = k;
+			L->wave_bytes = 0;
 			while (L->loaded <= k)
 				loader_step(L);
 			if (L->status[k % LOADER_SLOTS] != 0) {
@@ -579,6 +606,7 @@ main(int argc, char **argv)
 	if (L != NULL) {
 		for (int i = 0; i < LOADER_SLOTS; ++i)
 			free(L->buf[i].buf);
+		pthread_mutex_destroy(&L->mu);
 		free(L);
 	}
 
