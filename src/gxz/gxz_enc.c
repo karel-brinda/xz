@@ -816,6 +816,9 @@ typedef struct {
 	size_t wave_members; // tar members begun since the last wave
 	uint64_t parsed;     // stream position parsed so far (>= done)
 	uint64_t aged;       // stream position of the last index_age()
+	uint64_t last_in;    // input bytes of the wave range coded last
+	uint64_t last_out;   // its compressed bytes
+	uint64_t lag_total;  // input bytes of the waiting wave
 
 	// Main LZMA encoder
 	lzenc z0;
@@ -3542,6 +3545,9 @@ lag_finish(genc *e, uint64_t out_before)
 		z->need_state_reset = false;
 	}
 	e->done = e->lag_end;
+	e->last_in = e->lag_total;
+	e->last_out = z->csize - out_before + (z->chunk_open
+			? (size_t)(z->rc.out - z->cbuf) : 0);
 	// Parallel range coding costs one state reset per slice: use it
 	// for the next wave only if slices are large in compressed terms
 	// (deterministic for a given thread count).
@@ -3787,6 +3793,7 @@ run_wave(genc *e)
 		e->slices = e->lag_slices;
 		e->lag_slices = sw;
 		e->lag_nsl = nsl;
+		e->lag_total = total;
 		e->lag_w0 = w0;
 		e->lag_end = e->fill;
 		e->lag_par = e->par_encode && nsl > 1;
@@ -3800,6 +3807,9 @@ run_wave(genc *e)
 	// Stage 3: encode
 	for (size_t j = 0; j < nsl; ++j)
 		encode_slice(e, z, &e->slices[j]);
+	e->last_in = total;
+	e->last_out = z->csize - out_before + (z->chunk_open
+			? (size_t)(z->rc.out - z->cbuf) : 0);
 	e->done = e->fill;
 	e->parsed = e->fill;
 	// Price model of the next wave.
@@ -3923,8 +3933,20 @@ genc_emitted(gxz_archive *a, uint64_t limit)
 		// encode it now if the batch limit may have been reached.
 		const uint64_t out = e->emitted + z->olen;
 		const uint64_t in = e->done;
-		const uint64_t est = in > 0 && out < in
+		uint64_t est = in > 0 && out < in
 				? pending / (in / (out + 1) + 1) : pending / 4;
+		// The wave coded last says more about the buffered input
+		// than the archive as a whole (a run of novel genomes
+		// compresses many times worse than the average): take
+		// twice its ratio when that gives more.
+		if (e->last_in > 0) {
+			const uint64_t recent = 2 * pending * e->last_out
+					/ e->last_in;
+			if (recent > est)
+				est = recent;
+		}
+		if (est > pending)
+			est = pending;
 		if (out + est + (64U << 10) >= limit) {
 			if (run_wave(e) != 0 || lag_drain(e) != 0)
 				gxz_die("write error");
