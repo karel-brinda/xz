@@ -815,6 +815,7 @@ typedef struct {
 	size_t side_jobs;
 	size_t wave_members; // tar members begun since the last wave
 	uint64_t parsed;     // stream position parsed so far (>= done)
+	uint64_t aged;       // stream position of the last index_age()
 
 	// Main LZMA encoder
 	lzenc z0;
@@ -3569,6 +3570,32 @@ lag_drain(genc *e)
 }
 
 
+/// Age the bucket table. Entries are positions modulo 2^32 and are
+/// classified by their distance from the current position: within the
+/// dictionary, older than it (< 2^31), or ahead in the wave (>= 2^31). A
+/// bucket that is not hit again keeps its entry, and once that entry is
+/// more than 2^31 bytes old it would be taken for one ahead of the
+/// parser (and later, past 2^32, for a valid candidate): probes and
+/// sorted insertions would then walk chain slots that belong to other
+/// k-mers. Every 2^30 bytes of input, entries older than the dictionary
+/// are therefore reset to a position just older than the dictionary.
+static void
+index_age(genc *e)
+{
+	const uint32_t tmask = (UINT32_C(1) << e->s_log) - 1;
+	const uint32_t cur = (uint32_t)e->parsed;
+	const uint32_t old = (cur - GXZ_DICT_SIZE - (UINT32_C(1) << 20)) & ~tmask;
+	uint32_t *const head = e->head;
+	const size_t n = (size_t)1 << e->hbits;
+	for (size_t i = 0; i < n; ++i) {
+		const uint32_t c = head[i] & ~tmask;
+		if (cur - c - 1 >= GXZ_DICT_SIZE)
+			head[i] = old;
+	}
+	e->aged = e->parsed;
+}
+
+
 static int
 run_wave(genc *e)
 {
@@ -3577,6 +3604,8 @@ run_wave(genc *e)
 	const size_t total = (size_t)(e->fill - e->parsed);
 	if (total == 0)
 		return 0;
+	if (e->parsed - e->aged >= (UINT64_C(1) << 30))
+		index_age(e);
 
 	double t0 = now_sec();
 	uint64_t out_before = z->csize;
