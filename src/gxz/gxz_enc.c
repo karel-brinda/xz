@@ -238,6 +238,12 @@ typedef struct {
 	size_t running;
 	uint64_t epoch;
 	bool stop;
+	// One background job at a time: a worker runs it alongside any
+	// number of pool_run() calls (and takes no jobs of those meanwhile).
+	pool_fn bg_fn;
+	void *bg_arg;
+	bool bg_pending;
+	bool bg_running;
 } pool_t;
 
 typedef struct {
@@ -271,10 +277,20 @@ pool_main(void *vp)
 	uint64_t seen = 0;
 	pthread_mutex_lock(&pl->mu);
 	for (;;) {
-		while (!pl->stop && pl->epoch == seen)
+		while (!pl->stop && pl->epoch == seen && !pl->bg_pending)
 			pthread_cond_wait(&pl->cv_work, &pl->mu);
 		if (pl->stop)
 			break;
+		if (pl->bg_pending) {
+			pl->bg_pending = false;
+			pl->bg_running = true;
+			pthread_mutex_unlock(&pl->mu);
+			pl->bg_fn(pl->bg_arg, 0, tid);
+			pthread_mutex_lock(&pl->mu);
+			pl->bg_running = false;
+			pthread_cond_broadcast(&pl->cv_done);
+			continue;
+		}
 		seen = pl->epoch;
 		pool_drain(pl, tid);
 		if (pl->running == 0)
@@ -329,6 +345,31 @@ pool_run(pool_t *pl, pool_fn fn, void *arg, size_t njobs)
 	while (pl->running != 0)
 		pthread_cond_wait(&pl->cv_done, &pl->mu);
 	pl->njobs = 0;
+	pthread_mutex_unlock(&pl->mu);
+}
+
+
+/// Start fn(arg, 0, tid) on one worker thread and return at once; the
+/// pool keeps serving pool_run() with its other threads. One background
+/// job at a time; pool_bg_wait() returns when it has finished.
+static void
+pool_bg_start(pool_t *pl, pool_fn fn, void *arg)
+{
+	pthread_mutex_lock(&pl->mu);
+	pl->bg_fn = fn;
+	pl->bg_arg = arg;
+	pl->bg_pending = true;
+	pthread_cond_broadcast(&pl->cv_work);
+	pthread_mutex_unlock(&pl->mu);
+}
+
+
+static void
+pool_bg_wait(pool_t *pl)
+{
+	pthread_mutex_lock(&pl->mu);
+	while (pl->bg_pending || pl->bg_running)
+		pthread_cond_wait(&pl->cv_done, &pl->mu);
 	pthread_mutex_unlock(&pl->mu);
 }
 
@@ -765,6 +806,8 @@ typedef struct {
 	bool lag_par;        // it is range coded per slice (state resets)
 	size_t enc_jobs;     // range coding jobs at the head of a job list
 	size_t wave_nsl;     // parse jobs that follow them
+	size_t bg_off, bg_len; // bytes of the wave for the background CRC
+	bool bg_encode;      // the background job range codes the waiting wave
 	void (*side_job)(void *ctx); // extra job of every wave (read-ahead)
 	void *side_ctx;
 	size_t wave_members; // tar members begun since the last wave
@@ -3445,6 +3488,23 @@ wave_job(void *arg, size_t job, unsigned tid)
 }
 
 
+/// Background job of a -T<N> wave, on one pool thread while the others
+/// index and parse the wave: the CRC64 of the wave's bytes and, when the
+/// waiting wave goes through the main encoder, its range coding. Neither
+/// shares data with the index or the parser.
+static void
+wave_bg_job(void *arg, size_t job, unsigned tid)
+{
+	(void)job;
+	(void)tid;
+	genc *e = arg;
+	e->crc = gxz_crc64(e->buf + e->bg_off, e->bg_len, e->crc);
+	if (e->bg_encode)
+		for (size_t j = 0; j < e->lag_nsl; ++j)
+			encode_slice(e, &e->z0, &e->lag_slices[j]);
+}
+
+
 /// The waiting wave has been range coded: collect per-slice output,
 /// advance the encoded position, decide how the next wave is coded.
 static int
@@ -3511,7 +3571,21 @@ run_wave(genc *e)
 		return 0;
 
 	double t0 = now_sec();
-	e->crc = gxz_crc64(e->buf + w0, total, e->crc);
+	uint64_t out_before = z->csize;
+	if (e->pool != NULL) {
+		// The parser prices with the model as it stands now (the
+		// end of the wave before the waiting one); then the checksum
+		// of this wave and the range coding of the waiting wave go
+		// to one pool thread for the duration of the wave.
+		memcpy(&e->snap, &z->m, sizeof(e->snap));
+		price_tables(e);
+		e->bg_off = w0;
+		e->bg_len = total;
+		e->bg_encode = e->lag_nsl != 0 && !e->lag_par;
+		pool_bg_start(e->pool, &wave_bg_job, e);
+	} else {
+		e->crc = gxz_crc64(e->buf + w0, total, e->crc);
+	}
 	e->usize += total;
 	double t1 = now_sec();
 	e->st.t_crc += t1 - t0;
@@ -3602,17 +3676,15 @@ run_wave(genc *e)
 	// model as it stands now (the end of the wave before that one).
 	int lag_ret = 0;
 	if (e->pool != NULL) {
-		memcpy(&e->snap, &z->m, sizeof(e->snap));
-		price_tables(e);
-		const uint64_t out_before = z->csize;
-		e->enc_jobs = e->lag_nsl == 0 ? 0 : e->lag_par ? e->lag_nsl : 1;
-		if (e->lag_nsl != 0 && e->lag_par)
+		// A waiting wave that is coded per slice (state resets) has
+		// its coding jobs here; one that goes through the main
+		// encoder is being coded by the background job.
+		e->enc_jobs = e->lag_nsl != 0 && e->lag_par ? e->lag_nsl : 0;
+		if (e->enc_jobs != 0)
 			chunk_end(e, z, e->lag_w0);
 		e->wave_nsl = nsl;
 		pool_run(e->pool, &wave_job, e, e->enc_jobs + nsl
 				+ (e->side_job != NULL ? 1 : 0));
-		if (e->lag_nsl != 0)
-			lag_ret = lag_finish(e, out_before);
 	} else {
 		pool_run(e->pool, &parse_job, e, nsl);
 	}
@@ -3668,7 +3740,12 @@ run_wave(genc *e)
 	e->st.t_parse += t2b - t2;
 
 	if (e->pool != NULL) {
-		// Stage 3 of this wave runs with stage 2 of the next one.
+		// The background job (checksum; range coding of the waiting
+		// wave) ends before the slice sets are swapped. Stage 3 of
+		// this wave then runs with the next wave.
+		pool_bg_wait(e->pool);
+		if (e->lag_nsl != 0)
+			lag_ret = lag_finish(e, out_before);
 		slice_t *const sw = e->slices;
 		e->slices = e->lag_slices;
 		e->lag_slices = sw;
