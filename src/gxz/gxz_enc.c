@@ -664,6 +664,8 @@ typedef struct {
 	double t_encode;
 	double t_crc;
 	double t_feed;
+	double t_side; // read-ahead job of the pool (-T<N>)
+	double t_wave; // inside run_wave
 } stats_t;
 
 /// One LZMA2 encoder: probability model, range coder, open chunk and
@@ -3476,7 +3478,9 @@ wave_job(void *arg, size_t job, unsigned tid)
 	(void)tid;
 	genc *e = arg;
 	if (job >= e->enc_jobs + e->wave_nsl) {
+		const double ts = now_sec();
 		e->side_job(e->side_ctx);
+		e->st.t_side += now_sec() - ts;
 	} else if (job >= e->enc_jobs) {
 		parse_slice(e, &e->slices[job - e->enc_jobs]);
 	} else if (e->lag_par) {
@@ -3783,7 +3787,10 @@ feed(genc *e, uint8_t type, const uint8_t *data, size_t n)
 		const size_t wave = e->slice_size * e->cur_nslices;
 		size_t pending = (size_t)(e->fill - e->parsed);
 		if (pending >= wave) {
-			if (run_wave(e) != 0)
+			const double tw = now_sec();
+			const int wr = run_wave(e);
+			e->st.t_wave += now_sec() - tw;
+			if (wr != 0)
 				return -1;
 			pending = 0;
 		}
@@ -3977,6 +3984,9 @@ genc_finish(gxz_archive *a)
 			s->t_feed, s->t_crc, s->t_index, s->t_parse, s->t_fine,
 			s->t_arena,
 			s->t_encode, s->t_collect);
+		fprintf(stderr, "bxz: time waves=%.2f read-ahead job=%.2f "
+				"feed outside waves=%.2f s\n", s->t_wave,
+				s->t_side, s->t_feed - s->t_wave);
 	}
 
 	if (e->verbose > 1) {
