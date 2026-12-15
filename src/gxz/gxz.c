@@ -75,7 +75,8 @@ usage(FILE *f)
 "      --fast          maximum throughput\n"
 "      --small         smallest archive\n"
 "\n"
-"  -T, --threads=N     compute threads (only 1 in this version)\n"
+"  -T, --threads=N     compute threads of the superstring encoder (default 1;\n"
+"                      0 = half of the cores; N > 1 with --fast only)\n"
 "  -d, --dir=DIR       directory prefix of archive members (--prefix)\n"
 "      --stock         superstring with the unmodified liblzma -9 encoder\n"
 "      --raw           <file> <output.xz> instead: one file of raw bytes\n"
@@ -494,8 +495,12 @@ main(int argc, char **argv)
 		opts.threads = 64;
 
 	if (opts.data == GXZ_DATA_MS) {
-		if (opts.threads != 1)
-			gxz_die("bms: only -T1 is available in this version");
+		// The optimal parse of the default and --small presets is
+		// serial; only --fast has a parser for waves of several slices.
+		if (opts.threads != 1 && opts.mode != GXZ_MODE_FAST
+				&& opts.engine == GXZ_ENGINE_GENOME)
+			gxz_die("bms: -T<N> with N > 1 is available with --fast "
+					"only in this version");
 	}
 	if (opts.raw || opts.data == GXZ_DATA_MS) {
 		// --raw: <input file> <output.xz>;

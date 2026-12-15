@@ -152,6 +152,10 @@ for preset in "" --small; do
 	ok "uppercase bases, independent 0/1 mask, preset '$preset'" "$t/case"
 done
 preset=--fast
+# Threads (--fast only).
+for n in 0 1 17 65536 2097153 9000000; do ok "dna+bits n=$n, --fast -T4" "$t/s$n" -T4; done
+ok "four components, --fast -T3" "$t/full" -T3
+ok "lower case and IUPAC, --fast -T8" "$t/iupac" -T8
 
 # Rejections.
 S=$t/s1000.superstr; M=$t/s1000.mask
@@ -172,7 +176,8 @@ bad "one abundance too many" bms --fast -j "$t/full.joins" -a "$t/many.abundance
 bad "abundances of the joined set without the joins" bms --fast -a "$t/full.abundances" "$t/full.superstr" "$t/full.mask" "$t/out.bms"
 bad "abundances with a mask that is not 0/1" bms --fast -a "$t/full.abundances" "$t/bin.superstr" "$t/bin.mask" "$t/out.bms"
 bad "--fast --small" bms --fast --small "$S" "$M" "$t/out.bms"
-bad "-T2" bms --fast -T2 "$S" "$M" "$t/out.bms"
+bad "-T2 without --fast" bms -T2 "$S" "$M" "$t/out.bms"
+bad "-T2 with --small" bms --small -T2 "$S" "$M" "$t/out.bms"
 bad "stdout" bms --fast "$S" "$M" -
 bad "output is an input" bms --fast "$S" "$M" "$M"
 bad "--batch-size" bms --fast --batch-size 10 "$S" "$M" "$t/out.bms"
