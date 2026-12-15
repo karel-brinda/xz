@@ -3,7 +3,8 @@
 # stock tools only (AGENTS.md, Sections 5.2 and 6.3):
 #   - member names and order (tar -tf);
 #   - every .xz member: xz -t, one Stream and one Block, one dictionary
-#     reset (lzstat, when given), decoded bytes equal to the component;
+#     reset (lzstat, when given), decoded bytes equal to the uppercase
+#     superstring, including unchanged line endings and nonletters;
 #   - every .bz2 member: bzip2 -t, decoded bytes equal to the component,
 #     and the member itself byte-identical to `bzip2 -9 -c <component>`.
 # Usage (from the xz-bact root):
@@ -51,7 +52,17 @@ for m in $got; do
 			"$lzstat" "$tmp/m" | head -n 1 | grep -q ' 1 dict resets' \
 				|| fail "$m: dictionary resets"
 		fi
-		"$xz" -dc "$tmp/m" | cmp -s - "$comp" || fail "$m: decoded bytes differ from $comp"
+		# Compare in bounded chunks, independently of gxz's case conversion.
+		python3 -I - "$xz" "$tmp/m" "$comp" <<'PY' || fail "$m: cannot decode or uppercase comparison failed"
+import subprocess, sys
+with open(sys.argv[3], "rb") as src, subprocess.Popen(
+        [sys.argv[1], "-dc", sys.argv[2]], stdout=subprocess.PIPE) as dec:
+    for data in iter(lambda: src.read(1048576), b""):
+        if dec.stdout.read(len(data)) != data.upper():
+            sys.exit(1)
+    if dec.stdout.read(1) or dec.wait():
+        sys.exit(1)
+PY
 		;;
 	*.bz2)
 		bzip2 -t "$tmp/m" || fail "bzip2 -t $m"

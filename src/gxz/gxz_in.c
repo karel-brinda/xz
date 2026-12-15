@@ -38,9 +38,9 @@ upper(uint8_t c)
 }
 
 
-/// Uppercase copy within one buffer, dst <= src.
-static void
-copy_upper(uint8_t *dst, const uint8_t *src, size_t n)
+/// Shared by FASTA sequence lines and the separate BMS superstring.
+void
+gxz_copy_upper(uint8_t *dst, const uint8_t *src, size_t n)
 {
 	if (dst == src) {
 		// In place. Sequence lines are normally uppercase already:
@@ -110,7 +110,7 @@ gxz_normalize(uint8_t *dst, const uint8_t *src, size_t n)
 			*o++ = '\n';
 			st = 1;
 		} else {
-			copy_upper(o, p, len);
+			gxz_copy_upper(o, p, len);
 			o += len;
 			st = 2;
 		}

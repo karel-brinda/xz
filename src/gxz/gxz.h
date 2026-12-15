@@ -43,6 +43,9 @@ typedef struct {
 	size_t cap;
 } gxz_buf;
 
+/// Uppercase only ASCII a-z in a sequence. dst may equal src or precede it.
+void gxz_copy_upper(uint8_t *dst, const uint8_t *src, size_t n);
+
 /// Normalize FASTA into ">header\nSEQUENCE\n" records: unwrap sequence
 /// lines, strip CR, skip blank lines, uppercase ASCII sequence letters,
 /// keep header lines verbatim. dst may equal src (in-place) provided the
@@ -169,7 +172,8 @@ gxz_archive *gxz_archive_open(FILE *out, const gxz_opts *opts);
 
 /// Pack BMS components into the BMS archive out_path (ustar of one .xz
 /// and up to three .bz2 streams). paths: superstring, mask, joins,
-/// abundances; the last two may be NULL.
+/// abundances; the last two may be NULL. Only the superstring is
+/// uppercased. The separate mask and other components stay byte-exact.
 int gxz_ms_main(const gxz_opts *opts, const char *const paths[4],
 		const char *out_path);
 

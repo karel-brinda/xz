@@ -1,6 +1,6 @@
 #!/bin/sh
-# Edge cases of `gxz bms` on small synthetic component sets: byte-exact
-# round trips through stock tar, xz and bzip2 (ms_verify.sh), and the
+# Edge cases of gxz bms: uppercase superstring and byte-exact remaining
+# components through stock tar, xz and bzip2 (ms_verify.sh), and the
 # documented rejections. Synthetic data are correctness controls only.
 # Usage (from the xz-bact root): ms_edge.sh [<gxz>]
 # Prints one line per case and "N/N passed"; exits 1 if any case failed.
@@ -118,7 +118,7 @@ ok "abundances without joins" "$t/runs"
 # Empty set with empty optional components.
 : > "$t/e.superstr"; : > "$t/e.mask"; : > "$t/e.joins"; : > "$t/e.abundances"
 ok "four empty components" "$t/e"
-# Content is not interpreted: any bytes round-trip.
+# Only ASCII lowercase bytes in the superstring change.
 for k in bin homo nolf lines; do
 	gen "$t/$k.superstr" "$k" 500000; gen "$t/$k.mask" "$k" 500000
 	ok "content kind $k" "$t/$k"
@@ -129,6 +129,19 @@ ok "binary superstring, constant mask" "$t/mix"
 python3 -I -c 'import random,sys; r=random.Random(7); open(sys.argv[1],"w").write("".join(r.choice("ACGTacgtNRYKMn") for _ in range(400000))+"\n")' "$t/iupac.superstr"
 gen "$t/iupac.mask" bits 400000
 ok "lower case and IUPAC" "$t/iupac"
+printf 'aCgT\n' > "$t/case.superstr"
+printf '1100\n' > "$t/case.mask"
+ok "uppercase bases, independent 0/1 mask" "$t/case"
+ok "uppercase bases, independent 0/1 mask, --stock" "$t/case" --stock
+# Lowercase letters on both sides of the 4 MiB read boundary, no final LF.
+python3 -I - "$t/boundary" <<'EOF'
+import sys
+p = sys.argv[1]
+n = (1 << 22) - 1
+open(p + ".superstr", "wb").write(b"A" * n + b"ryNacgt")
+open(p + ".mask", "wb").write(b"0" * n + b"1010010")
+EOF
+ok "case across two input buffers, no final LF" "$t/boundary"
 
 # The other presets (default: no flag).
 for preset in "" --small; do
@@ -136,6 +149,7 @@ for preset in "" --small; do
 	ok "four components, preset '$preset'" "$t/full"
 	for k in bin homo nolf; do ok "content kind $k, preset '$preset'" "$t/$k"; done
 	ok "lower case and IUPAC, preset '$preset'" "$t/iupac"
+	ok "uppercase bases, independent 0/1 mask, preset '$preset'" "$t/case"
 done
 preset=--fast
 

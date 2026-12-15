@@ -6,7 +6,7 @@
 // The components are the plain-text files written by `kmercamel bms`
 // (KmerCamel, MIT; src/bms.h) or by `kmercamel ms2mssep`:
 //
-//   superstring  one line over ACGT                 -> .xz  (gxz)
+//   superstring  one DNA line, stored uppercase     -> .xz  (gxz)
 //   mask         one line over 01                   -> .bz2 (libbz2)
 //   joins        optional: one line over 01         -> .bz2 (libbz2)
 //   abundances   optional: one number per line      -> .bz2 (libbz2)
@@ -17,9 +17,11 @@
 // packed, in this order, into one ustar archive whose members are named
 // after the input files (x.superstr.xz, x.mask.bz2, ...). Every member is
 // a complete standard stream: `tar -xf`, then stock `xz -d` and
-// `bzip2 -d` give back the component files byte by byte.
+// `bzip2 -d` recover the uppercase sequence and the other files exactly.
 //
-// The bytes of a component are coded exactly, whatever they are. Two
+// Split case-encoded input before calling gxz. The 0/1 mask records
+// membership. Only the superstring is uppercased, preserving all positions
+// and symbols. The other components are coded byte for byte. Two
 // consistency checks are made before any output is written: superstring,
 // mask and joins have the same length, and, when abundances are given,
 // there are as many of them as the mask and the joins encode unitigs
@@ -51,7 +53,8 @@ ms_now(void)
 
 /// Stream a file into an archive instance as a raw .xz Stream.
 static uint64_t
-ms_xz_stream(FILE *in, const char *in_path, FILE *out, const gxz_opts *opts)
+ms_xz_stream(FILE *in, const char *in_path, FILE *out, const gxz_opts *opts,
+		bool superstring)
 {
 	gxz_opts o = *opts;
 	o.raw = true;
@@ -72,6 +75,8 @@ ms_xz_stream(FILE *in, const char *in_path, FILE *out, const gxz_opts *opts)
 		if (r == 0)
 			break;
 		total += r;
+		if (superstring)
+			gxz_copy_upper(buf, buf, r);
 		if (ar->add_raw(ar, buf, r) != 0)
 			gxz_die("write error");
 	}
@@ -141,7 +146,7 @@ gxz_raw_main(const gxz_opts *opts, const char *in_path, const char *out_path)
 		gxz_die("%s: %s", in_path, strerror(errno));
 	gxz_input_register(in_path);
 	FILE *out = gxz_out_open(out_path);
-	ms_xz_stream(in, in_path, out, opts);
+	ms_xz_stream(in, in_path, out, opts, false);
 	if (in != stdin)
 		fclose(in);
 	gxz_out_close(out);
@@ -366,7 +371,8 @@ gxz_ms_main(const gxz_opts *opts, const char *const paths[4],
 		const double t0 = ms_now();
 		const uint64_t n = ms_components[c].bz2
 				? ms_bz2_stream(in[c], paths[c], out)
-				: ms_xz_stream(in[c], paths[c], out, opts);
+				: ms_xz_stream(in[c], paths[c], out, opts,
+						c == MS_SUPERSTR);
 		const double t1 = ms_now();
 		if (n != size[c])
 			gxz_die("%s: changed while being read", paths[c]);
