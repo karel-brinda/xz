@@ -16,7 +16,7 @@ dustbin) list=dustbin_01; sha=0f7509dafd8f196ca99b32d3da667677baa004aa122a014f94
 *) echo "unknown dataset $ds" >&2; exit 2;;
 esac
 XZ=./xz-baseline/build/xz
-tmp=$(mktemp)
+tmp=$(mktemp "${TMPDIR:-/tmp}/gxz_verify.XXXXXX")
 $XZ -dc "$ar" | tar -tf - > "$tmp"
 if sed 's|^benchmarking-files/||' benchmarking-files/$list.list | cmp -s - "$tmp"; then m=OK; else m=FAIL; fi
 got=$($XZ -dc "$ar" | tar -xOf - | shasum -a 256 | cut -d' ' -f1)

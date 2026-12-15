@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 //
-// bxz ("bacterial xz"; called gxz until 2026-11-29) - bacterial genome
+// gxz (called bxz, "bacterial xz", in Stage 1 from 2026-11-29) - genome
 // archiver emitting MiniPhy-style .tar.xz
 //
 // Shared declarations: input normalization, ustar framing, engines.

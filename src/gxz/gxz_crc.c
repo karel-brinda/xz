@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: 0BSD
 //
-// bxz: CRC64 (ECMA-182, reflected; the .xz integrity check) of the tar
+// gxz: CRC64 (ECMA-182, reflected; the .xz integrity check) of the tar
 // stream.
 //
 // liblzma 5.8.4 computes CRC64 by carry-less multiplication on x86 only;
 // on arm64 it falls back to the slice-by-four tables (~0.9 GB/s on an
-// Apple M1), which made the checksum the largest single cost of bxz on
+// Apple M1), which made the checksum the largest single cost of gxz on
 // clonal collections. This file folds the stream with the ARMv8 PMULL
 // instruction instead: four 128-bit lanes are folded by 512 bits per
 // 64 input bytes, merged, and reduced by Barrett reduction. The method

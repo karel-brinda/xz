@@ -4018,11 +4018,11 @@ genc_finish(gxz_archive *a)
 	if (e->verbose) {
 		const stats_t *s = &e->st;
 		fprintf(stderr,
-			"bxz: in=%llu out=%llu lits=%llu matches=%llu reps=%llu "
+			"gxz: in=%llu out=%llu lits=%llu matches=%llu reps=%llu "
 			"match_bytes=%llu chunks=%llu demoted=%llu\n"
-			"bxz: text_in=%llu text_est=%llu lookups=%llu "
+			"gxz: text_in=%llu text_est=%llu lookups=%llu "
 			"cands=%llu\n"
-			"bxz: time feed(total)=%.2f crc=%.2f index=%.2f "
+			"gxz: time feed(total)=%.2f crc=%.2f index=%.2f "
 			"parse=%.2f fine=%.2f arena=%.2f encode=%.2f collect=%.2f s\n",
 			(unsigned long long)e->usize,
 			(unsigned long long)e->emitted,
@@ -4039,7 +4039,7 @@ genc_finish(gxz_archive *a)
 			s->t_feed, s->t_crc, s->t_index, s->t_parse, s->t_fine,
 			s->t_arena,
 			s->t_encode, s->t_collect);
-		fprintf(stderr, "bxz: time waves=%.2f read-ahead job=%.2f "
+		fprintf(stderr, "gxz: time waves=%.2f read-ahead job=%.2f "
 				"feed outside waves=%.2f s\n", s->t_wave,
 				s->t_side, s->t_feed - s->t_wave);
 	}
@@ -4048,7 +4048,7 @@ genc_finish(gxz_archive *a)
 		static const char *const lab[8] = { "1", "2-4", "5-16", "17-64",
 				"65-256", "257-1k", "1k-8k", ">8k" };
 		for (int b = 0; b < 8; ++b)
-			fprintf(stderr, "bxz: len %-7s litruns=%llu (%llu B)  "
+			fprintf(stderr, "gxz: len %-7s litruns=%llu (%llu B)  "
 				"non-rep0 matches=%llu (%llu B)\n", lab[b],
 				(unsigned long long)z->st->lit_hist[b][0],
 				(unsigned long long)z->st->lit_hist[b][1],

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 //
-// bxz ("bacterial xz"; called gxz until 2026-11-29) - bacterial genome
+// gxz (called bxz, "bacterial xz", in Stage 1 from 2026-11-29) - genome
 // archiver emitting MiniPhy-style .tar.xz
 //
 // CLI, genome list handling, batching driver.
@@ -20,7 +20,7 @@ gxz_die(const char *fmt, ...)
 {
 	va_list ap;
 	va_start(ap, fmt);
-	fputs("bxz: ", stderr);
+	fputs("gxz: ", stderr);
 	vfprintf(stderr, fmt, ap);
 	fputc('\n', stderr);
 	va_end(ap);
@@ -32,18 +32,23 @@ static void
 usage(FILE *f)
 {
 	fputs(
-"Usage: bxz [options] <genome_list.txt> <output.tar.xz>\n"
-"       bxz [options] -i <genome.fa> [-i ...] <output.tar.xz>\n"
-"       bxz [options] -o <output.tar.xz> <genome.fa> [...]\n"
+"Usage: gxz [options] <genome_list.txt> <output.tar.xz>\n"
+"       gxz [options] -i <genome.fa> [-i ...] <output.tar.xz>\n"
+"       gxz [options] -o <output.tar.xz> <genome.fa> [...]\n"
 "\n"
-"Archive bacterial genome FASTA files (raw or .gz) as a MiniPhy-style\n"
-".tar.xz (ustar members with single-line uppercase FASTA, LZMA2, CRC64)\n"
-"that decompresses with stock xz / tar.\n"
+"Archive phylogenetically ordered bacterial genome FASTA files (raw or\n"
+".gz) as a MiniPhy-style .tar.xz (ustar members with single-line\n"
+"uppercase FASTA, LZMA2, CRC64) that decompresses with stock xz / tar.\n"
+"\n"
+"Data mode:\n"
+"      --phylo         ordered genome collection -> .tar.xz (default)\n"
+"\n"
+"Effort preset (at most one; none = default effort):\n"
+"      --fast          maximum throughput\n"
+"      --small         smallest archive\n"
 "\n"
 "  -T, --threads=N     compute threads (default 1; 0 = half of the cores)\n"
 "  -d, --dir=DIR       directory prefix of archive members (--prefix)\n"
-"      --small         tightest ratio preset (64 MiB dictionary)\n"
-"      --fast          maximum throughput preset (64 MiB dictionary)\n"
 "  -0 ... -9           accepted for compatibility (-9 default)\n"
 "      --batch-size=S  soft compressed size per archive in MB\n"
 "                      (e.g. 50, 100M, 1G); writes <prefix>__NNNN.tar.xz\n"
@@ -341,9 +346,20 @@ main(int argc, char **argv)
 				opts.batch_bytes = parse_size_mb(
 						opt_arg(argc, argv, &i, inl));
 			} else if (strcmp(a, "--small") == 0) {
+				if (opts.mode == GXZ_MODE_FAST)
+					gxz_die("--fast and --small are mutually "
+							"exclusive");
 				opts.mode = GXZ_MODE_SMALL;
 			} else if (strcmp(a, "--fast") == 0) {
+				if (opts.mode == GXZ_MODE_SMALL)
+					gxz_die("--fast and --small are mutually "
+							"exclusive");
 				opts.mode = GXZ_MODE_FAST;
+			} else if (strcmp(a, "--phylo") == 0) {
+				// The only data mode so far, and the default.
+			} else if (strcmp(a, "--ms") == 0) {
+				gxz_die("--ms (binary masked superstrings) is not "
+						"implemented in this version");
 			} else if (strcmp(a, "--stock") == 0) {
 				opts.engine = GXZ_ENGINE_STOCK;
 			} else if (strcmp(a, "--verbose") == 0) {
