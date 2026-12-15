@@ -370,7 +370,7 @@ main(int argc, char **argv)
 				while (*t != '\0') {
 					char *e;
 					const long idx = strtol(t, &e, 10);
-					if (*e != ':' || idx < 0 || idx >= 32)
+					if (*e != ':' || idx < 0 || idx >= 48)
 						gxz_die("invalid --tune");
 					opts.tune[idx] = (int)strtol(e + 1, &e, 10) + 1;
 					t = (*e == ',') ? e + 1 : e;

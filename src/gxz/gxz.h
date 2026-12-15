@@ -94,7 +94,7 @@ typedef struct {
 	void *side_ctx;
 	int side_jobs; // how many such jobs a wave may run at once (>= 1)
 	// Tuning overrides (0 / negative = preset default); see gxz_enc.c.
-	int tune[32];
+	int tune[48];
 } gxz_opts;
 
 ////////////////////////////////////////////////////////////////////////

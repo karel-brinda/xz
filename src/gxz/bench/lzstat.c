@@ -116,6 +116,11 @@ static const char *const tname[NT] = { "literal", "match", "rep0",
 		"rep1-3", "shortrep" };
 static struct { uint64_t n, bytes; double bits; } st[2][NT];
 static struct { uint64_t n, bytes; double bits; } mh[2][10];
+// New-distance matches in DNA: counts by length and by distance slot per
+// length state (printed with LZSTAT_HIST=1), from which the price tables
+// of the match regime in gxz_enc.c were derived.
+static uint64_t hist_len[274];
+static uint64_t hist_slot[4][64];
 
 int
 main(int argc, char **argv)
@@ -340,6 +345,17 @@ main(int argc, char **argv)
 				unsigned b = 0;
 				while (len > lim[b])
 					++b;
+				if (cls == 1) {
+					uint32_t d0 = dist - 1, slot;
+					if (d0 < 4) {
+						slot = d0;
+					} else {
+						unsigned hb = 31 - (unsigned)__builtin_clz(d0);
+						slot = 2 * hb + ((d0 >> (hb - 1)) & 1);
+					}
+					++hist_len[len];
+					++hist_slot[len < 6 ? len - 2 : 3][slot];
+				}
 				mh[cls][b].n++;
 				mh[cls][b].bytes += len;
 				mh[cls][b].bits += cur_bits;
@@ -381,6 +397,28 @@ main(int argc, char **argv)
 					(unsigned long long)mh[c][b].n,
 					(unsigned long long)mh[c][b].bytes,
 					mh[c][b].bits / (double)mh[c][b].n);
+	}
+	if (getenv("LZSTAT_HIST") != NULL) {
+		uint64_t tl = 0;
+		for (int l = 2; l <= 273; ++l)
+			tl += hist_len[l];
+		printf("DNA new-distance matches by length (n=%llu): len:permille\n",
+				(unsigned long long)tl);
+		for (int l = 2; l <= 40; ++l)
+			printf(" %d:%.1f", l, 1000.0 * (double)hist_len[l] / (double)tl);
+		printf("\n");
+		for (int ls = 0; ls < 4; ++ls) {
+			uint64_t ts = 0;
+			for (int k = 0; k < 64; ++k)
+				ts += hist_slot[ls][k];
+			printf("slots, length state %d (n=%llu): slot:permille\n", ls,
+					(unsigned long long)ts);
+			for (int k = 0; k < 64; ++k)
+				if (hist_slot[ls][k])
+					printf(" %d:%.1f", k, 1000.0
+						* (double)hist_slot[ls][k] / (double)ts);
+			printf("\n");
+		}
 	}
 	return 0;
 }
