@@ -821,6 +821,8 @@ typedef struct {
 	uint32_t *dt_mem;
 	uint32_t *dt_big;    // table of the longest seed, 64-byte aligned
 	void *dt_big_mem;
+	uint32_t *dt_prev;   // earlier occurrence of the longest seed, by position
+	unsigned dt_chain;   // occurrences tried beyond the nearest (0 = none)
 	unsigned dt_nsm;     // seed lengths with a table of their own
 	unsigned dt_ks[DT_NK_MAX]; // ... in increasing order
 	unsigned dt_nk;      // all seed lengths: those and the three longest
@@ -2986,6 +2988,8 @@ ftok_lits(slice_t *sl, uint32_t n)
 /// 2-bit code of a base: A 0, C 1, T 2, G 3 (bits 1-2 of the ASCII code).
 #define DT_CODE(c) (((uint32_t)(c) >> 1) & 3)
 
+#define DT_RING_MASK (GXZ_DICT_SIZE - 1)
+
 /// The 16 bases at p, first base in the top bits.
 GXZ_INLINE uint32_t
 dt_word(const uint8_t *p)
@@ -3005,7 +3009,12 @@ dt_put(const genc *e, uint32_t w, size_t off)
 		const unsigned k = e->dt_ks[j];
 		e->dt[k][w >> (32 - 2 * k)] = v;
 	}
-	e->dt_big[w >> (32 - 2 * e->dt_kmax)] = v;
+	uint32_t *const slot = &e->dt_big[w >> (32 - 2 * e->dt_kmax)];
+	// Chain of the occurrences of a kmax-mer: the previous one is kept
+	// under the position of the new one (ring over one dictionary).
+	if (e->dt_prev != NULL)
+		e->dt_prev[v & DT_RING_MASK] = *slot;
+	*slot = v;
 }
 
 
@@ -3107,6 +3116,34 @@ dt_gather(const genc *e, const uint32_t *ent, size_t cur, size_t avail,
 			mdist[*nm] = d;
 			if (++*nm == DP_CANDS)
 				return;
+		}
+	}
+	// Earlier occurrences of the longest seed, nearest first: among
+	// several copies of a locus the nearest is not the one that
+	// continues longest (BT4 of liblzma returns the longest match).
+	if (e->dt_prev != NULL) {
+		uint32_t p = ent[nk - 1];
+		uint32_t dp = abs32 - p;
+		if (dp == 0 || dp > GXZ_DICT_SIZE || dp > cur)
+			return;
+		for (unsigned left = e->dt_chain; left > 0; --left) {
+			const uint32_t q = e->dt_prev[p & DT_RING_MASK];
+			const uint32_t d = abs32 - q;
+			if (d <= dp || d > GXZ_DICT_SIZE || d > cur)
+				break; // not older, or out of the dictionary
+			p = q;
+			dp = d;
+			if (*best >= avail || cp[*best] != (cp - d)[*best])
+				continue;
+			const size_t l = mlen(cp, cp - d, avail);
+			if (l > *best && d != reps[0] && d != reps[1]
+					&& d != reps[2] && d != reps[3]) {
+				*best = l;
+				mlens[*nm] = (uint32_t)l;
+				mdist[*nm] = d;
+				if (++*nm == DP_CANDS)
+					return;
+			}
 		}
 	}
 }
@@ -4752,6 +4789,7 @@ genc_finish(gxz_archive *a)
 	free(e->buf);
 	free(e->dt_mem);
 	free(e->dt_big_mem);
+	free(e->dt_prev);
 	free(e->head);
 	free(e->chain);
 	free(e->cs_head);
@@ -4787,6 +4825,20 @@ static const struct {
 	// of 23 or more bases are found.
 	{ GXZ_DATA_MS, GXZ_MODE_FAST, 1, 3 },  // fine grid: every 8th position
 	{ GXZ_DATA_MS, GXZ_MODE_FAST, 18, 3 }, // coarse grid: the same
+	// Default and --small: the same locus occurs in several variants
+	// far apart, and the nearest occurrence of a seed is often not the
+	// one that continues longest. The optimal parse also tries earlier
+	// occurrences of the longest seed (E. coli pangenome, k = 31,
+	// 100 MB prefix, vs. xz -9: +1.31% with the nearest only, +0.95%,
+	// +0.80%, +0.62%, +0.50%, +0.38% with 1, 2, 4, 8, 32 more; Phylo
+	// prefixes change by -0.2...+0.1% and take 20-30% longer, so the
+	// Phylo policy does not use it).
+	{ GXZ_DATA_MS, GXZ_MODE_DEFAULT, 42, 4 },
+	{ GXZ_DATA_MS, GXZ_MODE_SMALL, 42, 32 },
+	// --small without the tables of the seeds of 5...10 bases: on
+	// superstrings with k = 15 (few repeats of any length) they give
+	// +2.1% instead of -0.9% vs. xz -9 (short chance matches).
+	{ GXZ_DATA_MS, GXZ_MODE_SMALL, 34, 0x10 },
 };
 
 
@@ -4946,6 +4998,9 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->dna_anchor = tune(opts, 38, 32);
 	e->dna_lr = tune(opts, 39, 1) != 0;
 	e->text_live = tune(opts, 40, 1) != 0;
+	// Occurrences of the longest seed tried beyond the nearest one
+	// (chain of earlier occurrences, 256 MiB): 0 = none.
+	e->dt_chain = e->dna_dp ? tune(opts, 42, 0) : 0;
 	if (e->dt_kmax < 6 || e->dt_kmax > DT_KMAX_MAX
 			|| e->dt_nk > DT_NK_MAX
 			|| e->dna_dp_min < 1 || e->dna_nice < 8)
@@ -5002,6 +5057,9 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 		e->dt_big_mem = xcalloc(bn + 64, 1);
 		e->dt_big = (uint32_t *)(void *)((uint8_t *)e->dt_big_mem
 				+ (64 - ((uintptr_t)e->dt_big_mem & 63)) % 64);
+		if (e->dt_chain > 0)
+			e->dt_prev = xcalloc((size_t)GXZ_DICT_SIZE,
+					sizeof(uint32_t));
 	}
 	e->head = xcalloc((size_t)1 << e->hbits, sizeof(uint32_t));
 	e->chain = xcalloc((size_t)1 << e->ring_bits, sizeof(uint32_t));

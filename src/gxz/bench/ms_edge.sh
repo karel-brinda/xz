@@ -9,7 +9,7 @@ g=${1:-xz-stage2-claude-fable-5.2-high/build/gxz}
 here=$(dirname "$0")
 t=$(mktemp -d "${TMPDIR:-/tmp}/ms_edge.XXXXXX") || exit 1
 trap 'rm -rf "$t"' EXIT
-pass=0; total=0; dirp=
+pass=0; total=0; dirp=; preset=--fast
 
 # gen <file> <kind> <bytes>: deterministic test content
 gen() {
@@ -52,7 +52,7 @@ ok() { # ok <label> <prefix> [<gxz options>]: must pack and verify
 	j=; a=
 	[ ! -f "$p.joins" ] || j=$p.joins
 	[ ! -f "$p.abundances" ] || a=$p.abundances
-	if "$g" bms --fast "$@" ${j:+-j "$j"} ${a:+--abundances="$a"} "$p.superstr" "$p.mask" "$t/out.bms" 2> "$t/err" \
+	if "$g" bms $preset "$@" ${j:+-j "$j"} ${a:+--abundances="$a"} "$p.superstr" "$p.mask" "$t/out.bms" 2> "$t/err" \
 			&& v=$(DIRP=$dirp sh "$here/ms_verify.sh" "$t/out.bms" "$p.superstr" "$p.mask" "$j" $a 2>&1); then
 		pass=$((pass + 1)); echo "ok    $lab"
 	else
@@ -126,6 +126,15 @@ python3 -I -c 'import random,sys; r=random.Random(7); open(sys.argv[1],"w").writ
 gen "$t/iupac.mask" bits 400000
 ok "lower case and IUPAC" "$t/iupac"
 
+# The other presets (default: no flag).
+for preset in "" --small; do
+	for n in 0 1 17 65536 2097153 9000000; do ok "dna+bits n=$n, preset '$preset'" "$t/s$n"; done
+	ok "four components, preset '$preset'" "$t/full"
+	for k in bin homo nolf; do ok "content kind $k, preset '$preset'" "$t/$k"; done
+	ok "lower case and IUPAC, preset '$preset'" "$t/iupac"
+done
+preset=--fast
+
 # Rejections.
 S=$t/s1000.superstr; M=$t/s1000.mask
 gen "$t/a.mask" bits 999
@@ -143,8 +152,7 @@ bad "one abundance too few" bms --fast -j "$t/full.joins" -a "$t/few.abundances"
 bad "one abundance too many" bms --fast -j "$t/full.joins" -a "$t/many.abundances" "$t/full.superstr" "$t/full.mask" "$t/out.bms"
 bad "abundances of the joined set without the joins" bms --fast -a "$t/full.abundances" "$t/full.superstr" "$t/full.mask" "$t/out.bms"
 bad "abundances with a mask that is not 0/1" bms --fast -a "$t/full.abundances" "$t/bin.superstr" "$t/bin.mask" "$t/out.bms"
-bad "no preset" bms "$S" "$M" "$t/out.bms"
-bad "--small" bms --small "$S" "$M" "$t/out.bms"
+bad "--fast --small" bms --fast --small "$S" "$M" "$t/out.bms"
 bad "-T2" bms --fast -T2 "$S" "$M" "$t/out.bms"
 bad "stdout" bms --fast "$S" "$M" -
 bad "output is an input" bms --fast "$S" "$M" "$M"

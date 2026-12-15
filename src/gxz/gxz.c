@@ -64,9 +64,9 @@ usage(FILE *f)
 "Superstring, mask and joins must have the same length, and there must\n"
 "be as many abundances as the mask and the joins encode unitigs.\n"
 "\n"
-"Effort preset of the superstring encoder:\n"
-"      --fast          maximum throughput (the only preset in this version;\n"
-"                      it must be given)\n"
+"Effort preset of the superstring encoder (at most one; none = default):\n"
+"      --fast          maximum throughput\n"
+"      --small         smallest archive\n"
 "\n"
 "  -T, --threads=N     compute threads (only 1 in this version)\n"
 "  -d, --dir=DIR       directory prefix of archive members (--prefix)\n"
@@ -497,10 +497,6 @@ main(int argc, char **argv)
 		opts.threads = 64;
 
 	if (opts.data == GXZ_DATA_MS) {
-		// The superstring encoder has one validated preset so far.
-		if (opts.mode != GXZ_MODE_FAST && opts.engine == GXZ_ENGINE_GENOME)
-			gxz_die("bms: only the --fast preset is available in "
-					"this version; give --fast");
 		if (opts.threads != 1)
 			gxz_die("bms: only -T1 is available in this version");
 	}
