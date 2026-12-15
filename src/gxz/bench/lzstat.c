@@ -13,7 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define DICT (1u << 26)
+// Ring of decoded bytes: 2 GiB (the largest LZMA2 dictionary used here is
+// 1536 MiB); only the part that a stream reaches is touched.
+#define DICT (1u << 31)
 
 static uint8_t *in;
 static size_t in_len, ip;

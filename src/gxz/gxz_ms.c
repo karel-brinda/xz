@@ -60,6 +60,11 @@ ms_xz_stream(FILE *in, const char *in_path, FILE *out, const gxz_opts *opts,
 	o.side_job = NULL;
 	o.side_ctx = NULL;
 	o.pool_threads = o.threads;
+	{
+		struct stat st;
+		if (fstat(fileno(in), &st) == 0 && S_ISREG(st.st_mode))
+			o.size_hint = (uint64_t)st.st_size;
+	}
 	gxz_archive *ar = gxz_archive_open(out, &o);
 	if (ar == NULL)
 		gxz_die("cannot initialize encoder");

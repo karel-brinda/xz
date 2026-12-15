@@ -114,6 +114,9 @@ typedef struct {
 	void (*side_job)(void *ctx);
 	void *side_ctx;
 	int side_jobs; // how many such jobs a wave may run at once (>= 1)
+	// Total number of input bytes if known in advance, else 0 (--small
+	// then declares no larger dictionary than the input needs).
+	uint64_t size_hint;
 	// Tuning overrides (0 / negative = preset default); see gxz_enc.c.
 	int tune[48];
 } gxz_opts;

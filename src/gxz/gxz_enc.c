@@ -17,6 +17,8 @@
 
 #include "gxz.h"
 
+#include <unistd.h>
+
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -821,6 +823,10 @@ typedef struct {
 	uint32_t *dt_mem;
 	uint32_t *dt_big;    // table of the longest seed, 64-byte aligned
 	void *dt_big_mem;
+	size_t hist;         // bytes of history kept in the window (>= 64 MiB):
+	                     // the largest distance of a seed-table match
+	size_t slide;        // slide space of the window
+	uint32_t dt_ring;    // positions covered by dt_prev (power of 2)
 	uint32_t *dt_prev;   // earlier occurrence of the longest seed, by position
 	unsigned dt_chain;   // occurrences tried beyond the nearest (0 = none)
 	unsigned text_inherit; // text: shortest match that is inherited (0 = off)
@@ -2990,8 +2996,6 @@ ftok_lits(slice_t *sl, uint32_t n)
 /// 2-bit code of a base: A 0, C 1, T 2, G 3 (bits 1-2 of the ASCII code).
 #define DT_CODE(c) (((uint32_t)(c) >> 1) & 3)
 
-#define DT_RING_MASK (GXZ_DICT_SIZE - 1)
-
 /// The 16 bases at p, first base in the top bits.
 GXZ_INLINE uint32_t
 dt_word(const uint8_t *p)
@@ -3015,7 +3019,7 @@ dt_put(const genc *e, uint32_t w, size_t off)
 	// Chain of the occurrences of a kmax-mer: the previous one is kept
 	// under the position of the new one (ring over one dictionary).
 	if (e->dt_prev != NULL)
-		e->dt_prev[v & DT_RING_MASK] = *slot;
+		e->dt_prev[v & (e->dt_ring - 1)] = *slot;
 	*slot = v;
 }
 
@@ -3105,7 +3109,7 @@ dt_gather(const genc *e, const uint32_t *ent, size_t cur, size_t avail,
 	uint32_t last = 0;
 	for (unsigned j = 0; j < nk; ++j) {
 		const uint32_t d = abs32 - ent[j];
-		if (d == last || d == 0 || d > GXZ_DICT_SIZE || d > cur)
+		if (d == last || d == 0 || d > e->hist || d > cur)
 			continue;
 		last = d;
 		if (*best >= avail || cp[*best] != (cp - d)[*best])
@@ -3126,13 +3130,15 @@ dt_gather(const genc *e, const uint32_t *ent, size_t cur, size_t avail,
 	if (e->dt_prev != NULL) {
 		uint32_t p = ent[nk - 1];
 		uint32_t dp = abs32 - p;
-		if (dp == 0 || dp > GXZ_DICT_SIZE || dp > cur)
+		if (dp == 0 || dp > e->hist || dp > cur)
 			return;
 		for (unsigned left = e->dt_chain; left > 0; --left) {
-			const uint32_t q = e->dt_prev[p & DT_RING_MASK];
+			if (dp > e->dt_ring)
+				break; // its ring slot has been reused
+			const uint32_t q = e->dt_prev[p & (e->dt_ring - 1)];
 			const uint32_t d = abs32 - q;
-			if (d <= dp || d > GXZ_DICT_SIZE || d > cur)
-				break; // not older, or out of the dictionary
+			if (d <= dp || d > e->hist || d > cur)
+				break; // not older, or out of the history
 			p = q;
 			dp = d;
 			if (*best >= avail || cp[*best] != (cp - d)[*best])
@@ -3736,7 +3742,7 @@ dp_block(const genc *e, slice_t *sl, simctx *sim, size_t off, size_t n,
 					for (unsigned j = 0; j < nk; ++j) {
 						const uint32_t d = aabs - dkc[a * nk + j];
 						if (d != last && d != 0
-								&& d <= GXZ_DICT_SIZE
+								&& d <= e->hist
 								&& d <= off + a) {
 							prefetch_r(buf + off + a - d);
 							last = d;
@@ -4589,8 +4595,8 @@ feed(genc *e, uint8_t type, const uint8_t *data, size_t n)
 			if (lag_drain(e) != 0)
 				return -1;
 			const size_t doff = (size_t)(e->done - e->base);
-			const size_t keep_from = doff > GXZ_DICT_SIZE
-					? doff - GXZ_DICT_SIZE : 0;
+			const size_t keep_from = doff > e->hist
+					? doff - e->hist : 0;
 			memmove(e->buf, e->buf + keep_from, foff - keep_from);
 			e->base += keep_from;
 			foff -= keep_from;
@@ -5093,6 +5099,41 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 			|| e->max_cands < 1 || e->diag_accept < 2
 			|| e->slice_size < (1U << 16))
 		gxz_die("invalid tuning parameters");
+	// History kept in the window. Up to 64 MiB back every index works;
+	// beyond that only the nearest-occurrence seed tables do (their
+	// entries are absolute positions, and every candidate is compared
+	// byte by byte before use), i.e. the optimal parse of --small.
+	// --small: up to the 1500 MiB of the BMM reference, less when the
+	// input is known to be shorter (size_hint) or when the host is
+	// small: window (1.25 x history) and tables together stay under a
+	// third of the physical memory. tune 43 = history in MiB.
+	{
+		uint64_t h = GXZ_DICT_SIZE;
+		if (small && e->dna_dp) {
+			h = (uint64_t)1500 << 20;
+			const long pages = sysconf(_SC_PHYS_PAGES);
+			const long psize = sysconf(_SC_PAGESIZE);
+			if (pages > 0 && psize > 0) {
+				const uint64_t ram = (uint64_t)pages * (uint64_t)psize;
+				const uint64_t fixed = (uint64_t)1400 << 20;
+				const uint64_t room = ram / 3 > fixed
+						? (ram / 3 - fixed) / 5 * 4 : 0;
+				if (h > room)
+					h = room;
+			}
+			if (opts->size_hint > 0 && h > opts->size_hint)
+				h = opts->size_hint;
+		}
+		const unsigned mib = tune(opts, 43, 0);
+		if (mib != 0)
+			h = (uint64_t)mib << 20;
+		if (h < GXZ_DICT_SIZE)
+			h = GXZ_DICT_SIZE;
+		if (h > ((uint64_t)1500 << 20) || (!e->dna_dp
+				&& h != GXZ_DICT_SIZE))
+			gxz_die("invalid tuning parameters");
+		e->hist = (size_t)h;
+	}
 	e->ring_bits = 27 - e->s_log;
 	// One slice per pool thread: with a read-ahead loader (-T4 and above)
 	// the pool has threads - 1 members, and a wave of `threads` slices
@@ -5116,9 +5157,10 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	// --fast several percent). The presets with the optimal parse hold
 	// two more 256 MiB tables and stay under the 1 GB limit with 32 MiB
 	// of slide space; their archives do not depend on it.
-	e->cap = (size_t)GXZ_DICT_SIZE + (e->dna_dp ? (size_t)32 << 20
-			: (size_t)GXZ_DICT_SIZE * 2)
-			+ e->slice_size * e->nslices;
+	e->slide = e->dna_dp ? (size_t)32 << 20 : (size_t)GXZ_DICT_SIZE * 2;
+	if (e->slide < e->hist / 4)
+		e->slide = e->hist / 4; // a slide moves the whole history
+	e->cap = e->hist + e->slide + e->slice_size * e->nslices;
 	e->buf = xmalloc(e->cap + 64);
 	e->slices = xcalloc(e->nslices, sizeof(slice_t));
 	e->lag_slices = xcalloc(e->nslices, sizeof(slice_t));
@@ -5139,9 +5181,15 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 		e->dt_big_mem = xcalloc(bn + 64, 1);
 		e->dt_big = (uint32_t *)(void *)((uint8_t *)e->dt_big_mem
 				+ (64 - ((uintptr_t)e->dt_big_mem & 63)) % 64);
-		if (e->dt_chain > 0)
-			e->dt_prev = xcalloc((size_t)GXZ_DICT_SIZE,
-					sizeof(uint32_t));
+		if (e->dt_chain > 0) {
+			// The chain reaches back over one ring of positions:
+			// the history, but at most 2^28 of them (1 GiB).
+			e->dt_ring = GXZ_DICT_SIZE;
+			while (e->dt_ring < e->hist
+					&& e->dt_ring < (UINT32_C(1) << 28))
+				e->dt_ring <<= 1;
+			e->dt_prev = xcalloc((size_t)e->dt_ring, sizeof(uint32_t));
+		}
 	}
 	e->head = xcalloc((size_t)1 << e->hbits, sizeof(uint32_t));
 	e->chain = xcalloc((size_t)1 << e->ring_bits, sizeof(uint32_t));
@@ -5174,7 +5222,8 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 
 	if (lzma_lzma_preset(&e->opt_lzma, 9))
 		gxz_die("cannot initialize LZMA2 options");
-	e->opt_lzma.dict_size = GXZ_DICT_SIZE;
+	// (liblzma rounds this up to the next size LZMA2 can declare.)
+	e->opt_lzma.dict_size = (uint32_t)e->hist;
 	e->opt_lzma.lc = e->lc;
 	e->opt_lzma.lp = e->lp;
 	e->opt_lzma.pb = e->pb;

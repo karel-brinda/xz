@@ -12,6 +12,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 
@@ -572,6 +573,26 @@ main(int argc, char **argv)
 		gxz_input_register(list_path);
 	for (size_t k = 0; k < inputs.n; ++k)
 		gxz_input_register(inputs.v[k]);
+
+	// Upper bound of the tar stream, so that --small declares no larger
+	// dictionary than the input can use: file sizes (eight times the
+	// size for names ending in .gz) plus headers. A wrong guess only
+	// changes how far back matches reach, never what is decoded.
+	{
+		uint64_t hint = 1024;
+		for (size_t k = 0; k < inputs.n; ++k) {
+			struct stat st;
+			const size_t nl = strlen(inputs.v[k]);
+			if (stat(inputs.v[k], &st) != 0 || st.st_size < 0) {
+				hint = 0; // unknown: the loader reports it
+				break;
+			}
+			const bool gz = nl > 3
+					&& strcmp(inputs.v[k] + nl - 3, ".gz") == 0;
+			hint += (uint64_t)st.st_size * (gz ? 8 : 1) + 2048;
+		}
+		opts.size_hint = hint;
+	}
 
 	// Two inputs must not map to the same archive member (the batch
 	// number is not part of the comparison: order is global). Checked
