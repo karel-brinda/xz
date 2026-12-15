@@ -28,20 +28,62 @@ gxz_die(const char *fmt, ...)
 }
 
 
+static enum gxz_data usage_data;
+static bool usage_general;
+
 static void
 usage(FILE *f)
 {
-	fputs(
-"Usage: gxz [options] <genome_list.txt> <output.tar.xz>\n"
-"       gxz [options] -i <genome.fa> [-i ...] <output.tar.xz>\n"
-"       gxz [options] -o <output.tar.xz> <genome.fa> [...]\n"
+	if (usage_general)
+		fputs(
+"Usage: gxz <command> [options] ...\n"
+"\n"
+"Domain-specialized XZ encoders: every output decompresses with stock\n"
+"xz (and stock bzip2 for the bit vectors of BMS archives).\n"
+"\n"
+"Commands:\n"
+"  phylo   ordered collection of bacterial genomes -> MiniPhy-style .tar.xz\n"
+"  bms     components of a BMS (BiGreedy Masked Superstring) archive -> .bms\n"
+"\n"
+"`gxz <command> -h` prints the options of a command. Without a command,\n"
+"`gxz [options] <genome_list.txt> <output.tar.xz>` is `gxz phylo`.\n", f);
+	else if (usage_data == GXZ_DATA_MS)
+		fputs(
+"Usage: gxz bms [options] <superstring> <mask> <output.bms>\n"
+"\n"
+"Pack the components of one k-mer set, as written by `kmercamel bms` or\n"
+"`kmercamel ms2mssep`, into a BMS archive: a tar of independently\n"
+"compressed members, named after the input files, that stock tar, xz and\n"
+"bzip2 unpack byte by byte.\n"
+"\n"
+"  <superstring>         one line over ACGT      -> .xz  (gxz encoder)\n"
+"  <mask>                one line of 0/1         -> .bz2 (bzip2 -9)\n"
+"  -j, --joins=FILE      unitig joins, 0/1       -> .bz2 (bzip2 -9)\n"
+"  -a, --abundances=FILE one number per unitig   -> .bz2 (bzip2 -9)\n"
+"\n"
+"Superstring, mask and joins must have the same length, and there must\n"
+"be as many abundances as the mask and the joins encode unitigs.\n"
+"\n"
+"Effort preset of the superstring encoder:\n"
+"      --fast          maximum throughput (the only preset in this version;\n"
+"                      it must be given)\n"
+"\n"
+"  -T, --threads=N     compute threads (only 1 in this version)\n"
+"  -d, --dir=DIR       directory prefix of archive members (--prefix)\n"
+"      --stock         superstring with the unmodified liblzma -9 encoder\n"
+"      --raw           <file> <output.xz> instead: one file of raw bytes\n"
+"                      as one .xz stream (benchmarks of the encoder alone)\n"
+"  -v, --verbose       print sizes and times per component to stderr\n"
+"  -h, --help          this help\n", f);
+	else
+		fputs(
+"Usage: gxz phylo [options] <genome_list.txt> <output.tar.xz>\n"
+"       gxz phylo [options] -i <genome.fa> [-i ...] <output.tar.xz>\n"
+"       gxz phylo [options] -o <output.tar.xz> <genome.fa> [...]\n"
 "\n"
 "Archive phylogenetically ordered bacterial genome FASTA files (raw or\n"
 ".gz) as a MiniPhy-style .tar.xz (ustar members with single-line\n"
 "uppercase FASTA, LZMA2, CRC64) that decompresses with stock xz / tar.\n"
-"\n"
-"Data mode:\n"
-"      --phylo         ordered genome collection -> .tar.xz (default)\n"
 "\n"
 "Effort preset (at most one; none = default effort):\n"
 "      --fast          maximum throughput\n"
@@ -55,6 +97,8 @@ usage(FILE *f)
 "  -i FILE             genome FASTA input (repeatable)\n"
 "  -o FILE             output archive; positional args are genomes\n"
 "      --stock         use the unmodified liblzma -9 encoder\n"
+"      --raw           <file> <output.xz> instead: one file of raw bytes\n"
+"                      as one .xz stream, without FASTA or tar handling\n"
 "  -v, --verbose       print statistics to stderr\n"
 "  -h, --help          this help\n", f);
 }
@@ -196,8 +240,8 @@ long_opt(const char *arg, const char *name, const char **inl)
 }
 
 
-static gxz_archive *
-archive_open(FILE *out, const gxz_opts *opts)
+gxz_archive *
+gxz_archive_open(FILE *out, const gxz_opts *opts)
 {
 #ifdef GXZ_HAVE_GENOME_ENGINE
 	if (opts->engine == GXZ_ENGINE_GENOME)
@@ -323,8 +367,26 @@ main(int argc, char **argv)
 	const char *out_path = NULL;
 	bool have_i = false;
 	bool no_more_opts = false;
+	const char *ms_paths[4] = { NULL, NULL, NULL, NULL };
 
-	for (int i = 1; i < argc; ++i) {
+	// Command: the first argument. Without one the arguments are those
+	// of `gxz phylo` (the command line of Stage 1).
+	int first = 1;
+	if (argc > 1 && strcmp(argv[1], "phylo") == 0) {
+		opts.data = GXZ_DATA_PHYLO;
+		first = 2;
+	} else if (argc > 1 && strcmp(argv[1], "bms") == 0) {
+		opts.data = GXZ_DATA_MS;
+		first = 2;
+	} else if (argc < 2 || strcmp(argv[1], "-h") == 0
+			|| strcmp(argv[1], "--help") == 0) {
+		usage_general = true;
+		usage(argc < 2 ? stderr : stdout);
+		return argc < 2 ? 2 : 0;
+	}
+	usage_data = opts.data;
+
+	for (int i = first; i < argc; ++i) {
 		const char *a = argv[i];
 		const char *inl = NULL;
 
@@ -355,11 +417,14 @@ main(int argc, char **argv)
 					gxz_die("--fast and --small are mutually "
 							"exclusive");
 				opts.mode = GXZ_MODE_FAST;
-			} else if (strcmp(a, "--phylo") == 0) {
-				// The only data mode so far, and the default.
-			} else if (strcmp(a, "--ms") == 0) {
-				gxz_die("--ms (binary masked superstrings) is not "
-						"implemented in this version");
+			} else if (opts.data == GXZ_DATA_MS
+					&& long_opt(a, "--joins", &inl)) {
+				ms_paths[2] = opt_arg(argc, argv, &i, inl);
+			} else if (opts.data == GXZ_DATA_MS
+					&& long_opt(a, "--abundances", &inl)) {
+				ms_paths[3] = opt_arg(argc, argv, &i, inl);
+			} else if (strcmp(a, "--raw") == 0) {
+				opts.raw = true;
 			} else if (strcmp(a, "--stock") == 0) {
 				opts.engine = GXZ_ENGINE_STOCK;
 			} else if (strcmp(a, "--verbose") == 0) {
@@ -395,6 +460,11 @@ main(int argc, char **argv)
 			} else if (*c == 'h') {
 				usage(stdout);
 				return 0;
+			} else if (opts.data == GXZ_DATA_MS
+					&& (*c == 'j' || *c == 'a')) {
+				ms_paths[*c == 'j' ? 2 : 3] = opt_arg(argc, argv,
+						&i, c[1] != '\0' ? c + 1 : NULL);
+				break;
 			} else if (*c == 'T' || *c == 'd' || *c == 'i'
 					|| *c == 'o') {
 				const char *val = opt_arg(argc, argv, &i,
@@ -416,6 +486,49 @@ main(int argc, char **argv)
 		}
 	}
 
+	if (opts.threads < 0)
+		gxz_die("invalid thread count");
+	if (opts.threads == 0) {
+		// Auto-detect: half of the logical cores (never all of them).
+		const long nc = sysconf(_SC_NPROCESSORS_ONLN);
+		opts.threads = nc > 1 ? (int)(nc / 2) : 1;
+	}
+	if (opts.threads > 64)
+		opts.threads = 64;
+
+	if (opts.data == GXZ_DATA_MS) {
+		// The superstring encoder has one validated preset so far.
+		if (opts.mode != GXZ_MODE_FAST && opts.engine == GXZ_ENGINE_GENOME)
+			gxz_die("bms: only the --fast preset is available in "
+					"this version; give --fast");
+		if (opts.threads != 1)
+			gxz_die("bms: only -T1 is available in this version");
+	}
+	if (opts.raw || opts.data == GXZ_DATA_MS) {
+		// --raw: <input file> <output.xz>;
+		// bms: <superstring> <mask> <output.bms>.
+		if (have_i || out_path != NULL || opts.batch_bytes > 0)
+			gxz_die("-i, -o and --batch-size are not available "
+					"with %s", opts.raw ? "--raw" : "bms");
+		if (pos.n != (opts.raw ? 2U : 3U)) {
+			usage(stderr);
+			return 2;
+		}
+		opts.pool_threads = opts.threads;
+		if (opts.raw) {
+			if (opts.dir != NULL || ms_paths[2] != NULL
+					|| ms_paths[3] != NULL)
+				gxz_die("-d, --joins and --abundances are not "
+						"available with --raw");
+			return gxz_raw_main(&opts, pos.v[0], pos.v[1]);
+		}
+		if (opts.dir != NULL && opts.dir[0] == '\0')
+			opts.dir = NULL;
+		ms_paths[0] = pos.v[0];
+		ms_paths[1] = pos.v[1];
+		return gxz_ms_main(&opts, ms_paths, pos.v[2]);
+	}
+
 	if (out_path != NULL) {
 		// -o OUT: every positional argument is a genome file.
 		for (size_t k = 0; k < pos.n; ++k)
@@ -433,16 +546,6 @@ main(int argc, char **argv)
 		read_list(pos.v[0], &inputs);
 		out_path = pos.v[1];
 	}
-
-	if (opts.threads < 0)
-		gxz_die("invalid thread count");
-	if (opts.threads == 0) {
-		// Auto-detect: half of the logical cores (never all of them).
-		const long nc = sysconf(_SC_NPROCESSORS_ONLN);
-		opts.threads = nc > 1 ? (int)(nc / 2) : 1;
-	}
-	if (opts.threads > 64)
-		opts.threads = 64;
 
 	if (opts.dir != NULL && opts.dir[0] == '\0')
 		opts.dir = NULL;
@@ -569,7 +672,7 @@ main(int argc, char **argv)
 			} else {
 				out = open_out(out_path);
 			}
-			ar = archive_open(out, &opts);
+			ar = gxz_archive_open(out, &opts);
 			if (ar == NULL)
 				gxz_die("cannot initialize encoder");
 		}

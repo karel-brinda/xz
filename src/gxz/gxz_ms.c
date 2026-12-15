@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: 0BSD
+//
+// gxz - MS data mode: input adapter and codec routing for the components
+// of a BMS (BiGreedy Masked Superstring) archive.
+//
+// The components are the plain-text files written by `kmercamel bms`
+// (KmerCamel, MIT; src/bms.h) or by `kmercamel ms2mssep`:
+//
+//   superstring  one line over ACGT                 -> .xz  (gxz)
+//   mask         one line over 01                   -> .bz2 (libbz2)
+//   joins        optional: one line over 01         -> .bz2 (libbz2)
+//   abundances   optional: one number per line      -> .bz2 (libbz2)
+//
+// i.e. the streams of `xz -9 -T1 x.superstr` and `bzip2 --best x.mask
+// x.joins x.abundances` of the KmerCamel documentation, with the
+// superstring coded by the gxz encoder instead of stock xz. They are
+// packed, in this order, into one ustar archive whose members are named
+// after the input files (x.superstr.xz, x.mask.bz2, ...). Every member is
+// a complete standard stream: `tar -xf`, then stock `xz -d` and
+// `bzip2 -d` give back the component files byte by byte.
+//
+// The bytes of a component are coded exactly, whatever they are. Two
+// consistency checks are made before any output is written: superstring,
+// mask and joins have the same length, and, when abundances are given,
+// there are as many of them as the mask and the joins encode unitigs
+// (which needs the mask and the joins to be lines of 0/1 digits).
+
+#include "gxz.h"
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+
+#ifdef GXZ_HAVE_BZIP2
+#	include <bzlib.h>
+#endif
+
+#define MS_IO_CHUNK ((size_t)1 << 22)
+
+
+static double
+ms_now(void)
+{
+	struct timeval tv;
+	gettimeofday(&tv, NULL);
+	return (double)tv.tv_sec + (double)tv.tv_usec * 1e-6;
+}
+
+
+/// Stream a file into an archive instance as a raw .xz Stream.
+static uint64_t
+ms_xz_stream(FILE *in, const char *in_path, FILE *out, const gxz_opts *opts)
+{
+	gxz_opts o = *opts;
+	o.raw = true;
+	o.dir = NULL;
+	o.batch_bytes = 0;
+	o.side_job = NULL;
+	o.side_ctx = NULL;
+	o.pool_threads = o.threads;
+	gxz_archive *ar = gxz_archive_open(out, &o);
+	if (ar == NULL)
+		gxz_die("cannot initialize encoder");
+	uint8_t *buf = malloc(MS_IO_CHUNK);
+	if (buf == NULL)
+		gxz_die("out of memory");
+	uint64_t total = 0;
+	for (;;) {
+		const size_t r = fread(buf, 1, MS_IO_CHUNK, in);
+		if (r == 0)
+			break;
+		total += r;
+		if (ar->add_raw(ar, buf, r) != 0)
+			gxz_die("write error");
+	}
+	if (ferror(in))
+		gxz_die("%s: read error", in_path);
+	free(buf);
+	if (ar->finish(ar) != 0)
+		gxz_die("write error");
+	return total;
+}
+
+
+#ifdef GXZ_HAVE_BZIP2
+/// Stream a file through the unmodified libbz2 encoder with the settings
+/// of `bzip2 -9` (block size 900 k, default work factor): one standard
+/// .bz2 stream, byte-identical to the output of the bzip2 program of the
+/// same library version.
+static uint64_t
+ms_bz2_stream(FILE *in, const char *in_path, FILE *out)
+{
+	bz_stream bz;
+	memset(&bz, 0, sizeof(bz));
+	if (BZ2_bzCompressInit(&bz, 9, 0, 0) != BZ_OK)
+		gxz_die("cannot initialize the bzip2 encoder");
+	char *ibuf = malloc(MS_IO_CHUNK);
+	char *obuf = malloc(MS_IO_CHUNK);
+	if (ibuf == NULL || obuf == NULL)
+		gxz_die("out of memory");
+	uint64_t total = 0;
+	int action = BZ_RUN;
+	for (;;) {
+		if (action == BZ_RUN && bz.avail_in == 0) {
+			const size_t r = fread(ibuf, 1, MS_IO_CHUNK, in);
+			if (r == 0) {
+				if (ferror(in))
+					gxz_die("%s: read error", in_path);
+				action = BZ_FINISH;
+			}
+			total += r;
+			bz.next_in = ibuf;
+			bz.avail_in = (unsigned)r;
+		}
+		bz.next_out = obuf;
+		bz.avail_out = (unsigned)MS_IO_CHUNK;
+		const int rc = BZ2_bzCompress(&bz, action);
+		const size_t have = MS_IO_CHUNK - bz.avail_out;
+		if (have > 0 && fwrite(obuf, 1, have, out) != have)
+			gxz_die("write error: %s", strerror(errno));
+		if (rc == BZ_STREAM_END)
+			break;
+		if (rc != BZ_RUN_OK && rc != BZ_FINISH_OK)
+			gxz_die("bzip2 encoder error %d", rc);
+	}
+	BZ2_bzCompressEnd(&bz);
+	free(ibuf);
+	free(obuf);
+	return total;
+}
+#endif
+
+
+int
+gxz_raw_main(const gxz_opts *opts, const char *in_path, const char *out_path)
+{
+	FILE *in = strcmp(in_path, "-") == 0 ? stdin : fopen(in_path, "rb");
+	if (in == NULL)
+		gxz_die("%s: %s", in_path, strerror(errno));
+	FILE *out = strcmp(out_path, "-") == 0 ? stdout
+			: fopen(out_path, "wb");
+	if (out == NULL)
+		gxz_die("%s: %s", out_path, strerror(errno));
+	ms_xz_stream(in, in_path, out, opts);
+	if (in != stdin)
+		fclose(in);
+	if (out == stdout ? fflush(out) != 0 : fclose(out) != 0)
+		gxz_die("write error: %s", strerror(errno));
+	return 0;
+}
+
+
+/// Number of unitigs encoded by a mask and a join vector (the rule of
+/// the decoder, `kmercamel bms2unitigs`: BMSToUnitigs in src/bms.h): a
+/// unitig starts at every one of the mask that is the first of its run
+/// or has a one in the joins. Without joins it is the number of runs of
+/// ones. Both are one line over the digits 0 and 1; returns false if they
+/// are not (then nothing can be counted).
+static bool
+ms_count_unitigs(FILE *mask, FILE *joins, uint64_t *count)
+{
+	uint8_t *mb = malloc(MS_IO_CHUNK);
+	uint8_t *jb = malloc(MS_IO_CHUNK);
+	if (mb == NULL || jb == NULL)
+		gxz_die("out of memory");
+	uint64_t n = 0;
+	unsigned prev = 0;
+	bool ok = true;
+	bool ended = false; // the line feed has been seen
+	for (;;) {
+		const size_t r = fread(mb, 1, MS_IO_CHUNK, mask);
+		if (r == 0)
+			break;
+		if (joins != NULL && fread(jb, 1, r, joins) != r) {
+			ok = false;
+			break;
+		}
+		for (size_t i = 0; i < r; ++i) {
+			const unsigned m = mb[i];
+			const unsigned j = joins != NULL ? jb[i] : '0';
+			if (ended || ((m ^ '0') | (j ^ '0')) > 1) {
+				// Only a final line feed may follow the digits.
+				if (!ended && m == '\n' && (joins == NULL
+						|| j == '\n')) {
+					ended = true;
+					continue;
+				}
+				ok = false;
+				break;
+			}
+			const unsigned one = m & 1;
+			n += one & ((prev ^ 1) | (j & 1));
+			prev = one;
+		}
+		if (!ok)
+			break;
+	}
+	free(mb);
+	free(jb);
+	rewind(mask);
+	if (joins != NULL)
+		rewind(joins);
+	*count = n;
+	return ok;
+}
+
+
+/// Number of lines (a last line without a line feed counts).
+static uint64_t
+ms_count_lines(FILE *f)
+{
+	uint8_t *b = malloc(MS_IO_CHUNK);
+	if (b == NULL)
+		gxz_die("out of memory");
+	uint64_t n = 0;
+	uint8_t last = '\n';
+	for (;;) {
+		const size_t r = fread(b, 1, MS_IO_CHUNK, f);
+		if (r == 0)
+			break;
+		for (const uint8_t *q = b; (q = memchr(q, '\n',
+				(size_t)(b + r - q))) != NULL; ++q)
+			++n;
+		last = b[r - 1];
+	}
+	free(b);
+	rewind(f);
+	return n + (last != '\n');
+}
+
+
+enum { MS_SUPERSTR = 0, MS_MASK = 1, MS_JOINS = 2, MS_ABUND = 3, MS_NCOMP = 4 };
+
+// Role, codec and member suffix of the components, in the order of the
+// members. To add a component, add a role above, a row here and an
+// option in gxz.c.
+static const struct {
+	const char *role;
+	const char *cext;
+	bool bz2;
+} ms_components[MS_NCOMP] = {
+	{ "superstring", ".xz", false },
+	{ "mask", ".bz2", true },
+	{ "joins", ".bz2", true },
+	{ "abundances", ".bz2", true },
+};
+
+
+int
+gxz_ms_main(const gxz_opts *opts, const char *const paths[4],
+		const char *out_path)
+{
+#ifndef GXZ_HAVE_BZIP2
+	(void)opts; (void)paths; (void)out_path;
+	gxz_die("bms needs libbz2, which was not available at build time");
+#else
+	if (strcmp(out_path, "-") == 0)
+		gxz_die("bms cannot write to stdout (the archive is written "
+				"with seeks)");
+
+	// Open and check all components before any output is created.
+	FILE *in[MS_NCOMP];
+	char *name[MS_NCOMP];
+	uint64_t size[MS_NCOMP];
+	for (size_t c = 0; c < MS_NCOMP; ++c) {
+		in[c] = NULL;
+		name[c] = NULL;
+		size[c] = 0;
+		if (paths[c] == NULL)
+			continue;
+		if (strcmp(paths[c], out_path) == 0)
+			gxz_die("%s: the output would overwrite an input",
+					out_path);
+		in[c] = fopen(paths[c], "rb");
+		if (in[c] == NULL)
+			gxz_die("%s: %s", paths[c], strerror(errno));
+		struct stat st;
+		if (fstat(fileno(in[c]), &st) != 0 || !S_ISREG(st.st_mode))
+			gxz_die("%s: not a regular file", paths[c]);
+		size[c] = (uint64_t)st.st_size;
+		// Member: [dir/]<file name><.xz|.bz2>
+		const size_t nlen = strlen(paths[c]) + 8;
+		char *file = malloc(nlen);
+		if (file == NULL)
+			gxz_die("out of memory");
+		snprintf(file, nlen, "%s%s", paths[c], ms_components[c].cext);
+		name[c] = gxz_member_name(file, opts->dir);
+		free(file);
+		if (strlen(name[c]) > 100)
+			gxz_die("%s: member name longer than 100 bytes",
+					name[c]);
+		for (size_t d = 0; d < c; ++d)
+			if (name[d] != NULL && strcmp(name[d], name[c]) == 0)
+				gxz_die("%s and %s map to the same archive "
+					"member '%s'", paths[d], paths[c],
+					name[c]);
+	}
+	// Superstring, mask and joins describe the same positions.
+	for (size_t c = MS_MASK; c <= MS_JOINS; ++c)
+		if (in[c] != NULL && size[c] != size[MS_SUPERSTR])
+			gxz_die("%s (%llu bytes) and %s (%llu bytes) differ in "
+				"length: not the components of one BMS archive",
+				paths[MS_SUPERSTR],
+				(unsigned long long)size[MS_SUPERSTR], paths[c],
+				(unsigned long long)size[c]);
+	// One abundance per unitig.
+	if (in[MS_ABUND] != NULL) {
+		uint64_t unitigs;
+		if (!ms_count_unitigs(in[MS_MASK], in[MS_JOINS], &unitigs))
+			gxz_die("%s%s%s: not one line of 0/1 digits, the "
+				"unitigs cannot be counted for the check of "
+				"the abundances", paths[MS_MASK],
+				in[MS_JOINS] != NULL ? " or " : "",
+				in[MS_JOINS] != NULL ? paths[MS_JOINS] : "");
+		const uint64_t lines = ms_count_lines(in[MS_ABUND]);
+		if (lines != unitigs)
+			gxz_die("%s has %llu abundances, but the mask%s "
+				"encode%s %llu unitigs", paths[MS_ABUND],
+				(unsigned long long)lines,
+				in[MS_JOINS] != NULL ? " and the joins" : "",
+				in[MS_JOINS] != NULL ? "" : "s",
+				(unsigned long long)unitigs);
+	}
+
+	FILE *out = fopen(out_path, "wb");
+	if (out == NULL)
+		gxz_die("%s: %s", out_path, strerror(errno));
+
+	static const uint8_t zeros[1024];
+	uint8_t hdr[4096];
+	uint64_t tot_in = 0;
+	const double t_all = ms_now();
+	for (size_t c = 0; c < MS_NCOMP; ++c) {
+		if (in[c] == NULL)
+			continue;
+		// Header placeholder, stream, padding; then the header with
+		// the size of the stream.
+		const off_t hpos = ftello(out);
+		if (hpos < 0 || fwrite(zeros, 1, 512, out) != 512)
+			gxz_die("write error: %s", strerror(errno));
+		const double t0 = ms_now();
+		const uint64_t n = ms_components[c].bz2
+				? ms_bz2_stream(in[c], paths[c], out)
+				: ms_xz_stream(in[c], paths[c], out, opts);
+		const double t1 = ms_now();
+		if (n != size[c])
+			gxz_die("%s: changed while being read", paths[c]);
+		const off_t epos = ftello(out);
+		if (epos < 0)
+			gxz_die("write error: %s", strerror(errno));
+		const uint64_t csize = (uint64_t)(epos - hpos) - 512;
+		const size_t pad = (size_t)((512 - (csize & 511)) & 511);
+		if (fwrite(zeros, 1, pad, out) != pad)
+			gxz_die("write error: %s", strerror(errno));
+		if (gxz_tar_header(hdr, name[c], csize) != 512)
+			gxz_die("%s: unsupported member name", name[c]);
+		if (fseeko(out, hpos, SEEK_SET) != 0
+				|| fwrite(hdr, 1, 512, out) != 512
+				|| fseeko(out, 0, SEEK_END) != 0)
+			gxz_die("write error: %s", strerror(errno));
+		if (opts->verbose)
+			fprintf(stderr, "gxz: bms\t%s\t%s\t%s\tin=%llu\tout=%llu\t"
+				"time=%.3f s\n", ms_components[c].role, name[c],
+				ms_components[c].bz2 ? "bzip2-9" : "xz",
+				(unsigned long long)n,
+				(unsigned long long)csize, t1 - t0);
+		tot_in += n;
+		free(name[c]);
+		fclose(in[c]);
+	}
+	if (fwrite(zeros, 1, 1024, out) != 1024)
+		gxz_die("write error: %s", strerror(errno));
+	const off_t end = ftello(out);
+	if (fclose(out) != 0)
+		gxz_die("write error: %s", strerror(errno));
+	if (opts->verbose)
+		fprintf(stderr, "gxz: bms\ttotal\t-\t-\tin=%llu\tout=%llu\t"
+			"time=%.3f s\n", (unsigned long long)tot_in,
+			(unsigned long long)end, ms_now() - t_all);
+	return 0;
+#endif
+}

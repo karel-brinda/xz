@@ -2070,12 +2070,25 @@ if(XZ_TOOL_GXZ AND HAVE_ENCODERS)
         src/gxz/gxz_crc.c
         src/gxz/gxz_enc.c
         src/gxz/gxz_in.c
+        src/gxz/gxz_ms.c
         src/gxz/gxz_stock.c
     )
 
     target_include_directories(gxz PRIVATE src/liblzma/api)
     target_compile_definitions(gxz PRIVATE GXZ_HAVE_GENOME_ENGINE)
     target_link_libraries(gxz PRIVATE liblzma ZLIB::ZLIB Threads::Threads)
+
+    # MS data mode (--ms): the mask and the other bit vectors of a BMS
+    # archive are bzip2 streams written by the unmodified system libbz2
+    # (bzip2 licence, BSD-style). Without the library gxz is built
+    # without --ms.
+    find_package(BZip2)
+    if(BZIP2_FOUND)
+        target_compile_definitions(gxz PRIVATE GXZ_HAVE_BZIP2)
+        target_link_libraries(gxz PRIVATE BZip2::BZip2)
+    else()
+        message(STATUS "gxz: libbz2 not found, --ms is disabled")
+    endif()
 
     install(TARGETS gxz
             RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"

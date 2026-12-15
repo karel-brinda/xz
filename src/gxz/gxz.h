@@ -78,12 +78,24 @@ enum gxz_mode {
 	GXZ_MODE_FAST = 2,
 };
 
+/// Data mode: selects the input adapter (gxz.c, gxz_ms.c) and the encoder
+/// policy (the defaults in gxz_genome_open); it changes nothing in the
+/// LZMA2 coder or in the .xz serialization.
+enum gxz_data {
+	GXZ_DATA_PHYLO = 0, // ordered genome collection -> .tar.xz
+	GXZ_DATA_MS = 1,    // BMS components (masked superstrings)
+};
+
 typedef struct {
 	int threads;
 	int pool_threads; // threads of the engine's pool (calling thread included)
 	int level; // 0..9
 	enum gxz_mode mode;
+	enum gxz_data data;
 	enum gxz_engine engine;
+	// Raw stream: the archive is one .xz Stream of the bytes given to
+	// add_raw, without tar framing (no headers, padding or tar EOF).
+	bool raw;
 	const char *dir;      // archive directory prefix or NULL
 	uint64_t batch_bytes; // 0 = disabled
 	int verbose;
@@ -108,15 +120,37 @@ struct gxz_archive {
 	/// buffer is only valid during the call.
 	int (*add)(gxz_archive *a, const char *name,
 			const uint8_t *data, size_t len);
+	/// Raw streams only (opts->raw): append bytes as they are. The
+	/// buffer is only valid during the call; any byte values are
+	/// allowed, and the bytes may be given in pieces of any size.
+	int (*add_raw)(gxz_archive *a, const uint8_t *data, size_t len);
 	/// Compressed bytes produced so far, for soft size batching. Called
 	/// at genome boundaries with the batch limit: an engine that buffers
 	/// input encodes it first when the limit may have been reached, so
 	/// that the answer is exact near the limit and a lower bound
 	/// otherwise.
 	uint64_t (*emitted)(gxz_archive *a, uint64_t limit);
-	/// Write tar EOF, finish the .xz Stream, close the file, free.
+	/// Write tar EOF (not for raw streams), finish the .xz Stream and
+	/// free the instance. The output file stays open.
 	int (*finish)(gxz_archive *a);
 };
+
+/// Open an archive instance with the engine named in opts (gxz.c).
+gxz_archive *gxz_archive_open(FILE *out, const gxz_opts *opts);
+
+////////////////////////////////////////////////////////////////////////
+// MS data mode (gxz_ms.c)
+////////////////////////////////////////////////////////////////////////
+
+/// Pack BMS components into the BMS archive out_path (ustar of one .xz
+/// and up to three .bz2 streams). paths: superstring, mask, joins,
+/// abundances; the last two may be NULL.
+int gxz_ms_main(const gxz_opts *opts, const char *const paths[4],
+		const char *out_path);
+
+/// One file of raw bytes -> one .xz Stream (--raw; "-" = stdin/stdout).
+int gxz_raw_main(const gxz_opts *opts, const char *in_path,
+		const char *out_path);
 
 gxz_archive *gxz_stock_open(FILE *out, const gxz_opts *opts);
 gxz_archive *gxz_genome_open(FILE *out, const gxz_opts *opts);

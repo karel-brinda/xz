@@ -18,6 +18,7 @@ typedef struct {
 	uint8_t *obuf;
 	size_t obuf_size;
 	uint64_t emitted;
+	bool raw;
 } stock_archive;
 
 
@@ -66,6 +67,14 @@ stock_add(gxz_archive *a, const char *name, const uint8_t *data, size_t len)
 }
 
 
+static int
+stock_add_raw(gxz_archive *a, const uint8_t *data, size_t len)
+{
+	return len > 0 ? stock_code((stock_archive *)a, data, len, LZMA_RUN)
+			: 0;
+}
+
+
 static uint64_t
 stock_emitted(gxz_archive *a, uint64_t limit)
 {
@@ -79,7 +88,7 @@ stock_finish(gxz_archive *a)
 {
 	stock_archive *s = (stock_archive *)a;
 	static const uint8_t zeros[1024];
-	int ret = stock_code(s, zeros, sizeof(zeros), LZMA_RUN);
+	int ret = s->raw ? 0 : stock_code(s, zeros, sizeof(zeros), LZMA_RUN);
 	if (ret == 0)
 		ret = stock_code(s, NULL, 0, LZMA_FINISH);
 	lzma_end(&s->strm);
@@ -96,6 +105,8 @@ gxz_stock_open(FILE *out, const gxz_opts *opts)
 	if (s == NULL)
 		return NULL;
 	s->base.add = &stock_add;
+	s->base.add_raw = &stock_add_raw;
+	s->raw = opts->raw;
 	s->base.emitted = &stock_emitted;
 	s->base.finish = &stock_finish;
 	s->out = out;

@@ -600,7 +600,7 @@ enum { SEG_TEXT = 0, SEG_DNA = 1 };
 // Nearest-occurrence tables for novel DNA (see dt_gather): longest seed
 // and largest number of seed lengths.
 #define DNA_PL_N 64 // lengths below this get a block-local price
-#define DT_KMAX_MAX 13
+#define DT_KMAX_MAX 14
 #define DT_NK_MAX 10
 
 typedef struct {
@@ -751,6 +751,7 @@ typedef struct {
 	gxz_archive base_iface;
 	FILE *out;
 	int verbose;
+	bool raw; // raw stream: no tar EOF at the end
 
 	// Parameters
 	unsigned k;          // anchor k-mer length (bytes)
@@ -4524,20 +4525,13 @@ feed(genc *e, uint8_t type, const uint8_t *data, size_t n)
 
 #define DNA_LINE_MIN 64
 
+/// Classify lines and feed them: '>' headers and short lines are text,
+/// longer lines are DNA (their LF goes to the following text span). The
+/// classes only select the parser; every byte value is coded exactly.
 static int
-genc_add(gxz_archive *a, const char *name, const uint8_t *data, size_t len)
+feed_lines(genc *e, const uint8_t *data, size_t len)
 {
-	genc *e = (genc *)a;
-	const double t0 = now_sec();
-
-	++e->wave_members;
-	uint8_t *hdr = xmalloc(2048 + 2 * strlen(name));
-	const size_t hlen = gxz_tar_header(hdr, name, len);
-	int ret = feed(e, SEG_TEXT, hdr, hlen);
-	free(hdr);
-
-	// Classify payload lines: '>' headers and short lines are text,
-	// sequence lines are DNA (their LF goes to the following text span).
+	int ret = 0;
 	size_t p = 0;
 	while (ret == 0 && p < len) {
 		const uint8_t *nl = memchr(data + p, '\n', len - p);
@@ -4552,6 +4546,36 @@ genc_add(gxz_archive *a, const char *name, const uint8_t *data, size_t len)
 		}
 		p = next;
 	}
+	return ret;
+}
+
+
+/// Raw stream: bytes without tar framing (gxz_archive.add_raw).
+static int
+genc_add_raw(gxz_archive *a, const uint8_t *data, size_t len)
+{
+	genc *e = (genc *)a;
+	const double t0 = now_sec();
+	const int ret = feed_lines(e, data, len);
+	e->st.t_feed += now_sec() - t0;
+	return ret;
+}
+
+
+static int
+genc_add(gxz_archive *a, const char *name, const uint8_t *data, size_t len)
+{
+	genc *e = (genc *)a;
+	const double t0 = now_sec();
+
+	++e->wave_members;
+	uint8_t *hdr = xmalloc(2048 + 2 * strlen(name));
+	const size_t hlen = gxz_tar_header(hdr, name, len);
+	int ret = feed(e, SEG_TEXT, hdr, hlen);
+	free(hdr);
+
+	if (ret == 0)
+		ret = feed_lines(e, data, len);
 
 	if (ret == 0 && (len & 511) != 0) {
 		static const uint8_t zeros[512];
@@ -4604,7 +4628,7 @@ genc_finish(gxz_archive *a)
 	genc *e = (genc *)a;
 	lzenc *const z = &e->z0;
 	static const uint8_t zeros[1024];
-	int ret = feed(e, SEG_TEXT, zeros, sizeof(zeros));
+	int ret = e->raw ? 0 : feed(e, SEG_TEXT, zeros, sizeof(zeros));
 	if (ret == 0)
 		ret = run_wave(e);
 	if (ret == 0)
@@ -4741,11 +4765,44 @@ genc_finish(gxz_archive *a)
 }
 
 
-/// Tuning value: opts->tune[i] holds value + 1 (0 = preset default).
+/// Policies of the data modes: values that differ from the preset defaults
+/// set in gxz_genome_open, as (data mode, preset, tuning index, value).
+/// This table and the defaults in gxz_genome_open are the only places
+/// where encoder parameters are chosen. A data mode without rows here
+/// uses the defaults (the Phylo policy); an explicit --tune=IDX:VALUE
+/// overrides both. The tuning indices are those of the tune() calls in
+/// gxz_genome_open.
+static const struct {
+	enum gxz_data data;
+	enum gxz_mode mode;
+	int idx;
+	unsigned val;
+} mode_policy[] = {
+	// BMS superstrings. A superstring of k-mers has few repeats of k
+	// or more bases; its redundancy is in shorter repeats (17...30
+	// bases at k = 31: flanks shared by variants). The sparse index of
+	// Phylo --fast (a 16-mer at every 16th position, every 64th in the
+	// coarse pass) finds a repeat of L bases with probability about
+	// (L - 15) / 16; with a 16-mer at every 8th position all repeats
+	// of 23 or more bases are found.
+	{ GXZ_DATA_MS, GXZ_MODE_FAST, 1, 3 },  // fine grid: every 8th position
+	{ GXZ_DATA_MS, GXZ_MODE_FAST, 18, 3 }, // coarse grid: the same
+};
+
+
+/// Tuning value: opts->tune[i] holds value + 1 (0 = not given).
 static unsigned
 tune(const gxz_opts *o, int i, unsigned def)
 {
-	return o->tune[i] > 0 ? (unsigned)(o->tune[i] - 1) : def;
+	if (o->tune[i] > 0)
+		return (unsigned)(o->tune[i] - 1);
+	for (size_t j = 0; j < sizeof(mode_policy) / sizeof(mode_policy[0]);
+			++j)
+		if (mode_policy[j].data == o->data
+				&& mode_policy[j].mode == o->mode
+				&& mode_policy[j].idx == i)
+			return mode_policy[j].val;
+	return def;
 }
 
 
@@ -4763,6 +4820,8 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	lzenc *const z = &e->z0;
 	z->st = &e->st;
 	e->base_iface.add = &genc_add;
+	e->base_iface.add_raw = &genc_add_raw;
+	e->raw = opts->raw;
 	e->base_iface.emitted = &genc_emitted;
 	e->base_iface.finish = &genc_finish;
 	e->out = out;
