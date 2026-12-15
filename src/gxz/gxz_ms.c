@@ -35,9 +35,6 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 
-#ifdef GXZ_HAVE_BZIP2
-#	include <bzlib.h>
-#endif
 
 #define MS_IO_CHUNK ((size_t)1 << 22)
 
@@ -89,53 +86,6 @@ ms_xz_stream(FILE *in, const char *in_path, FILE *out, const gxz_opts *opts,
 }
 
 
-#ifdef GXZ_HAVE_BZIP2
-/// Stream a file through the unmodified libbz2 encoder with the settings
-/// of `bzip2 -9` (block size 900 k, default work factor): one standard
-/// .bz2 stream, byte-identical to the output of the bzip2 program of the
-/// same library version.
-static uint64_t
-ms_bz2_stream(FILE *in, const char *in_path, FILE *out)
-{
-	bz_stream bz;
-	memset(&bz, 0, sizeof(bz));
-	if (BZ2_bzCompressInit(&bz, 9, 0, 0) != BZ_OK)
-		gxz_die("cannot initialize the bzip2 encoder");
-	char *ibuf = malloc(MS_IO_CHUNK);
-	char *obuf = malloc(MS_IO_CHUNK);
-	if (ibuf == NULL || obuf == NULL)
-		gxz_die("out of memory");
-	uint64_t total = 0;
-	int action = BZ_RUN;
-	for (;;) {
-		if (action == BZ_RUN && bz.avail_in == 0) {
-			const size_t r = fread(ibuf, 1, MS_IO_CHUNK, in);
-			if (r == 0) {
-				if (ferror(in))
-					gxz_die("%s: read error", in_path);
-				action = BZ_FINISH;
-			}
-			total += r;
-			bz.next_in = ibuf;
-			bz.avail_in = (unsigned)r;
-		}
-		bz.next_out = obuf;
-		bz.avail_out = (unsigned)MS_IO_CHUNK;
-		const int rc = BZ2_bzCompress(&bz, action);
-		const size_t have = MS_IO_CHUNK - bz.avail_out;
-		if (have > 0 && fwrite(obuf, 1, have, out) != have)
-			gxz_die("write error: %s", strerror(errno));
-		if (rc == BZ_STREAM_END)
-			break;
-		if (rc != BZ_RUN_OK && rc != BZ_FINISH_OK)
-			gxz_die("bzip2 encoder error %d", rc);
-	}
-	BZ2_bzCompressEnd(&bz);
-	free(ibuf);
-	free(obuf);
-	return total;
-}
-#endif
 
 
 int
@@ -370,7 +320,7 @@ gxz_ms_main(const gxz_opts *opts, const char *const paths[4],
 			gxz_die("write error: %s", strerror(errno));
 		const double t0 = ms_now();
 		const uint64_t n = ms_components[c].bz2
-				? ms_bz2_stream(in[c], paths[c], out)
+				? gxz_bz2_stream(in[c], paths[c], out, opts->threads)
 				: ms_xz_stream(in[c], paths[c], out, opts,
 						c == MS_SUPERSTR);
 		const double t1 = ms_now();

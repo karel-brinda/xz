@@ -1,0 +1,73 @@
+#!/bin/sh
+# The .bz2 members of `gxz bms --fast -T<N>` (gxz_bz2.c: blocks compressed
+# in parallel and spliced) must be byte-identical to `bzip2 -9 -c` of the
+# component, whatever the thread count. Inputs are chosen around libbz2's
+# block-cutting rule: sizes at which a block is exactly full at the end of
+# the input, runs of 254-257 and multiples of 255 equal bytes, long
+# constant stretches (one block then covers up to 46 MB of input), random
+# bits, and every byte value.
+# Usage (from the xz-bact root): bz2_edge.sh [<gxz>]
+# Prints failures and "N/N passed"; exits 1 if any case failed.
+set -u
+g=${1:-xz-stage2-claude-fable-5.2-high/build/gxz}
+t=$(mktemp -d "${TMPDIR:-/tmp}/bz2_edge.XXXXXX") || exit 1
+trap 'rm -rf "$t"' EXIT
+pass=0; total=0
+
+gen() { # gen <kind> <bytes> -> $t/m.mask and a superstring of the same length
+	python3 -I - "$t/m" "$1" "$2" <<'EOF'
+import random, sys
+p, kind, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
+r = random.Random(n * 7 + len(kind))
+if kind == "rand":      # no long runs: one block byte per input byte
+    d = bytes(r.randrange(256) for _ in range(n))
+    d = bytes(b if i == 0 or b != d[i - 1] else b ^ 1 for i, b in enumerate(d))
+elif kind == "bits":    # random 0/1: short runs
+    d = bytes(r.choice(b"01") for _ in range(n))
+elif kind == "runs":    # runs of 250..260 and multiples of 255 equal bytes
+    out = bytearray()
+    while len(out) < n:
+        out += bytes([r.choice(b"01ACGT")]) * r.choice((250, 253, 254, 255, 256, 257, 258, 260, 510, 511, 765, 1, 2, 3, 4, 5))
+    d = bytes(out[:n])
+elif kind == "const":   # one byte value
+    d = b"0" * n
+elif kind == "mix":     # constant stretches between random bits
+    out = bytearray()
+    while len(out) < n:
+        out += b"1" * r.randrange(0, 3000000)
+        out += bytes(r.choice(b"01") for _ in range(r.randrange(0, 400000)))
+    d = bytes(out[:n])
+open(p + ".mask", "wb").write(d)
+open(p + ".superstr", "wb").write(b"A" * n)
+EOF
+}
+
+chk() { # chk <label>: all thread counts give the bytes of bzip2 -9
+	bzip2 -9 -c "$t/m.mask" > "$t/ref.bz2" || { echo "bzip2 failed"; exit 1; }
+	for T in 2 3 4 8; do
+		total=$((total + 1))
+		if "$g" bms --fast -T$T "$t/m.superstr" "$t/m.mask" "$t/o.bms" 2> "$t/err" \
+				&& tar -xOf "$t/o.bms" m.mask.bz2 | cmp -s - "$t/ref.bz2"; then
+			pass=$((pass + 1))
+		else
+			echo "FAIL  $1 -T$T: $(head -n 1 "$t/err")"
+		fi
+	done
+}
+
+# One block exactly full at, just before and just after the end of the input.
+for n in 899979 899980 899981 899982 899983 899984 899985 899986 1799960 1799962 1799963 1799964 1799966; do
+	gen rand $n; chk "rand n=$n"
+done
+for n in 0 1 2 3 4 5 254 255 256 257 510 511 1000 900000 5000000 12345678; do
+	gen bits $n; chk "bits n=$n"
+	gen runs $n; chk "runs n=$n"
+done
+for n in 229495150 229495155 229495160 46000000 100000000; do
+	gen const $n; chk "const n=$n"
+done
+gen mix 60000000; chk "mix n=60000000"
+gen rand 20000000; chk "rand n=20000000"
+
+echo "$pass/$total passed"
+[ "$pass" -eq "$total" ]

@@ -2067,6 +2067,7 @@ if(XZ_TOOL_GXZ AND HAVE_ENCODERS)
     add_executable(gxz
         src/gxz/gxz.c
         src/gxz/gxz.h
+        src/gxz/gxz_bz2.c
         src/gxz/gxz_crc.c
         src/gxz/gxz_enc.c
         src/gxz/gxz_in.c
