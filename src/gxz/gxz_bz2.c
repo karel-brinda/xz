@@ -28,10 +28,14 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define BZ_IO_CHUNK ((size_t)1 << 22)
 #define BZ_NBLOCK_MAX (100000U * 9 - 19) // libbz2: nblockMAX at block size 9
 #define BZ_MAX_THREADS 64
+// Input held for one round of blocks: a round is cut short when more is
+// buffered (one block of a constant input covers 46 MB).
+#define BZ_ROUND_BYTES ((size_t)256 << 20)
 
 
 /// One libbz2 stream for the whole file (what the bzip2 program does).
@@ -210,15 +214,29 @@ bz_splice(bitw *w, const bz_job *j, uint32_t *combined)
 }
 
 
+/// Write the complete bytes collected so far; the pending bits stay.
+static void
+bw_flush(bitw *w, FILE *out)
+{
+	if (w->len > 0 && fwrite(w->buf, 1, w->len, out) != w->len)
+		gxz_die("write error: %s", strerror(errno));
+	w->len = 0;
+}
+
+
 /// The stream of bz2_serial, block by block on up to nthreads threads.
-/// Returns false (with nothing written and the input rewound) if a
-/// consistency check failed.
+/// Returns false (with the output cut back to where the member started
+/// and the input rewound) if a consistency check failed.
 static bool
 bz2_parallel(FILE *in, const char *in_path, FILE *out, unsigned nthreads,
-		uint64_t *total_out)
+		uint64_t *total_out, uint64_t *blocks_out)
 {
+	const off_t start = ftello(out);
+	if (start < 0)
+		return false; // not seekable: one stream
 	bitw w;
 	memset(&w, 0, sizeof(w));
+	uint64_t blocks = 0;
 	bw_put(&w, 0x425A6839, 32); // "BZh9"
 	uint32_t combined = 0;
 	uint8_t *buf = NULL;
@@ -233,7 +251,7 @@ bz2_parallel(FILE *in, const char *in_path, FILE *out, unsigned nthreads,
 	for (;;) {
 		// Find the ends of the next blocks (bz_scan: what libbz2
 		// does with every input byte while it runs).
-		while (nb < nthreads) {
+		while (nb < nthreads && !(nb > 0 && fill > BZ_ROUND_BYTES)) {
 			if (scan == fill) {
 				if (eof)
 					break;
@@ -278,7 +296,7 @@ bz2_parallel(FILE *in, const char *in_path, FILE *out, unsigned nthreads,
 		}
 		bool final = false;
 		unsigned nr = nb;
-		if (nb < nthreads) { // end of the input
+		if (nb < nthreads && eof && scan == fill) { // end of the input
 			final = true;
 			if (st.nblock >= BZ_NBLOCK_MAX) {
 				// Full at the last byte: libbz2 closes the block
@@ -320,8 +338,12 @@ bz2_parallel(FILE *in, const char *in_path, FILE *out, unsigned nthreads,
 				ok = false;
 			free(jobs[i].out);
 		}
+		if (ok && getenv("GXZ_TEST_BZ2_FALLBACK") != NULL && blocks > 0)
+			ok = false; // test hook: exercise the fallback
+		blocks += nr;
 		if (!ok || final)
 			break;
+		bw_flush(&w, out);
 		// Keep the bytes after the last finished block.
 		const size_t done = bounds[nr];
 		memmove(buf, buf + done, fill - done);
@@ -337,11 +359,16 @@ bz2_parallel(FILE *in, const char *in_path, FILE *out, unsigned nthreads,
 		bw_put(&w, combined, 32);
 		if (w.nacc > 0)
 			bw_put(&w, 0, 8 - w.nacc);
-		if (fwrite(w.buf, 1, w.len, out) != w.len)
-			gxz_die("write error: %s", strerror(errno));
+		bw_flush(&w, out);
 		*total_out = total;
+		*blocks_out = blocks;
 	} else {
-		rewind(in);
+		// Cut the member back to its start and read the input again.
+		if (fflush(out) != 0 || fseeko(out, start, SEEK_SET) != 0
+				|| ftruncate(fileno(out), start) != 0
+				|| fseeko(in, 0, SEEK_SET) != 0)
+			gxz_die("%s: cannot restart the bzip2 member: %s",
+					in_path, strerror(errno));
 	}
 	free(w.buf);
 	return ok;
@@ -349,13 +376,15 @@ bz2_parallel(FILE *in, const char *in_path, FILE *out, unsigned nthreads,
 
 
 uint64_t
-gxz_bz2_stream(FILE *in, const char *in_path, FILE *out, int threads)
+gxz_bz2_stream(FILE *in, const char *in_path, FILE *out, int threads,
+		uint64_t *blocks)
 {
 	if (threads > BZ_MAX_THREADS)
 		threads = BZ_MAX_THREADS;
 	uint64_t total;
+	*blocks = 0;
 	if (threads > 1 && bz2_parallel(in, in_path, out, (unsigned)threads,
-			&total))
+			&total, blocks))
 		return total;
 	return bz2_serial(in, in_path, out);
 }

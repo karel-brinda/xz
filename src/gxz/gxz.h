@@ -179,9 +179,10 @@ int gxz_ms_main(const gxz_opts *opts, const char *const paths[4],
 
 /// The stream of `bzip2 -9` for a file, written to out by the unmodified
 /// libbz2 encoder; with threads > 1 block by block in parallel, with the
-/// same bytes (gxz_bz2.c). Returns the number of input bytes.
+/// same bytes (gxz_bz2.c). Returns the number of input bytes; *blocks is
+/// the number of blocks spliced by the parallel path (0: one stream).
 uint64_t gxz_bz2_stream(FILE *in, const char *in_path, FILE *out,
-		int threads);
+		int threads, uint64_t *blocks);
 
 /// One file of raw bytes -> one .xz Stream (--raw; "-" = stdin/stdout).
 int gxz_raw_main(const gxz_opts *opts, const char *in_path,

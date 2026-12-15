@@ -40,13 +40,35 @@ for ds in "$@"; do
 	f=$D/zenodo/$key.fa.xz
 	[ -s "$f" ] || { echo "missing $f" >&2; rc=1; continue; }
 	[ ! -s "$D/comp/$ds.superstr" ] || [ ! -s "$D/comp/$ds.mask" ] || { echo "have $ds"; continue; }
-	if xz-baseline/build/xz -dc "$f" | "$K" ms2mssep -s "$D/comp/$ds.superstr.tmp" -m "$D/comp/$ds.mask.tmp" - 2> "$D/comp/$ds.prep.log" \
-			&& [ -s "$D/comp/$ds.superstr.tmp" ]; then
-		mv "$D/comp/$ds.superstr.tmp" "$D/comp/$ds.superstr"
-		mv "$D/comp/$ds.mask.tmp" "$D/comp/$ds.mask"
-		echo "$ds $(wc -c < "$D/comp/$ds.superstr") bytes"
+	# Both stages of the pipe must succeed (a failed decode still lets
+	# ms2mssep write two line feeds), and the pair must be one line of
+	# bases and one line of 0/1 of the same length.
+	st=$D/comp/$ds.status
+	rm -f "$st"
+	{ xz-baseline/build/xz -dc "$f" || echo "xz failed" > "$st"; } \
+		| "$K" ms2mssep -s "$D/comp/$ds.superstr.tmp" -m "$D/comp/$ds.mask.tmp" - 2> "$D/comp/$ds.prep.log" \
+		|| echo "kmercamel failed" >> "$st"
+	ns=$(wc -c < "$D/comp/$ds.superstr.tmp" 2> /dev/null || echo 0)
+	nm=$(wc -c < "$D/comp/$ds.mask.tmp" 2> /dev/null || echo 0)
+	if [ -s "$st" ]; then
+		why=$(tr '\n' ' ' < "$st")
+	elif [ "$ns" -lt 2 ] || [ "$ns" != "$nm" ]; then
+		why="lengths: superstring $ns, mask $nm"
+	elif LC_ALL=C tr -d '01\n' < "$D/comp/$ds.mask.tmp" | head -c 1 | grep -q .; then
+		why="mask is not 0/1"
+	elif [ "$(LC_ALL=C tr -cd '\n' < "$D/comp/$ds.mask.tmp" | wc -c)" -ne 1 ]; then
+		why="mask is not one line"
 	else
-		echo "FAILED $ds" >&2; rm -f "$D/comp/$ds.superstr.tmp" "$D/comp/$ds.mask.tmp"; rc=1
+		why=
+	fi
+	rm -f "$st"
+	if [ -z "$why" ] && mv "$D/comp/$ds.superstr.tmp" "$D/comp/$ds.superstr" \
+			&& mv "$D/comp/$ds.mask.tmp" "$D/comp/$ds.mask"; then
+		echo "$ds $ns bytes"
+	else
+		echo "FAILED $ds: ${why:-rename}" >&2
+		rm -f "$D/comp/$ds.superstr.tmp" "$D/comp/$ds.mask.tmp" "$D/comp/$ds.superstr" "$D/comp/$ds.mask"
+		rc=1
 	fi
 done
 exit $rc

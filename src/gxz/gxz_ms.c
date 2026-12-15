@@ -319,8 +319,10 @@ gxz_ms_main(const gxz_opts *opts, const char *const paths[4],
 		if (hpos < 0 || fwrite(zeros, 1, 512, out) != 512)
 			gxz_die("write error: %s", strerror(errno));
 		const double t0 = ms_now();
+		uint64_t bzblocks = 0;
 		const uint64_t n = ms_components[c].bz2
-				? gxz_bz2_stream(in[c], paths[c], out, opts->threads)
+				? gxz_bz2_stream(in[c], paths[c], out, opts->threads,
+						&bzblocks)
 				: ms_xz_stream(in[c], paths[c], out, opts,
 						c == MS_SUPERSTR);
 		const double t1 = ms_now();
@@ -341,10 +343,13 @@ gxz_ms_main(const gxz_opts *opts, const char *const paths[4],
 			gxz_die("write error: %s", strerror(errno));
 		if (opts->verbose)
 			fprintf(stderr, "gxz: bms\t%s\t%s\t%s\tin=%llu\tout=%llu\t"
-				"time=%.3f s\n", ms_components[c].role, name[c],
-				ms_components[c].bz2 ? "bzip2-9" : "xz",
+				"time=%.3f s\tblocks=%llu%s\n", ms_components[c].role,
+				name[c], ms_components[c].bz2 ? "bzip2-9" : "xz",
 				(unsigned long long)n,
-				(unsigned long long)csize, t1 - t0);
+				(unsigned long long)csize, t1 - t0,
+				(unsigned long long)bzblocks,
+				!ms_components[c].bz2 ? " (n/a)" : bzblocks > 0
+				? " (parallel)" : " (one stream)");
 		tot_in += n;
 		free(name[c]);
 		fclose(in[c]);

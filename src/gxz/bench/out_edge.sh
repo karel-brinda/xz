@@ -108,6 +108,39 @@ for preset in --fast ""; do
 		ln w/x.superstr w/hard.out; bad "bms --raw $e: hard link to the input" bms $preset --raw $e w/x.superstr w/hard.out; rm w/hard.out
 	done
 	bad "phylo --raw: output is the input" phylo $preset --raw w/a.fa ./w/a.fa
+	# Standard input redirected from the output file.
+	total=$((total + 1))
+	if "$g" phylo $preset --raw --stock - w/a.fa < w/a.fa > stdout 2> err; then
+		echo "FAIL  --raw: stdin redirected from the output: accepted"
+	elif ! unchanged; then
+		echo "FAIL  --raw: stdin redirected from the output: input changed"
+	else
+		pass=$((pass + 1)); echo "ok    --raw: stdin redirected from the output ($(head -n 1 err | cut -c1-50))"
+	fi
+	total=$((total + 1))
+	if "$g" phylo $preset - w/list.txt < w/list.txt > stdout 2> err; then
+		echo "FAIL  phylo: list on stdin redirected from the output: accepted"
+	elif ! unchanged; then
+		echo "FAIL  phylo: list on stdin redirected from the output: input changed"
+	else
+		pass=$((pass + 1)); echo "ok    phylo: list on stdin redirected from the output"
+	fi
+	# A replaced archive keeps the permissions of the old one.
+	printf 'private\n' > w/priv.out; chmod 600 w/priv.out
+	total=$((total + 1))
+	if (umask 022; "$g" phylo $preset w/list.txt w/priv.out) 2> err \
+			&& [ "$(stat -f%Lp w/priv.out 2>/dev/null || stat -c%a w/priv.out)" = 600 ]; then
+		pass=$((pass + 1)); echo "ok    replaced archive keeps mode 600"
+	else
+		echo "FAIL  replaced archive: mode $(stat -f%Lp w/priv.out 2>/dev/null || stat -c%a w/priv.out)"
+	fi
+	rm -f w/priv.out
+	# Malformed thread counts are rejected before any output is opened.
+	for th in abc 1junk -1 "" 2.5 99999 +2; do
+		bad "phylo: --threads=$th" phylo $preset --threads="$th" w/list.txt w/old.out
+		bad "phylo: -T '$th'" phylo $preset -T "$th" w/list.txt w/old.out
+		bad "bms: -T '$th'" bms $preset -T "$th" w/x.superstr w/x.mask w/old.out
+	done
 done
 
 echo "$pass/$total passed"

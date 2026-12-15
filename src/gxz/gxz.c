@@ -218,6 +218,22 @@ parse_size_mb(const char *s)
 }
 
 
+/// Thread count: decimal digits only (0 = automatic), at most 64.
+static int
+parse_threads(const char *s)
+{
+	if (*s == '\0' || strlen(s) > 4)
+		gxz_die("invalid thread count: '%s'", s);
+	int v = 0;
+	for (const char *c = s; *c != '\0'; ++c) {
+		if (*c < '0' || *c > '9')
+			gxz_die("invalid thread count: '%s'", s);
+		v = v * 10 + (*c - '0');
+	}
+	return v;
+}
+
+
 // Returns the option argument for "-x VAL", "-xVAL", "--long VAL" or
 // "--long=VAL"; advances *i when the value is a separate argv element.
 static const char *
@@ -397,7 +413,8 @@ main(int argc, char **argv)
 			if (a[2] == '\0') {
 				no_more_opts = true;
 			} else if (long_opt(a, "--threads", &inl)) {
-				opts.threads = atoi(opt_arg(argc, argv, &i, inl));
+				opts.threads = parse_threads(
+						opt_arg(argc, argv, &i, inl));
 			} else if (long_opt(a, "--dir", &inl)
 					|| long_opt(a, "--prefix", &inl)) {
 				opts.dir = opt_arg(argc, argv, &i, inl);
@@ -468,7 +485,7 @@ main(int argc, char **argv)
 				const char *val = opt_arg(argc, argv, &i,
 						c[1] != '\0' ? c + 1 : NULL);
 				if (*c == 'T') {
-					opts.threads = atoi(val);
+					opts.threads = parse_threads(val);
 				} else if (*c == 'd') {
 					opts.dir = val;
 				} else if (*c == 'i') {

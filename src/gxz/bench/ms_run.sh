@@ -22,7 +22,10 @@
 # caps are requirements of the bms policy; generic and stock rows are
 # controls, and their overages are reported without failing the run.
 # MS_UNTIMED=1 runs without the timing wrapper and its lock (sizes and
-# checks only; several datasets can then run side by side).
+# checks only; several datasets can then run side by side; all times and
+# throughputs of such rows are NA). MS_THREADS=<N> runs -T<N> (bms policy
+# with the fast preset only); the size is then also tested against
+# 1.01 x the -T1 row of the same commit, policy and preset.
 set -u
 A=stage2-claude-fable-5.2-high
 OUT=benchmarking-files/$A
@@ -41,6 +44,7 @@ generic) extra=$gen;;
 stock) extra=--stock;;
 *) echo "unknown policy $policy" >&2; exit 2;;
 esac
+thr=${MS_THREADS:-1}
 mkdir -p "$D/out"
 res=$OUT/ms_results.tsv
 [ -s "$res" ] || printf 'datetime\thost\tcommit\tpolicy\tpreset\tthreads\tdataset\tsuperstr_bytes\tsuperstr_xz_bytes\tref\tref_bytes\tdelta_ref_pct\tb9_bytes\tdelta_b9_pct\tcap\tsuperstr_s\tsuperstr_MBps\tmask_bz2_bytes\tmask_s\tarchive_bytes\tctime_s\ttotal_MBps\tload1\tcmem_kb\tverify\n' > "$res"
@@ -50,19 +54,19 @@ nfail=0; nna=0; nok=0
 for ds in "$@"; do
 	p=$D/comp/$ds
 	[ -s "$p.superstr" ] && [ -s "$p.mask" ] || { echo "missing components of $ds" >&2; nfail=$((nfail + 1)); continue; }
-	exp=gxz.bms.$policy.$preset.t1.$ds.c.$commit
+	exp=gxz.bms.$policy.$preset.t$thr.$ds.c.$commit
 	j=; a=
 	[ ! -f "$p.joins" ] || j=$p.joins
 	[ ! -f "$p.abundances" ] || a=$p.abundances
-	err=$D/out/$ds.$policy.$preset.err
-	ar=$D/out/$ds.$policy.$preset.bms
+	err=$D/out/$ds.$policy.$preset.t$thr.err
+	ar=$D/out/$ds.$policy.$preset.t$thr.bms
 	rm -f "$ar"
 	if [ -n "${MS_UNTIMED:-}" ]; then
 		when=$(date '+%Y-%m-%d %H:%M:%S'); load1=NA; real=NA; rss=NA
-		XZ_OPT= XZ_DEFAULTS= "$bin" bms $flag $extra -T1 -v ${j:+-j "$j"} ${a:+-a "$a"} "$p.superstr" "$p.mask" "$ar" 2> "$err"
+		XZ_OPT= XZ_DEFAULTS= "$bin" bms $flag $extra -T$thr -v ${j:+-j "$j"} ${a:+-a "$a"} "$p.superstr" "$p.mask" "$ar" 2> "$err"
 		rc=$?
 	else
-		XZ_OPT= XZ_DEFAULTS= sh "$here/s2_timed.sh" $A "$exp" "$bin" bms $flag $extra -T1 -v ${j:+-j "$j"} ${a:+-a "$a"} "$p.superstr" "$p.mask" "$ar" 2> "$err"
+		XZ_OPT= XZ_DEFAULTS= sh "$here/s2_timed.sh" $A "$exp" "$bin" bms $flag $extra -T$thr -v ${j:+-j "$j"} ${a:+-a "$a"} "$p.superstr" "$p.mask" "$ar" 2> "$err"
 		rc=$?
 		row=$(grep "	$exp	" "$OUT/timings.tsv" | tail -n 1)
 		when=$(printf '%s' "$row" | cut -f1); load1=$(printf '%s' "$row" | cut -f2)
@@ -90,12 +94,21 @@ for ds in "$@"; do
 	else
 		rb=NA; dref=NA; cap=NA
 	fi
-	mbps=$(awk -v n="$sb" -v t="$xs" 'BEGIN{printf "%.2f", n / 1e6 / t}')
+	if [ -n "${MS_UNTIMED:-}" ]; then
+		xs=NA; ms=NA; mbps=NA
+	else
+		mbps=$(awk -v n="$sb" -v t="$xs" 'BEGIN{printf "%.2f", n / 1e6 / t}')
+	fi
+	# Threads: also within 1.01 x the size at -T1 (last such row).
+	if [ "$thr" != 1 ] && [ "$cap" != OVER ]; then
+		t1=$(awk -F'\t' -v c="$commit" -v p="$policy" -v q="$preset" -v d="$ds" '$3 == c && $4 == p && $5 == q && $6 == 1 && $7 == d && $9 != "NA" { v = $9 } END { print v }' "$res")
+		if [ -z "$t1" ]; then cap=NA; elif [ $((xb * 100)) -gt $((t1 * 101)) ]; then cap=OVER; fi
+	fi
 	tin=$sb
 	for c in mask joins abundances; do [ ! -f "$p.$c" ] || tin=$((tin + $(sz "$p.$c"))); done
 	if [ "$real" = NA ]; then tmbps=NA; else tmbps=$(awk -v n="$tin" -v t="$real" 'BEGIN{printf "%.2f", n / 1e6 / t}'); fi
 	REF=$(printf '%s' "$ref" | tr 'a-z' 'A-Z')
-	printf '%s\t%s\t%s\t%s\t%s\t1\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$when" "$(hostname -s)" "$commit" "$policy" "$preset" "$ds" "$sb" "$xb" "$REF" "$rb" "$dref" "$b9" "$db9" "$cap" "$xs" "$mbps" "$mb" "$ms" "$ab" "$real" "$tmbps" "$load1" "$rss" "$ok" >> "$res"
+	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$when" "$(hostname -s)" "$commit" "$policy" "$preset" "$thr" "$ds" "$sb" "$xb" "$REF" "$rb" "$dref" "$b9" "$db9" "$cap" "$xs" "$mbps" "$mb" "$ms" "$ab" "$real" "$tmbps" "$load1" "$rss" "$ok" >> "$res"
 	tail -n 1 "$res"
 	if [ "$ok" != OK ]; then
 		nfail=$((nfail + 1))

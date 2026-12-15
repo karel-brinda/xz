@@ -51,8 +51,14 @@ void
 gxz_input_register(const char *path)
 {
 	struct stat st;
-	if (strcmp(path, "-") == 0 || stat(path, &st) != 0)
-		return; // stdin, or missing: reported when it is opened
+	if (strcmp(path, "-") == 0) {
+		// Standard input redirected from a regular file counts.
+		if (fstat(STDIN_FILENO, &st) != 0 || !S_ISREG(st.st_mode))
+			return;
+		path = "(standard input)";
+	} else if (stat(path, &st) != 0) {
+		return; // missing: reported when it is opened
+	}
 	if (nins == ins_cap) {
 		ins_cap = ins_cap * 2 + 64;
 		ins = realloc(ins, ins_cap * sizeof(in_id));
@@ -116,7 +122,12 @@ gxz_out_open(const char *path)
 		atexit(&out_cleanup);
 		cleanup_set = true;
 	}
-	const int fd = open(cur_tmp, O_WRONLY | O_CREAT | O_EXCL, 0666);
+	// A replacement never has wider permissions than the file it
+	// replaces (a new file gets the usual 0666 under the umask).
+	const mode_t mode = exists ? (st.st_mode & 0777) : 0666;
+	const int fd = open(cur_tmp, O_WRONLY | O_CREAT | O_EXCL, mode);
+	if (fd >= 0 && exists)
+		fchmod(fd, mode); // exactly the old mode, whatever the umask
 	if (fd < 0) {
 		const int err = errno;
 		free(cur_tmp);

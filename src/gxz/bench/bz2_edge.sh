@@ -63,11 +63,42 @@ for n in 0 1 2 3 4 5 254 255 256 257 510 511 1000 900000 5000000 12345678; do
 	gen bits $n; chk "bits n=$n"
 	gen runs $n; chk "runs n=$n"
 done
-for n in 229495150 229495155 229495160 46000000 100000000; do
+# A constant input fills a block after ceil(899981 / 5) * 255 = 45,899,235
+# bytes: that length and twice it, each +-1 (round boundaries at -T2).
+for n in 45899234 45899235 45899236 91798469 91798470 91798471 229495150 229495155 229495160 100000000; do
 	gen const $n; chk "const n=$n"
 done
 gen mix 60000000; chk "mix n=60000000"
 gen rand 20000000; chk "rand n=20000000"
+
+# The parallel path must really be taken: -v reports the spliced blocks.
+total=$((total + 1))
+"$g" bms --fast -T4 -v "$t/m.superstr" "$t/m.mask" "$t/o.bms" 2> "$t/err"
+nb=$(grep "bms	mask	" "$t/err" | sed -e 's/.*blocks=\([0-9]*\).*/\1/')
+if grep "bms	mask	" "$t/err" | grep -q "(parallel)" && [ "${nb:-0}" -ge 20 ]; then
+	pass=$((pass + 1)); echo "ok    parallel path taken: $nb blocks spliced"
+else
+	echo "FAIL  parallel path not taken: $(grep "bms	mask	" "$t/err")"
+fi
+# ... and at -T1 it is not.
+total=$((total + 1))
+"$g" bms --fast -T1 -v "$t/m.superstr" "$t/m.mask" "$t/o.bms" 2> "$t/err"
+if grep "bms	mask	" "$t/err" | grep -q "blocks=0 (one stream)"; then
+	pass=$((pass + 1)); echo "ok    -T1: one libbz2 stream"
+else
+	echo "FAIL  -T1: $(grep "bms	mask	" "$t/err")"
+fi
+# Forced fallback after the first round (test hook): the member is cut
+# back and rewritten as one stream, with the same bytes.
+total=$((total + 1))
+if GXZ_TEST_BZ2_FALLBACK=1 "$g" bms --fast -T4 -v "$t/m.superstr" "$t/m.mask" "$t/o.bms" 2> "$t/err" \
+		&& grep "bms	mask	" "$t/err" | grep -q "blocks=0 (one stream)" \
+		&& tar -xOf "$t/o.bms" m.mask.bz2 | cmp -s - "$t/ref.bz2" \
+		&& tar -tf "$t/o.bms" > /dev/null; then
+	pass=$((pass + 1)); echo "ok    forced fallback: one stream, same bytes"
+else
+	echo "FAIL  forced fallback: $(grep "bms	mask	" "$t/err")"
+fi
 
 echo "$pass/$total passed"
 [ "$pass" -eq "$total" ]
