@@ -4861,14 +4861,17 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 				"waves (larger output than at -T1)\n");
 		e->dna_dp = false;
 	}
-	e->dt_kmax = tune(opts, 33, 12);
+	// Longest seed: 13 bases (table of 4^13 entries, 256 MiB). With 12
+	// (64 MiB) the full dustbin_01 was +1.03% above B9 at 00cb47f2; on
+	// its mid-collection prefix 13 gives +0.18% against +0.46%.
+	e->dt_kmax = tune(opts, 33, 13);
 	// Seed lengths with a table of their own, as a bit mask (bit k);
 	// kmax - 2, kmax - 1 and kmax share the big table.
-	// Default: 4 only (with kmax = 12: seeds of 4, 10, 11 and 12
-	// bases); --small: 4...9. The tables of 5...9 change the size by
+	// Default: 4 only (with kmax = 13: seeds of 4, 11, 12 and 13
+	// bases); --small: 4...10. The tables of 5...9 change the size by
 	// -0.1...+0.1% on the development prefixes and cost a third of the
 	// parse time.
-	const unsigned ksmask = tune(opts, 34, small ? 0x3F0 : 0x10);
+	const unsigned ksmask = tune(opts, 34, small ? 0x7F0 : 0x10);
 	e->dt_nsm = 0;
 	for (unsigned k = 3; k + 3 <= e->dt_kmax && k < 16; ++k)
 		if (ksmask & (1U << k))
@@ -4879,7 +4882,7 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	// parser from dna_anchor bytes on are kept as they are (0: only
 	// literal runs are parsed).
 	e->dna_dp_min = tune(opts, 35, 1);
-	e->dna_nice = tune(opts, 36, 32);
+	e->dna_nice = tune(opts, 36, 64);
 	e->dk_ins = tune(opts, 37, 1);
 	e->dna_anchor = tune(opts, 38, 32);
 	e->dna_lr = tune(opts, 39, 1) != 0;
