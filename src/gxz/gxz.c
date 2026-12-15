@@ -337,18 +337,6 @@ loader_side(void *vp)
 }
 
 
-static FILE *
-open_out(const char *path)
-{
-	if (strcmp(path, "-") == 0)
-		return stdout;
-	FILE *f = fopen(path, "wb");
-	if (f == NULL)
-		gxz_die("%s: %s", path, strerror(errno));
-	return f;
-}
-
-
 int
 main(int argc, char **argv)
 {
@@ -368,6 +356,7 @@ main(int argc, char **argv)
 	bool have_i = false;
 	bool no_more_opts = false;
 	const char *ms_paths[4] = { NULL, NULL, NULL, NULL };
+	const char *list_path = NULL;
 
 	// Command: the first argument. Without one the arguments are those
 	// of `gxz phylo` (the command line of Stage 1).
@@ -540,11 +529,19 @@ main(int argc, char **argv)
 			return 2;
 		}
 		read_list(pos.v[0], &inputs);
+		list_path = pos.v[0];
 		out_path = pos.v[1];
 	}
 
 	if (opts.dir != NULL && opts.dir[0] == '\0')
 		opts.dir = NULL;
+
+	// No output may be one of the inputs (checked in gxz_out_open, before
+	// anything is truncated): the list and every genome file.
+	if (list_path != NULL)
+		gxz_input_register(list_path);
+	for (size_t k = 0; k < inputs.n; ++k)
+		gxz_input_register(inputs.v[k]);
 
 	// Two inputs must not map to the same archive member (the batch
 	// number is not part of the comparison: order is global). Checked
@@ -638,10 +635,7 @@ main(int argc, char **argv)
 			if (ar->finish(ar) != 0)
 				gxz_die("write error");
 			ar = NULL;
-			if (out != stdout && fclose(out) != 0)
-				gxz_die("write error: %s", strerror(errno));
-			if (out == stdout && fflush(out) != 0)
-				gxz_die("write error: %s", strerror(errno));
+			gxz_out_close(out);
 			out = NULL;
 		}
 
@@ -655,7 +649,7 @@ main(int argc, char **argv)
 					gxz_die("out of memory");
 				snprintf(batch_path, plen + 32, "%s__%04u.tar.xz",
 						prefix, batch_no);
-				out = open_out(batch_path);
+				out = gxz_out_open(batch_path);
 				if (dir_base != NULL) {
 					free(batch_dir);
 					const size_t dlen = strlen(dir_base);
@@ -666,7 +660,7 @@ main(int argc, char **argv)
 							dir_base, batch_no);
 				}
 			} else {
-				out = open_out(out_path);
+				out = gxz_out_open(out_path);
 			}
 			ar = gxz_archive_open(out, &opts);
 			if (ar == NULL)
@@ -679,10 +673,8 @@ main(int argc, char **argv)
 				if (ar->finish(ar) != 0)
 					gxz_die("write error");
 				ar = NULL;
-				if (out != stdout && fclose(out) != 0)
-					gxz_die("write error: %s", strerror(errno));
-				if (out == stdout && fflush(out) != 0)
-					gxz_die("write error: %s", strerror(errno));
+				gxz_out_close(out);
+				out = NULL;
 			}
 			break;
 		}
@@ -726,11 +718,9 @@ main(int argc, char **argv)
 	}
 
 	if (ret != 0) {
-		// Do not leave a truncated archive behind.
-		if (out != NULL && out != stdout) {
-			fclose(out);
-			remove(batching ? batch_path : out_path);
-		}
+		// Do not leave a truncated archive behind (an archive that
+		// was there before stays as it was).
+		gxz_out_discard(out);
 		return ret;
 	}
 

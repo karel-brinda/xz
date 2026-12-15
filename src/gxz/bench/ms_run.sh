@@ -20,9 +20,10 @@ mkdir -p "$D/out"
 res=$OUT/ms_results.tsv
 [ -s "$res" ] || printf 'datetime\thost\tcommit\tpolicy\tpreset\tthreads\tdataset\tsuperstr_bytes\tsuperstr_xz_bytes\tb9_bytes\tdelta_b9_pct\tcap\tsuperstr_s\tsuperstr_MBps\tmask_bz2_bytes\tmask_s\tarchive_bytes\tctime_s\tload1\tcmem_kb\tverify\n' > "$res"
 sz() { stat -f%z "$1" 2>/dev/null || stat -c%s "$1"; }
+nfail=0; nna=0; nok=0
 for ds in "$@"; do
 	p=$D/comp/$ds
-	[ -s "$p.superstr" ] || { echo "missing $p.superstr" >&2; continue; }
+	[ -s "$p.superstr" ] || { echo "missing $p.superstr" >&2; nfail=$((nfail + 1)); continue; }
 	exp=gxz.bms.$policy.fast.t1.$ds.c.$commit
 	j=; a=
 	[ ! -f "$p.joins" ] || j=$p.joins
@@ -45,6 +46,7 @@ for ds in "$@"; do
 	b9f=$D/ref/b9_$ds.superstr.xz
 	if [ $rc -ne 0 ] || [ ! -s "$ar" ]; then
 		printf '%s\t%s\t%s\t%s\tfast\t1\t%s\t%s\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\t%s\tNA\tFAIL(rc=%s)\n' "$when" "$(hostname -s)" "$commit" "$policy" "$ds" "$sb" "$load1" "$rc" >> "$res"
+		nfail=$((nfail + 1))
 		continue
 	fi
 	if [ "$policy" = bms ]; then
@@ -69,4 +71,14 @@ for ds in "$@"; do
 	mbps=$(awk -v n="$sb" -v t="$xs" 'BEGIN{printf "%.1f", n / 1e6 / t}')
 	printf '%s\t%s\t%s\t%s\tfast\t1\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$when" "$(hostname -s)" "$commit" "$policy" "$ds" "$sb" "$xb" "$b9" "$d" "$cap" "$xs" "$mbps" "$mb" "$ms" "$ab" "$real" "$load1" "$rss" "$ok" >> "$res"
 	tail -n 1 "$res"
+	if [ "$ok" != OK ] || [ "$cap" = OVER ]; then
+		nfail=$((nfail + 1))
+	elif [ "$cap" = NA ]; then
+		nna=$((nna + 1))
+	else
+		nok=$((nok + 1))
+	fi
 done
+echo "ms_run: $policy at $commit: $nok passed, $nfail failed, $nna without a reference" >&2
+[ "$nfail" -eq 0 ] || exit 1
+[ "$nna" -eq 0 ] || exit 3

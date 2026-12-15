@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 GXZ, XZ, WORK = sys.argv[1], sys.argv[2], sys.argv[3]
 THREADS = [int(t) for t in sys.argv[4:]] or [1, 4, 8]
@@ -129,7 +130,11 @@ def wrap(seq, width, eol=b"\n"):
 
 
 def main():
-    shutil.rmtree(WORK, ignore_errors=True)
+    # A fresh directory inside the caller's work directory, which is
+    # never deleted itself.
+    global WORK
+    os.makedirs(WORK, exist_ok=True)
+    WORK = tempfile.mkdtemp(prefix="edge.", dir=WORK)
     os.makedirs(os.path.join(WORK, "in"))
     rng = random.Random(20261129)
     genome = bytes(rng.choice(b"ACGT") for _ in range(180000))
@@ -256,6 +261,22 @@ def main():
     out = os.path.join(WORK, "missing.tar.xz")
     r = run(["-o", out, inputs[0], os.path.join(WORK, "does-not-exist.fa")])
     check(r.returncode != 0 and not os.path.exists(out), "missing input fails without output")
+    # gzip: zero padding after the last member is accepted, any other
+    # trailing byte (such as the first byte of a cut second member) is not
+    gz = gzip.compress(b">g\n" + genome[:5000] + b"\n")
+    for label, tail, ok in (("zero padding", b"\0" * 512, True),
+                            ("first byte of a second member", b"\x1f", False),
+                            ("trailing text", b"x", False),
+                            ("second member", gzip.compress(b">h\nACGT\n"), True)):
+        p = os.path.join(WORK, "in", "tail.fa.gz")
+        open(p, "wb").write(gz + tail)
+        out = os.path.join(WORK, "tail.tar.xz")
+        if os.path.exists(out):
+            os.remove(out)
+        r = run(["-o", out, p])
+        check((r.returncode == 0 and os.path.exists(out)) if ok
+              else (r.returncode != 0 and not os.path.exists(out)),
+              f"gzip followed by {label}: {'accepted' if ok else 'rejected without output'}")
 
     # full disk extraction with tar -xf
     out = os.path.join(WORK, "disk.tar.xz")
@@ -271,6 +292,7 @@ def main():
     digest = hashlib.sha256(expect(inputs, "")).hexdigest()[:16]
     print(f"edge suite: {checks - len(failures)}/{checks} checks passed "
           f"(threads {THREADS}, reference tar sha256 {digest})")
+    shutil.rmtree(WORK, ignore_errors=True)
     sys.exit(1 if failures else 0)
 
 

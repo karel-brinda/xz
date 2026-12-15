@@ -139,15 +139,12 @@ gxz_raw_main(const gxz_opts *opts, const char *in_path, const char *out_path)
 	FILE *in = strcmp(in_path, "-") == 0 ? stdin : fopen(in_path, "rb");
 	if (in == NULL)
 		gxz_die("%s: %s", in_path, strerror(errno));
-	FILE *out = strcmp(out_path, "-") == 0 ? stdout
-			: fopen(out_path, "wb");
-	if (out == NULL)
-		gxz_die("%s: %s", out_path, strerror(errno));
+	gxz_input_register(in_path);
+	FILE *out = gxz_out_open(out_path);
 	ms_xz_stream(in, in_path, out, opts);
 	if (in != stdin)
 		fclose(in);
-	if (out == stdout ? fflush(out) != 0 : fclose(out) != 0)
-		gxz_die("write error: %s", strerror(errno));
+	gxz_out_close(out);
 	return 0;
 }
 
@@ -199,6 +196,8 @@ ms_count_unitigs(FILE *mask, FILE *joins, uint64_t *count)
 	}
 	free(mb);
 	free(jb);
+	if (ferror(mask) || (joins != NULL && ferror(joins)))
+		gxz_die("read error while counting the unitigs");
 	rewind(mask);
 	if (joins != NULL)
 		rewind(joins);
@@ -207,27 +206,52 @@ ms_count_unitigs(FILE *mask, FILE *joins, uint64_t *count)
 }
 
 
-/// Number of lines (a last line without a line feed counts).
-static uint64_t
-ms_count_lines(FILE *f)
+/// Number of abundances: integers separated by white space, each with an
+/// optional minus sign and 1 to 18 digits, as `kmercamel bms2unitigs`
+/// reads them (IntegerReader in src/bms.h). Returns false if anything else
+/// is in the file.
+static bool
+ms_count_integers(FILE *f, const char *path, uint64_t *count)
 {
 	uint8_t *b = malloc(MS_IO_CHUNK);
 	if (b == NULL)
 		gxz_die("out of memory");
 	uint64_t n = 0;
-	uint8_t last = '\n';
+	int digits = -1; // -1: between numbers; 0: after a minus sign
+	bool ok = true;
 	for (;;) {
 		const size_t r = fread(b, 1, MS_IO_CHUNK, f);
 		if (r == 0)
 			break;
-		for (const uint8_t *q = b; (q = memchr(q, '\n',
-				(size_t)(b + r - q))) != NULL; ++q)
-			++n;
-		last = b[r - 1];
+		for (size_t i = 0; ok && i < r; ++i) {
+			const uint8_t c = b[i];
+			if (c >= '0' && c <= '9') {
+				if (digits < 0)
+					digits = 0;
+				if (++digits > 18)
+					ok = false;
+			} else if (c == ' ' || (c >= '\t' && c <= '\r')) {
+				if (digits == 0)
+					ok = false; // a minus sign alone
+				n += digits > 0;
+				digits = -1;
+			} else if (c == '-' && digits < 0) {
+				digits = 0;
+			} else {
+				ok = false;
+			}
+		}
+		if (!ok)
+			break;
 	}
+	if (ferror(f))
+		gxz_die("%s: read error", path);
 	free(b);
 	rewind(f);
-	return n + (last != '\n');
+	if (digits == 0)
+		ok = false;
+	*count = n + (digits > 0);
+	return ok;
 }
 
 
@@ -270,9 +294,7 @@ gxz_ms_main(const gxz_opts *opts, const char *const paths[4],
 		size[c] = 0;
 		if (paths[c] == NULL)
 			continue;
-		if (strcmp(paths[c], out_path) == 0)
-			gxz_die("%s: the output would overwrite an input",
-					out_path);
+		gxz_input_register(paths[c]);
 		in[c] = fopen(paths[c], "rb");
 		if (in[c] == NULL)
 			gxz_die("%s: %s", paths[c], strerror(errno));
@@ -314,7 +336,10 @@ gxz_ms_main(const gxz_opts *opts, const char *const paths[4],
 				"the abundances", paths[MS_MASK],
 				in[MS_JOINS] != NULL ? " or " : "",
 				in[MS_JOINS] != NULL ? paths[MS_JOINS] : "");
-		const uint64_t lines = ms_count_lines(in[MS_ABUND]);
+		uint64_t lines;
+		if (!ms_count_integers(in[MS_ABUND], paths[MS_ABUND], &lines))
+			gxz_die("%s: not a list of integers separated by white "
+				"space", paths[MS_ABUND]);
 		if (lines != unitigs)
 			gxz_die("%s has %llu abundances, but the mask%s "
 				"encode%s %llu unitigs", paths[MS_ABUND],
@@ -324,9 +349,7 @@ gxz_ms_main(const gxz_opts *opts, const char *const paths[4],
 				(unsigned long long)unitigs);
 	}
 
-	FILE *out = fopen(out_path, "wb");
-	if (out == NULL)
-		gxz_die("%s: %s", out_path, strerror(errno));
+	FILE *out = gxz_out_open(out_path);
 
 	static const uint8_t zeros[1024];
 	uint8_t hdr[4096];
@@ -373,8 +396,7 @@ gxz_ms_main(const gxz_opts *opts, const char *const paths[4],
 	if (fwrite(zeros, 1, 1024, out) != 1024)
 		gxz_die("write error: %s", strerror(errno));
 	const off_t end = ftello(out);
-	if (fclose(out) != 0)
-		gxz_die("write error: %s", strerror(errno));
+	gxz_out_close(out);
 	if (opts->verbose)
 		fprintf(stderr, "gxz: bms\ttotal\t-\t-\tin=%llu\tout=%llu\t"
 			"time=%.3f s\n", (unsigned long long)tot_in,

@@ -7,6 +7,9 @@
 # Reference: B9 (benchmarking-files/baseline/baseline_<ds>.tar.xz) for fast
 # and default; BMM (benchmarking-files/baseline-bmm/bmm_<ds>.tar.xz) for
 # small, reported as "NA" while that archive does not exist.
+# Exit status: 0 if every row passed (verified, one dictionary reset, within
+# the cap), 1 if any row failed, 3 if none failed but a cap could not be
+# judged for lack of the reference archive.
 # One TSV row per run is appended to
 # benchmarking-files/stage2-claude-fable-5.2-high/results.tsv.
 set -u
@@ -24,6 +27,7 @@ esac
 [ -x "$OUT/lzstat" ] || cc -O2 -o "$OUT/lzstat" "$here/lzstat.c" -lm || exit 1
 res=$OUT/results.tsv
 [ -s "$res" ] || printf 'datetime\thost\tcommit\tmode\tthreads\tdataset\tgenomes\tctime_s\tload1\tgenomes_per_s\tcmem_kb\tbytes\tb9_bytes\tdelta_b9_pct\tref\tref_bytes\tdelta_ref_pct\tcap\tverify\tdict_resets\n' > "$res"
+nfail=0; nna=0; nok=0
 for ds in "$@"; do
 	case $ds in
 	mpneumo) list=mpneumo_01; dir=mycoplasma_pneumoniae__01;;
@@ -33,12 +37,12 @@ for ds in "$@"; do
 	ecoli) list=ecoli_23; dir=escherichia_coli__23;;
 	kpneumo) list=kpneumo_04; dir=klebsiella_pneumoniae__04;;
 	dustbin) list=dustbin_01; dir=dustbin__01;;
-	*) echo "unknown dataset $ds" >&2; continue;;
+	*) echo "unknown dataset $ds" >&2; nfail=$((nfail + 1)); continue;;
 	esac
 	ar=$OUT/gxz_${mode}_t${thr}_$ds.tar.xz
 	exp=gxz.phylo.$mode.t$thr.$ds.c.$commit
 	rm -f "$ar"
-	XZ_OPT= XZ_DEFAULTS= sh "$here/s2_timed.sh" $A "$exp" "$bin" --phylo $flag -T"$thr" -d "$dir" "benchmarking-files/$list.list" "$ar" 2> "$OUT/last_run.err"
+	XZ_OPT= XZ_DEFAULTS= sh "$here/s2_timed.sh" $A "$exp" "$bin" phylo $flag -T"$thr" -d "$dir" "benchmarking-files/$list.list" "$ar" 2> "$OUT/last_run.err"
 	rc=$?
 	row=$(grep "	$exp	" "$OUT/timings.tsv" | tail -n 1)
 	when=$(printf '%s' "$row" | cut -f1); load1=$(printf '%s' "$row" | cut -f2)
@@ -46,6 +50,7 @@ for ds in "$@"; do
 	n=$(grep -c . "benchmarking-files/$list.list")
 	if [ $rc -ne 0 ] || [ ! -s "$ar" ]; then
 		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\tNA\t%s\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tFAIL(rc=%s)\tNA\n' "$when" "$(hostname -s)" "$commit" "$mode" "$thr" "$ds" "$n" "$load1" "$rc" >> "$res"
+		nfail=$((nfail + 1))
 		continue
 	fi
 	if v=$(sh "$here/verify.sh" "$ds" "$ar" 2>&1); then ok=OK; else ok="FAIL($v)"; fi
@@ -65,4 +70,17 @@ for ds in "$@"; do
 	db9=$(awk -v a="$bytes" -v b="$b9" 'BEGIN{printf "%+.3f", (a / b - 1) * 100}')
 	gps=$(awk -v n="$n" -v t="$real" 'BEGIN{printf "%.1f", n / t}')
 	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$when" "$(hostname -s)" "$commit" "$mode" "$thr" "$ds" "$n" "$real" "$load1" "$gps" "$rss" "$bytes" "$b9" "$db9" "$ref" "$rb" "$dref" "$cap" "$ok" "$dr" | tee -a "$res"
+	# A row fails when the archive does not verify, has other than one
+	# dictionary reset or is over its cap; without the reference archive
+	# (BMM) the cap is unjudged.
+	if [ "$ok" != OK ] || [ "$dr" != 1 ] || [ "$cap" = OVER ]; then
+		nfail=$((nfail + 1))
+	elif [ "$cap" = NA ]; then
+		nna=$((nna + 1))
+	else
+		nok=$((nok + 1))
+	fi
 done
+echo "s2_run: $mode -T$thr at $commit: $nok passed, $nfail failed, $nna without a reference" >&2
+[ "$nfail" -eq 0 ] || exit 1
+[ "$nna" -eq 0 ] || exit 3

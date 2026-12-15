@@ -2071,6 +2071,7 @@ if(XZ_TOOL_GXZ AND HAVE_ENCODERS)
         src/gxz/gxz_enc.c
         src/gxz/gxz_in.c
         src/gxz/gxz_ms.c
+        src/gxz/gxz_out.c
         src/gxz/gxz_stock.c
     )
 

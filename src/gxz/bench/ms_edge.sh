@@ -21,7 +21,9 @@ if kind == "dna":        # one line over ACGT with repeats and point changes
     unit = [r.choice("ACGT") for _ in range(max(1, n // 7))]
     s = []
     while len(s) < n:
-        u = list(unit[r.randrange(len(unit)):][:r.randrange(20, 400)])
+        start = r.randrange(len(unit))
+        length = r.randrange(20, 400)
+        u = unit[start:start + length]
         if u and r.random() < 0.5:
             u[r.randrange(len(u))] = r.choice("ACGT")
         s += u
@@ -37,8 +39,10 @@ elif kind == "bin":      # every byte value, NUL and high-bit bytes included
     data = bytes(r.randrange(256) for _ in range(n + 1))
 elif kind == "lines":    # short lines (abundances)
     out = []
-    while sum(len(x) for x in out) < n + 1:
+    size = 0
+    while size < n + 1:
         out.append(("%d\n" % r.randrange(1, 5000)).encode())
+        size += len(out[-1])
     data = b"".join(out)[:n + 1]
 elif kind == "nolf":     # no final line feed
     data = bytes(r.choice(b"ACGT") for _ in range(n + 1))
@@ -137,6 +141,7 @@ preset=--fast
 
 # Rejections.
 S=$t/s1000.superstr; M=$t/s1000.mask
+ssum=$(shasum -a 256 < "$S"); msum=$(shasum -a 256 < "$M")
 gen "$t/a.mask" bits 999
 bad "mask shorter than superstring" bms --fast "$S" "$t/a.mask" "$t/out.bms"
 bad "mask missing" bms --fast "$S" "$t/nonexistent.mask" "$t/out.bms"
@@ -161,11 +166,43 @@ bad "two arguments" bms --fast "$S" "$M"
 bad "removed flag --ms" --ms --fast "$S" "$M" "$t/out.bms"
 bad "--joins outside bms" phylo --fast --joins "$t/full.joins" "$S" "$t/out.bms"
 total=$((total + 1))
-if cmp -s "$t/s1000.mask" "$t/s1000.mask" && [ "$(wc -c < "$t/s1000.mask")" -eq 1001 ]; then
-	pass=$((pass + 1)); echo "ok    input intact after the rejected overwrite"
+if [ "$(shasum -a 256 < "$M")" = "$msum" ] && [ "$(shasum -a 256 < "$S")" = "$ssum" ]; then
+	pass=$((pass + 1)); echo "ok    inputs unchanged after the rejected runs"
 else
-	echo "FAIL  input damaged by the rejected overwrite"
+	echo "FAIL  an input was changed by a rejected run"
 fi
+
+# Abundances are integers separated by white space (the reader of
+# `kmercamel bms2unitigs`): counted as tokens, not as lines.
+printf 'ACGT\n' > "$t/k.superstr"; printf '1000\n' > "$t/k.mask"; printf '0000\n' > "$t/k.joins"
+ab() { printf -- "$2" > "$t/k.abundances"; "$1" "abundances: $3" bms --fast -j "$t/k.joins" -a "$t/k.abundances" "$t/k.superstr" "$t/k.mask" "$t/out.bms"; }
+acc() { # acc <label> <gxz args...>: must succeed
+	lab=$1; shift
+	total=$((total + 1))
+	if "$g" "$@" > "$t/stdout" 2> "$t/err"; then
+		pass=$((pass + 1)); echo "ok    $lab"
+	else
+		echo "FAIL  $lab: $(head -n 1 "$t/err")"
+	fi
+	rm -f "$t/out.bms"
+}
+ab bad '10 20\n' "two integers on one line for one unitig"
+ab bad '10\n20\n' "two lines for one unitig"
+ab bad '' "none for one unitig"
+ab bad '\n\n' "blank lines only"
+ab bad 'ten\n' "a word"
+ab bad '1.5\n' "a decimal fraction"
+ab bad '-\n' "a minus sign alone"
+ab bad '1234567890123456789\n' "19 digits"
+ab bad '10x\n' "digits followed by a letter"
+ab acc '10\n' "one integer"
+ab acc '\n  10\t\n\n' "one integer among blank lines and spaces"
+ab acc '10' "no final line feed"
+ab acc '-10\n' "a negative integer"
+ab acc '123456789012345678\n' "18 digits"
+printf '1100110011\n' > "$t/k2.mask"; printf 'ACGTACGTAC\n' > "$t/k2.superstr"
+printf '7 8\n9\n' > "$t/k2.abundances"
+acc "abundances: three integers on two lines for three unitigs" bms --fast -a "$t/k2.abundances" "$t/k2.superstr" "$t/k2.mask" "$t/out.bms"
 
 echo "$pass/$total passed"
 [ "$pass" -eq "$total" ]

@@ -823,6 +823,8 @@ typedef struct {
 	void *dt_big_mem;
 	uint32_t *dt_prev;   // earlier occurrence of the longest seed, by position
 	unsigned dt_chain;   // occurrences tried beyond the nearest (0 = none)
+	unsigned text_inherit; // text: shortest match that is inherited (0 = off)
+	unsigned text_inh_div; // ... and divisor of the chain depths then (0: no search)
 	unsigned dt_nsm;     // seed lengths with a table of their own
 	unsigned dt_ks[DT_NK_MAX]; // ... in increasing order
 	unsigned dt_nk;      // all seed lengths: those and the three longest
@@ -3176,6 +3178,36 @@ xpt_dist(const genc *e, const uint32_t (*dps)[64], const lzma_model *m,
 }
 
 
+/// The same for the four length states at once (pd[t]: lengths t + 2,
+/// t = 3 for 5 and more): the slot and the bits below it are priced once.
+GXZ_INLINE void
+xpt_dist4(const genc *e, const uint32_t (*dps)[64], const lzma_model *m,
+		uint32_t dist, uint32_t pd[4])
+{
+	if (dps == NULL) {
+		for (uint32_t t = 0; t < 4; ++t)
+			pd[t] = pt_dist(e, dist, t + 2);
+		return;
+	}
+	const uint32_t d0 = dist - 1;
+	const uint32_t slot = dist_slot_of(d0);
+	uint32_t tail = 0;
+	if (slot >= 4) {
+		const uint32_t footer = (slot >> 1) - 1;
+		const uint32_t dbase = (2 | (slot & 1)) << footer;
+		const uint32_t red = d0 - dbase;
+		if (slot < 14)
+			tail = price_bittree_rev(
+				m->dist_special + dbase - slot - 1, footer, red);
+		else
+			tail = ((footer - 4) << PRICE_SHIFT)
+				+ price_bittree_rev(m->dist_align, 4, red & 15);
+	}
+	for (uint32_t t = 0; t < 4; ++t)
+		pd[t] = dps[t][slot] + tail;
+}
+
+
 GXZ_INLINE void
 dp_relax(dp_node *nodes, size_t j, size_t n, uint32_t next_d,
 		uint32_t next_pen, uint32_t price, uint32_t len, uint32_t dist,
@@ -3333,6 +3365,8 @@ dp_block(const genc *e, slice_t *sl, simctx *sim, size_t off, size_t n,
 	}
 
 	size_t skip = 0;
+	size_t inh_at = SIZE_MAX; // text: position that inherits a match
+	uint32_t inh_len = 0, inh_dist = 0;
 	for (size_t i = 0; i < n; ++i) {
 		const dp_node *nd = &nodes[i];
 		const uint32_t ca = la + (uint32_t)i;
@@ -3510,17 +3544,46 @@ dp_block(const genc *e, slice_t *sl, simctx *sim, size_t off, size_t n,
 				}
 			} else if (avail >= 3) {
 				size_t best = 2;
-				ta_gather(L, lsi, buf + cur, cur + e->base, avail,
-						e->text_depth, e->text_depth2, nd->reps,
+				unsigned td = e->text_depth, td2 = e->text_depth2;
+				// The longest match of the previous position goes
+				// on here, one byte shorter: it is taken over, and
+				// the chains are searched to an eighth of their
+				// depth for something longer.
+				if (inh_at == i && inh_len > avail)
+					inh_len = (uint32_t)avail;
+				if (inh_at == i && inh_len >= e->text_inherit
+						&& inh_dist != r0 && inh_dist != r1
+						&& inh_dist != r2 && inh_dist != r3) {
+					mlens[0] = inh_len;
+					mdist[0] = inh_dist;
+					nm = 1;
+					best = inh_len;
+					if (e->text_inh_div == 0) {
+						td = 0;
+						td2 = 0;
+					} else {
+						td = td / e->text_inh_div + 1;
+						td2 /= e->text_inh_div;
+					}
+				}
+				if (best < avail && td + td2 > 0)
+					ta_gather(L, lsi, buf + cur, cur + e->base, avail,
+						td, td2, nd->reps,
 						&best, mlens, mdist, &nm);
-				if (nm < DP_CANDS && best < avail
+				if (nm < DP_CANDS && best < avail && td + td2 > 0
 						&& best < e->text_gta_skip)
 					ta_gather(&e->gta, SIZE_MAX, buf + cur,
-						cur + e->base, avail, e->text_depth,
-						e->text_depth2, nd->reps, &best, mlens,
+						cur + e->base, avail, td,
+						td2, nd->reps, &best, mlens,
 						mdist, &nm);
 				if (best > longest && nm > 0)
 					longest = best;
+				if (e->text_inherit != 0 && nm > 0
+						&& mlens[nm - 1] > e->text_inherit) {
+					inh_at = i + 1;
+					inh_len = mlens[nm - 1] - 1;
+					inh_dist = mdist[nm - 1];
+				}
 			}
 
 			// The distance of the following DNA match is a candidate
@@ -3630,8 +3693,7 @@ dp_block(const genc *e, slice_t *sl, simctx *sim, size_t off, size_t n,
 				}
 				if (xlen >= 2) {
 					uint32_t pd[4];
-					for (uint32_t t = 0; t < 4; ++t)
-						pd[t] = xpt_dist(e, dps, m, next_d, t + 2);
+					xpt_dist4(e, dps, m, next_d, pd);
 					for (uint32_t l = 2; l <= xlen; ++l)
 						dp_relax(nodes, i + l, n, next_d, next_pen,
 							p_norm
@@ -3646,8 +3708,7 @@ dp_block(const genc *e, slice_t *sl, simctx *sim, size_t off, size_t n,
 				for (unsigned j = 0; j < nm; ++j) {
 					const uint32_t d = mdist[j];
 					uint32_t pd[4];
-					for (uint32_t t = 0; t < 4; ++t)
-						pd[t] = xpt_dist(e, dps, m, d, t + 2);
+					xpt_dist4(e, dps, m, d, pd);
 					for (; l <= mlens[j]; ++l)
 						dp_relax(nodes, i + l, n, next_d, next_pen,
 							p_norm
@@ -4908,7 +4969,12 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	// 2^25 buckets (128 MiB): on divergent data the index holds up to
 	// 2^24 live entries, and shorter chains outweigh the larger table.
 	e->hbits = tune(opts, 2, 25);
-	e->max_cands = tune(opts, 3, fast ? 2 : 8);
+	// --small: 64 index candidates per probe and a horizon of 4096
+	// bytes for their comparison (mpneumo_01: 959,760 B -> 956,644 B
+	// with the candidates, 948,824 B with both and without the text
+	// inheritance below; BMM 940,532 B. Settings found by the
+	// supervisor's reviewer, GPT Astra 6.3, on 2026-12-15).
+	e->max_cands = tune(opts, 3, fast ? 2 : small ? 64 : 8);
 	// DNA has no byte alignment (pb=0); lc=4 lets the literal coder see
 	// whether the previous base was T (A, C, G share the high nibble).
 	e->lc = tune(opts, 4, 4);
@@ -4924,7 +4990,7 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->diag_pen = tune(opts, 15, 6);
 	e->demote_max = tune(opts, 11, 24);
 	e->switch_len = tune(opts, 16, 64);
-	e->horizon = tune(opts, 17, 256);
+	e->horizon = tune(opts, 17, small ? 4096 : 256);
 	e->accel_after = tune(opts, 20, fast ? 64 : small ? 0 : 1024);
 	if (e->accel_after == 0)
 		e->accel_after = SIZE_MAX / 16;
@@ -5001,6 +5067,15 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	// Occurrences of the longest seed tried beyond the nearest one
 	// (chain of earlier occurrences, 256 MiB): 0 = none.
 	e->dt_chain = e->dna_dp ? tune(opts, 42, 0) : 0;
+	// Text (default preset): the longest match of the previous
+	// position, one byte shorter, is taken over when it has at least
+	// 16 bytes left, and the chains are not searched there (spneumo
+	// prefix: 5.7 s -> 4.8 s and +0.23% -> +0.15%; with a search to an
+	// eighth of the depths +0.27%; threshold 12: +0.37%, 24: +0.16%).
+	// (--small searches every position: 955,956 B instead of 959,760 B
+	// on mpneumo_01.)
+	e->text_inherit = tune(opts, 46, fast || small ? 0 : 16);
+	e->text_inh_div = tune(opts, 47, 0);
 	if (e->dt_kmax < 6 || e->dt_kmax > DT_KMAX_MAX
 			|| e->dt_nk > DT_NK_MAX
 			|| e->dna_dp_min < 1 || e->dna_nice < 8)
@@ -5035,8 +5110,15 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	e->pb_mask = (1U << e->pb) - 1;
 	e->lp_mask = (1U << e->lp) - 1;
 
-	// One slide (a 64 MiB memmove) per 128 MiB of input.
-	e->cap = (size_t)GXZ_DICT_SIZE * 3 + e->slice_size * e->nslices;
+	// Window: one dictionary of history, slide space and one wave. A
+	// slide is a 64 MiB memmove. --fast and waves of several slices
+	// slide once per 128 MiB of input (a slide per 32 MiB would cost
+	// --fast several percent). The presets with the optimal parse hold
+	// two more 256 MiB tables and stay under the 1 GB limit with 32 MiB
+	// of slide space; their archives do not depend on it.
+	e->cap = (size_t)GXZ_DICT_SIZE + (e->dna_dp ? (size_t)32 << 20
+			: (size_t)GXZ_DICT_SIZE * 2)
+			+ e->slice_size * e->nslices;
 	e->buf = xmalloc(e->cap + 64);
 	e->slices = xcalloc(e->nslices, sizeof(slice_t));
 	e->lag_slices = xcalloc(e->nslices, sizeof(slice_t));

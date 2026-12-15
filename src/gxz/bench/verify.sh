@@ -1,27 +1,48 @@
 #!/bin/sh
-# Verify a gxz archive with stock xz-baseline + tar (AGENTS.md Section 4.3).
-# Usage: verify.sh <dataset> <archive.tar.xz>      (run from the xz-bact root)
-# Checks member names/order, concatenated payload SHA-256, Streams/Blocks,
-# and absence of mid-stream LZMA2 dictionary resets (via xz -lvv block list).
-set -eu
+# Verify a gxz Phylo archive with stock xz-baseline + tar (AGENTS.md,
+# Section 6.3). Usage (from the xz-bact root): verify.sh <dataset> <archive.tar.xz>
+# Checks, all of which must pass:
+#   xz -t            integrity of the .xz Stream (CRC64, index, footer)
+#   tar              SHA-256 of the whole decompressed stream equals that of
+#                    the canonical tar stream (scripts/make_ustar.py with
+#                    the dataset's member prefix): headers, padding, member
+#                    boundaries and the tar EOF, not only the payloads
+#   members          member names and order (tar -tf)
+#   sha256           SHA-256 of the concatenated payloads (AGENTS.md table)
+#   streams/blocks   one Stream with one Block
+# The canonical tar hash of a dataset is computed once and cached in
+# benchmarking-files/stage2-claude-fable-5.2-high/canon/<dataset>.tar.sha256.
+# (Dictionary resets are counted by the callers with bench/lzstat.)
+set -u
 ds=$1; ar=$2
 case $ds in
-mpneumo) list=mpneumo_01; sha=d87feac13fcb73401c12c3faea2a172f52f6080c24ce72c967423815f014bd33;;
-spneumo) list=spneumo_13; sha=e13d533706c27de5c25209295d44cf74674e1f92edb9323b9cf1c6d6be17e125;;
-mtb) list=mtb_13; sha=1268ad7255ada55602bc494f050f1e252f1e03fef2e2ab9ceb9c83abbbdb611c;;
-salmonella) list=salmonella_46; sha=bbfef459f026ea9395f1b6d8c054017c3901b5ffecc49299c180544215de5483;;
-ecoli) list=ecoli_23; sha=4c6dd7eea85a55d605f02801876edd010638c340a3ed93a9b1dee4673a311f65;;
-kpneumo) list=kpneumo_04; sha=1ba1f3af6c1c382fceab768a5ec5c30340888bf68f72fef7460aa17722ca4b1e;;
-dustbin) list=dustbin_01; sha=0f7509dafd8f196ca99b32d3da667677baa004aa122a014f941cec90b247a94e;;
+mpneumo) list=mpneumo_01; dir=mycoplasma_pneumoniae__01; sha=d87feac13fcb73401c12c3faea2a172f52f6080c24ce72c967423815f014bd33;;
+spneumo) list=spneumo_13; dir=streptococcus_pneumoniae__13; sha=e13d533706c27de5c25209295d44cf74674e1f92edb9323b9cf1c6d6be17e125;;
+mtb) list=mtb_13; dir=mycobacterium_tuberculosis__13; sha=1268ad7255ada55602bc494f050f1e252f1e03fef2e2ab9ceb9c83abbbdb611c;;
+salmonella) list=salmonella_46; dir=salmonella_enterica__46; sha=bbfef459f026ea9395f1b6d8c054017c3901b5ffecc49299c180544215de5483;;
+ecoli) list=ecoli_23; dir=escherichia_coli__23; sha=4c6dd7eea85a55d605f02801876edd010638c340a3ed93a9b1dee4673a311f65;;
+kpneumo) list=kpneumo_04; dir=klebsiella_pneumoniae__04; sha=1ba1f3af6c1c382fceab768a5ec5c30340888bf68f72fef7460aa17722ca4b1e;;
+dustbin) list=dustbin_01; dir=dustbin__01; sha=0f7509dafd8f196ca99b32d3da667677baa004aa122a014f941cec90b247a94e;;
 *) echo "unknown dataset $ds" >&2; exit 2;;
 esac
 XZ=./xz-baseline/build/xz
-tmp=$(mktemp "${TMPDIR:-/tmp}/gxz_verify.XXXXXX")
-$XZ -dc "$ar" | tar -tf - > "$tmp"
-if sed 's|^benchmarking-files/||' benchmarking-files/$list.list | cmp -s - "$tmp"; then m=OK; else m=FAIL; fi
-got=$($XZ -dc "$ar" | tar -xOf - | shasum -a 256 | cut -d' ' -f1)
+canon=benchmarking-files/stage2-claude-fable-5.2-high/canon
+mkdir -p "$canon"
+cf=$canon/$ds.tar.sha256
+if [ ! -s "$cf" ]; then
+	c=$(python3 scripts/make_ustar.py -d "$dir" "benchmarking-files/$list.list" | shasum -a 256 | cut -d' ' -f1)
+	[ ${#c} -eq 64 ] || { echo "$ds: cannot compute the canonical tar hash" >&2; exit 2; }
+	printf '%s\n' "$c" > "$cf.$$" && mv "$cf.$$" "$cf"
+fi
+if "$XZ" -t "$ar" 2> /dev/null; then t=OK; else t=FAIL; fi
+got=$("$XZ" -dc "$ar" | shasum -a 256 | cut -d' ' -f1)
+if [ "$got" = "$(cat "$cf")" ]; then c=OK; else c=FAIL; fi
+tmp=$(mktemp "${TMPDIR:-/tmp}/gxz_verify.XXXXXX") || exit 2
+"$XZ" -dc "$ar" | tar -tf - > "$tmp"
+if sed 's|^benchmarking-files/||' "benchmarking-files/$list.list" | cmp -s - "$tmp"; then m=OK; else m=FAIL; fi
+rm -f "$tmp"
+got=$("$XZ" -dc "$ar" | tar -xOf - | shasum -a 256 | cut -d' ' -f1)
 if [ "$got" = "$sha" ]; then s=OK; else s=FAIL; fi
-sb=$($XZ --list --verbose "$ar" | awk '/Streams:/ && st == "" {st=$2} /Blocks:/ && b == "" {b=$2} END{print st "/" b}')
-unlink "$tmp"
-echo "$ds $(stat -f%z "$ar" 2>/dev/null || stat -c%s "$ar") members=$m sha256=$s streams/blocks=$sb"
-[ "$m" = OK ] && [ "$s" = OK ] && [ "$sb" = 1/1 ]
+sb=$("$XZ" --list --verbose "$ar" | awk '/Streams:/ && st == "" {st=$2} /Blocks:/ && b == "" {b=$2} END{print st "/" b}')
+echo "$ds $(stat -f%z "$ar" 2>/dev/null || stat -c%s "$ar") xz-t=$t tar=$c members=$m sha256=$s streams/blocks=$sb"
+[ "$t" = OK ] && [ "$c" = OK ] && [ "$m" = OK ] && [ "$s" = OK ] && [ "$sb" = 1/1 ]

@@ -240,6 +240,17 @@ gxz_load_genome(const char *path, gxz_buf *g)
 					inflateReset(&zs);
 					continue;
 				}
+				// After the last member only zero padding may
+				// follow (as gzip accepts it); anything else,
+				// such as a cut next member, is an error.
+				for (size_t i = 0; i < in_left; ++i)
+					if (zs.next_in[i] != 0) {
+						fprintf(stderr, "gxz: %s: trailing data "
+							"after the gzip stream\n", path);
+						inflateEnd(&zs);
+						free(z.buf);
+						return -1;
+					}
 				break;
 			}
 			if (ret != Z_OK && !(ret == Z_BUF_ERROR && in_left > 0)) {

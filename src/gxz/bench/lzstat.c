@@ -157,18 +157,28 @@ main(int argc, char **argv)
 	uint32_t rep[4] = { 1, 1, 1, 1 };
 	// class tracking: 1 = inside a sequence line
 	int in_header = 0, at_bol = 1;
-	uint64_t chunks = 0, resets = 0, dict_resets = 0;
+	uint64_t chunks = 0, resets = 0, dict_resets = 0, raw_chunks = 0;
 
 	for (;;) {
 		unsigned c = in[ip++];
 		if (c == 0)
 			break;
 		if (c < 0x80) {
+			// Uncompressed chunk: 0x01 resets the dictionary, 0x02
+			// keeps it; anything else is not LZMA2.
+			if (c == 1) {
+				++dict_resets;
+			} else if (c != 2) {
+				fprintf(stderr, "%s: invalid LZMA2 control byte 0x%02X\n",
+					argv[1], c);
+				return 1;
+			}
 			unsigned n = ((unsigned)in[ip] << 8 | in[ip + 1]) + 1;
 			ip += 2;
 			for (unsigned i = 0; i < n; ++i)
 				dict[pos++ & (DICT - 1)] = in[ip++];
 			++chunks;
+			++raw_chunks;
 			continue;
 		}
 		++chunks;
@@ -365,10 +375,12 @@ main(int argc, char **argv)
 	}
 
 	printf("%s: %llu bytes, %llu chunks, %llu state resets, "
-			"%llu dict resets, lc=%u lp=%u pb=%u\n", argv[1],
+			"%llu dict resets, lc=%u lp=%u pb=%u, "
+			"%llu uncompressed chunks\n", argv[1],
 			(unsigned long long)pos, (unsigned long long)chunks,
 			(unsigned long long)resets,
-			(unsigned long long)dict_resets, lc, lp, pb);
+			(unsigned long long)dict_resets, lc, lp, pb,
+			(unsigned long long)raw_chunks);
 	double total = 0;
 	for (int c = 0; c < 2; ++c)
 		for (int t = 0; t < NT; ++t)

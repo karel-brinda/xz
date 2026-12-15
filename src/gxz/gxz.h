@@ -16,7 +16,13 @@
 #if defined(__GNUC__) || defined(__clang__)
 #	define GXZ_LIKELY(x) __builtin_expect(!!(x), 1)
 #	define GXZ_UNLIKELY(x) __builtin_expect(!!(x), 0)
-#	define GXZ_INLINE static inline __attribute__((always_inline))
+#	ifdef GXZ_PROFILE
+		// Profiling build (-DGXZ_PROFILE): helpers stay out of line, so
+		// that a sampling profiler attributes time to them (slower).
+#		define GXZ_INLINE static __attribute__((noinline))
+#	else
+#		define GXZ_INLINE static inline __attribute__((always_inline))
+#	endif
 #	define GXZ_NOINLINE __attribute__((noinline))
 #else
 #	define GXZ_LIKELY(x) (x)
@@ -134,6 +140,25 @@ struct gxz_archive {
 	/// free the instance. The output file stays open.
 	int (*finish)(gxz_archive *a);
 };
+
+////////////////////////////////////////////////////////////////////////
+// Output files (gxz_out.c)
+////////////////////////////////////////////////////////////////////////
+
+/// Name an input file. Call for every input (lists included) before the
+/// first gxz_out_open.
+void gxz_input_register(const char *path);
+
+/// Open an output ("-" = stdout). Dies if the path is the same file as a
+/// registered input (same device and inode). A regular file is written
+/// to a temporary sibling and replaces the destination in gxz_out_close.
+FILE *gxz_out_open(const char *path);
+
+/// Close an output of gxz_out_open and move it to its destination.
+void gxz_out_close(FILE *f);
+
+/// Close an output without keeping it (its temporary file is removed).
+void gxz_out_discard(FILE *f);
 
 /// Open an archive instance with the engine named in opts (gxz.c).
 gxz_archive *gxz_archive_open(FILE *out, const gxz_opts *opts);
