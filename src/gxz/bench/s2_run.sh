@@ -10,6 +10,8 @@
 # Exit status: 0 if every row passed (verified, one dictionary reset, within
 # the cap), 1 if any row failed, 3 if none failed but a cap could not be
 # judged for lack of the reference archive.
+# S2_UNTIMED=1: no timing wrapper and no lock (sizes and checks only, times
+# NA), so that several datasets can run side by side.
 # One TSV row per run is appended to
 # benchmarking-files/stage2-claude-fable-5.2-high/results.tsv.
 set -u
@@ -42,11 +44,20 @@ for ds in "$@"; do
 	ar=$OUT/gxz_${mode}_t${thr}_$ds.tar.xz
 	exp=gxz.phylo.$mode.t$thr.$ds.c.$commit
 	rm -f "$ar"
-	XZ_OPT= XZ_DEFAULTS= sh "$here/s2_timed.sh" $A "$exp" "$bin" phylo $flag -T"$thr" -d "$dir" "benchmarking-files/$list.list" "$ar" 2> "$OUT/last_run.err"
-	rc=$?
-	row=$(grep "	$exp	" "$OUT/timings.tsv" | tail -n 1)
-	when=$(printf '%s' "$row" | cut -f1); load1=$(printf '%s' "$row" | cut -f2)
-	real=$(printf '%s' "$row" | cut -f5); rss=$(printf '%s' "$row" | cut -f10)
+	if [ -n "${S2_UNTIMED:-}" ]; then
+		# Sizes and checks only: no timing wrapper, no lock, times NA.
+		ar=$OUT/gxz_${mode}_t${thr}_$ds.untimed.tar.xz
+		rm -f "$ar"
+		when=$(date '+%Y-%m-%d %H:%M:%S'); load1=NA; real=NA; rss=NA
+		XZ_OPT= XZ_DEFAULTS= "$bin" phylo $flag -T"$thr" -d "$dir" "benchmarking-files/$list.list" "$ar" 2> "$OUT/last_run.$ds.err"
+		rc=$?
+	else
+		XZ_OPT= XZ_DEFAULTS= sh "$here/s2_timed.sh" $A "$exp" "$bin" phylo $flag -T"$thr" -d "$dir" "benchmarking-files/$list.list" "$ar" 2> "$OUT/last_run.err"
+		rc=$?
+		row=$(grep "	$exp	" "$OUT/timings.tsv" | tail -n 1)
+		when=$(printf '%s' "$row" | cut -f1); load1=$(printf '%s' "$row" | cut -f2)
+		real=$(printf '%s' "$row" | cut -f5); rss=$(printf '%s' "$row" | cut -f10)
+	fi
 	n=$(grep -c . "benchmarking-files/$list.list")
 	if [ $rc -ne 0 ] || [ ! -s "$ar" ]; then
 		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\tNA\t%s\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tFAIL(rc=%s)\tNA\n' "$when" "$(hostname -s)" "$commit" "$mode" "$thr" "$ds" "$n" "$load1" "$rc" >> "$res"
@@ -68,7 +79,7 @@ for ds in "$@"; do
 		rb=NA; dref=NA; cap=NA
 	fi
 	db9=$(awk -v a="$bytes" -v b="$b9" 'BEGIN{printf "%+.3f", (a / b - 1) * 100}')
-	gps=$(awk -v n="$n" -v t="$real" 'BEGIN{printf "%.1f", n / t}')
+	if [ "$real" = NA ]; then gps=NA; else gps=$(awk -v n="$n" -v t="$real" 'BEGIN{printf "%.1f", n / t}'); fi
 	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$when" "$(hostname -s)" "$commit" "$mode" "$thr" "$ds" "$n" "$real" "$load1" "$gps" "$rss" "$bytes" "$b9" "$db9" "$ref" "$rb" "$dref" "$cap" "$ok" "$dr" | tee -a "$res"
 	# A row fails when the archive does not verify, has other than one
 	# dictionary reset or is over its cap; without the reference archive

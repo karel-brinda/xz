@@ -5038,10 +5038,16 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	if (opts->pool_threads > 1) {
 		// The optimal parse follows the coder in stream order and is
 		// not available to waves of several slices yet.
-		if (e->dna_dp && opts->verbose)
-			fprintf(stderr, "gxz: note: with -T<N>, N > 1, the default "
-				"and --small presets use the parser of --fast "
-				"waves (larger output than at -T1)\n");
+		// Said once per run, also without -v: the size targets of
+		// these presets hold at -T1 only.
+		static bool warned = false;
+		if (e->dna_dp && !warned) {
+			fprintf(stderr, "gxz: warning: with -T<N>, N > 1, the "
+				"default and --small presets use the wave parser of "
+				"--fast: the archive is larger than at -T1 and "
+				"outside the preset's size target\n");
+			warned = true;
+		}
 		e->dna_dp = false;
 	}
 	// Longest seed: 13 bases (table of 4^13 entries, 256 MiB). With 12
