@@ -5182,6 +5182,8 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 	// two more 256 MiB tables and stay under the 1 GB limit with 32 MiB
 	// of slide space; their archives do not depend on it.
 	e->slide = e->dna_dp ? (size_t)32 << 20 : (size_t)GXZ_DICT_SIZE * 2;
+	if (tune(opts, 44, 0) != 0)
+		e->slide = (size_t)tune(opts, 44, 0) << 20; // tune 44 = MiB
 	if (e->slide < e->hist / 4)
 		e->slide = e->hist / 4; // a slide moves the whole history
 	e->cap = e->hist + e->slide + e->slice_size * e->nslices;
