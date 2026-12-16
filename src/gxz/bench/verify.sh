@@ -30,9 +30,17 @@ canon=benchmarking-files/stage2-claude-fable-5.2-high/canon
 mkdir -p "$canon"
 cf=$canon/$ds.tar.sha256
 if [ ! -s "$cf" ]; then
-	c=$(python3 scripts/make_ustar.py -d "$dir" "benchmarking-files/$list.list" | shasum -a 256 | cut -d' ' -f1)
-	[ ${#c} -eq 64 ] || { echo "$ds: cannot compute the canonical tar hash" >&2; exit 2; }
-	printf '%s\n' "$c" > "$cf.$$" && mv "$cf.$$" "$cf"
+	# The hash is cached only if the generator itself succeeded (a pipe
+	# hides its exit status, and a cut stream still has a hash).
+	st=$cf.failed.$$
+	rm -f "$st"
+	c=$({ python3 scripts/make_ustar.py -d "$dir" "benchmarking-files/$list.list" || echo failed > "$st"; } | shasum -a 256 | cut -d' ' -f1)
+	if [ -s "$st" ] || [ ${#c} -ne 64 ]; then
+		rm -f "$st"
+		echo "$ds: cannot compute the canonical tar hash" >&2
+		exit 2
+	fi
+	printf '%s\n' "$c" > "$cf.$$" && mv "$cf.$$" "$cf" || exit 2
 fi
 if "$XZ" -t "$ar" 2> /dev/null; then t=OK; else t=FAIL; fi
 got=$("$XZ" -dc "$ar" | shasum -a 256 | cut -d' ' -f1)
