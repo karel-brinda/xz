@@ -6,6 +6,7 @@
 # Usage (from the xz-bact root): validate_all.sh <gxz> <commit> [phylo|bms|all]
 #   VAL_BMS="<dataset> ..."   BMS datasets (default: the five core sets)
 #   VAL_B9="<dataset> ..."    BMS datasets whose stock xz -9 is re-timed
+#   VAL_GENERIC="fast default" presets of the generic-policy control
 # Prints one summary line per step; rows go to results.tsv, ms_results.tsv
 # and timings.tsv of benchmarking-files/stage2-claude-fable-5.2-high/.
 set -u
@@ -36,7 +37,9 @@ if [ "$what" = all ] || [ "$what" = bms ]; then
 	for preset in fast default small; do
 		step "bms $preset -T1" sh "$here/ms_run.sh" "$bin" "$commit" bms $preset $bms
 	done
-	for preset in fast default; do
+	# Control: the shared encoder with the Phylo policy (VAL_GENERIC lists
+	# the presets; default: fast).
+	for preset in ${VAL_GENERIC:-fast}; do
 		step "bms generic $preset -T1" sh "$here/ms_run.sh" "$bin" "$commit" generic $preset $bms
 	done
 	for t in 4 8; do
