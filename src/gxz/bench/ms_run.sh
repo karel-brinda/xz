@@ -58,8 +58,12 @@ for ds in "$@"; do
 	j=; a=
 	[ ! -f "$p.joins" ] || j=$p.joins
 	[ ! -f "$p.abundances" ] || a=$p.abundances
-	err=$D/out/$ds.$policy.$preset.t$thr.err
-	ar=$D/out/$ds.$policy.$preset.t$thr.bms
+	# Untimed runs have their own files: they never replace the archive
+	# or the log of a timed run.
+	u=
+	[ -z "${MS_UNTIMED:-}" ] || u=.untimed
+	err=$D/out/$ds.$policy.$preset.t$thr$u.err
+	ar=$D/out/$ds.$policy.$preset.t$thr$u.bms
 	rm -f "$ar"
 	if [ -n "${MS_UNTIMED:-}" ]; then
 		when=$(date '+%Y-%m-%d %H:%M:%S'); load1=NA; real=NA; rss=NA
@@ -84,6 +88,13 @@ for ds in "$@"; do
 	mb=$(grep "bms	mask	" "$err" | sed -e 's/.*out=\([0-9]*\).*/\1/')
 	ms=$(grep "bms	mask	" "$err" | sed -e 's/.*time=\([0-9.]*\).*/\1/')
 	ab=$(sz "$ar")
+	# The size that is judged is that of the member in the archive (tar
+	# header); the -v line must agree with it.
+	tb=$(tar -tvf "$ar" 2> /dev/null | awk '$NF ~ /\.superstr\.xz$|\.xz$/ { print $5; exit }')
+	if [ -z "$tb" ] || [ "$tb" != "${xb:-none}" ]; then
+		ok="FAIL(member size: tar ${tb:-none}, -v ${xb:-none})"
+	fi
+	xb=${tb:-0}
 	b9f=$D/ref/b9_$ds.superstr.xz
 	if [ -s "$b9f" ]; then b9=$(sz "$b9f"); db9=$(pct "$xb" "$b9"); else b9=NA; db9=NA; fi
 	rf=$D/ref/${ref}_$ds.superstr.xz
@@ -110,6 +121,13 @@ for ds in "$@"; do
 	REF=$(printf '%s' "$ref" | tr 'a-z' 'A-Z')
 	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$when" "$(hostname -s)" "$commit" "$policy" "$preset" "$thr" "$ds" "$sb" "$xb" "$REF" "$rb" "$dref" "$b9" "$db9" "$cap" "$xs" "$mbps" "$mb" "$ms" "$ab" "$real" "$tmbps" "$load1" "$rss" "$ok" >> "$res"
 	tail -n 1 "$res"
+	# Memory limit of the fast and default presets at -T1: 1 GB = 10^6 kB
+	# (decimal, as the timing wrapper reports it); 2 GB with threads.
+	if [ "$rss" != NA ] && [ "$preset" != small ]; then
+		lim=1000000
+		[ "$thr" = 1 ] || lim=2000000
+		[ "$rss" -le "$lim" ] || ok="FAIL(memory $rss kB > $lim kB)"
+	fi
 	if [ "$ok" != OK ]; then
 		nfail=$((nfail + 1))
 	elif [ "$policy" != bms ]; then
