@@ -33,7 +33,7 @@ D=$OUT/ms
 here=$(dirname "$0")
 bin=$1; commit=$2; policy=$3; preset=$4; shift 4
 case $preset in
-fast) flag=--fast; capn=110; ref=b9; gen=--tune=1:4,18:6;;
+fast) flag=--fast; capn=110; ref=b9; gen=--tune=1:4,18:6,3:2,10:8,16:64,17:256;;
 default) flag=; capn=101; ref=b9; gen=--tune=42:0;;
 small) flag=--small; capn=101; ref=bmm; gen=--tune=42:0,34:2032;;
 *) echo "unknown preset $preset" >&2; exit 2;;

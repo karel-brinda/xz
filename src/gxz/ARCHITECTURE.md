@@ -44,8 +44,8 @@ bytes it is given, whatever they are.
 - All encoder parameters are set in one function, `gxz_genome_open` (`gxz_enc.c`), through `tune(opts, index,
   default)`. The defaults there are the Phylo policy per preset.
 - `mode_policy[]` (same file) lists what another data mode changes: rows of (data mode, preset, tuning index,
-  value). BMS has five rows (a denser 16-mer index for `--fast`; an occurrence chain of the longest seed for
-  default and `--small`).
+  value). BMS has nine rows (for `--fast` a denser 16-mer index and diagonals followed through denser
+  mismatches; for default and `--small` an occurrence chain of the longest seed).
 - `--tune=IDX:VALUE[,...]` overrides both (development and ablations; e.g. `bench/ms_run.sh` undoes the BMS rows
   to measure the generic policy).
 

@@ -826,7 +826,7 @@ typedef struct {
 	size_t hist;         // bytes of history kept in the window (>= 64 MiB):
 	                     // the largest distance of a seed-table match
 	size_t slide;        // slide space of the window
-	uint32_t dt_ring;    // positions covered by dt_prev (power of 2)
+	uint32_t dt_ring;    // positions covered by dt_prev
 	uint32_t *dt_prev;   // earlier occurrence of the longest seed, by position
 	unsigned dt_chain;   // occurrences tried beyond the nearest (0 = none)
 	unsigned text_inherit; // text: shortest match that is inherited (0 = off)
@@ -2996,6 +2996,11 @@ ftok_lits(slice_t *sl, uint32_t n)
 /// 2-bit code of a base: A 0, C 1, T 2, G 3 (bits 1-2 of the ASCII code).
 #define DT_CODE(c) (((uint32_t)(c) >> 1) & 3)
 
+/// Slot of the position v in the ring of earlier occurrences (dt_prev):
+/// a mask for the 64 MiB ring, the remainder for a ring of another size.
+#define DT_RING_IX(e, v) ((e)->dt_ring == GXZ_DICT_SIZE \
+		? ((v) & (GXZ_DICT_SIZE - 1)) : (v) % (e)->dt_ring)
+
 /// The 16 bases at p, first base in the top bits.
 GXZ_INLINE uint32_t
 dt_word(const uint8_t *p)
@@ -3019,7 +3024,7 @@ dt_put(const genc *e, uint32_t w, size_t off)
 	// Chain of the occurrences of a kmax-mer: the previous one is kept
 	// under the position of the new one (ring over one dictionary).
 	if (e->dt_prev != NULL)
-		e->dt_prev[v & (e->dt_ring - 1)] = *slot;
+		e->dt_prev[DT_RING_IX(e, v)] = *slot;
 	*slot = v;
 }
 
@@ -3135,7 +3140,7 @@ dt_gather(const genc *e, const uint32_t *ent, size_t cur, size_t avail,
 		for (unsigned left = e->dt_chain; left > 0; --left) {
 			if (dp > e->dt_ring)
 				break; // its ring slot has been reused
-			const uint32_t q = e->dt_prev[p & (e->dt_ring - 1)];
+			const uint32_t q = e->dt_prev[DT_RING_IX(e, p)];
 			const uint32_t d = abs32 - q;
 			if (d <= dp || d > e->hist || d > cur)
 				break; // not older, or out of the history
@@ -4883,15 +4888,28 @@ static const struct {
 	int idx;
 	unsigned val;
 } mode_policy[] = {
-	// BMS superstrings. A superstring of k-mers has few repeats of k
-	// or more bases; its redundancy is in shorter repeats (17...30
-	// bases at k = 31: flanks shared by variants). The sparse index of
-	// Phylo --fast (a 16-mer at every 16th position, every 64th in the
-	// coarse pass) finds a repeat of L bases with probability about
-	// (L - 15) / 16; with a 16-mer at every 8th position all repeats
-	// of 23 or more bases are found.
-	{ GXZ_DATA_MS, GXZ_MODE_FAST, 1, 3 },  // fine grid: every 8th position
-	{ GXZ_DATA_MS, GXZ_MODE_FAST, 18, 3 }, // coarse grid: the same
+	// BMS superstrings, --fast. A superstring of k-mers has few repeats
+	// of k or more bases; its redundancy is in shorter repeats (17...30
+	// bases at k = 31: flanks shared by variants) and in diverged copies
+	// with a mismatch every few bases (error k-mers of read sets). The
+	// sparse index of Phylo --fast (a 16-mer at every 16th position,
+	// every 64th in the coarse pass) finds a repeat of L bases with
+	// probability about (L - 15) / 16; at every 4th position all
+	// repeats of 19 or more bases are found. Diagonals are followed
+	// through denser mismatches (accepted from 4 matching bytes on,
+	// probing switched after 4), and candidates are compared over the
+	// next 32 bytes, not 256. 100 MB prefixes, vs. xz -9, Phylo policy
+	// -> this policy: E. coli pangenome k=31 +12.4% -> +4.2% (3.1 ->
+	// 4.0 s), human microbiome k=31 +5.3% -> +2.6%, k=15 sets +1.9%
+	// unchanged; 150 MB of human RNA-seq k=31: +12.9% with only the
+	// denser index at every 8th position, +7.4% with all rows (8.0 ->
+	// 9.6 s); the full RNA-seq set was +13.7%, over the cap, before.
+	{ GXZ_DATA_MS, GXZ_MODE_FAST, 1, 2 },   // fine grid: every 4th position
+	{ GXZ_DATA_MS, GXZ_MODE_FAST, 18, 2 },  // coarse grid: the same
+	{ GXZ_DATA_MS, GXZ_MODE_FAST, 3, 4 },   // index candidates per probe
+	{ GXZ_DATA_MS, GXZ_MODE_FAST, 10, 4 },  // diagonal accepted from 4 bytes
+	{ GXZ_DATA_MS, GXZ_MODE_FAST, 16, 4 },  // switch length
+	{ GXZ_DATA_MS, GXZ_MODE_FAST, 17, 32 }, // horizon of the comparison
 	// Default and --small: the same locus occurs in several variants
 	// far apart, and the nearest occurrence of a seed is often not the
 	// one that continues longest. The optimal parse also tries earlier
@@ -5189,11 +5207,31 @@ gxz_genome_open(FILE *out, const gxz_opts *opts)
 				+ (64 - ((uintptr_t)e->dt_big_mem & 63)) % 64);
 		if (e->dt_chain > 0) {
 			// The chain reaches back over one ring of positions:
-			// the history, but at most 2^28 of them (1 GiB).
+			// 64 MiB, or the whole history where that is longer
+			// (E. coli pangenome k=31, 673 MB, --small: BMM + 1.75%
+			// with a ring of 256 MiB, + 0.69% with the whole
+			// history). It costs 4 bytes per position: at most a
+			// quarter of the physical memory (tune 45: at most that
+			// many MiB of positions).
 			e->dt_ring = GXZ_DICT_SIZE;
-			while (e->dt_ring < e->hist
-					&& e->dt_ring < (UINT32_C(1) << 28))
-				e->dt_ring <<= 1;
+			if (e->hist > GXZ_DICT_SIZE) {
+				size_t r = e->hist;
+				size_t lim = (size_t)1500 << 20;
+				const long pages = sysconf(_SC_PHYS_PAGES);
+				const long psize = sysconf(_SC_PAGESIZE);
+				if (pages > 0 && psize > 0) {
+					const uint64_t q = (uint64_t)pages
+							* (uint64_t)psize / 16;
+					if (lim > q)
+						lim = (size_t)q;
+				}
+				if (opts->tune[45] > 0)
+					lim = (size_t)tune(opts, 45, 0) << 20;
+				if (r > lim)
+					r = lim;
+				if (r > GXZ_DICT_SIZE)
+					e->dt_ring = (uint32_t)r;
+			}
 			e->dt_prev = xcalloc((size_t)e->dt_ring, sizeof(uint32_t));
 		}
 	}
