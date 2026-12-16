@@ -48,15 +48,26 @@ fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/gxz_verify.XXXXXX") || exit 2
 trap 'rm -rf "$tmp"' EXIT
 mkfifo "$tmp/f1" "$tmp/f2" "$tmp/f3" || exit 2
-shasum -a 256 < "$tmp/f1" | cut -d' ' -f1 > "$tmp/tar.sha" &
+# Every stage reports its own failure (a pipe would hide all but the last):
+# the decoder, tee and the two tar readers through status files, the
+# background readers also through their exit statuses.
+{ shasum -a 256 < "$tmp/f1" || echo shasum > "$tmp/st.1"; } | cut -d' ' -f1 > "$tmp/tar.sha" &
+p1=$!
 tar -tf - < "$tmp/f2" > "$tmp/members" 2> /dev/null &
-{ tar -xOf - < "$tmp/f3" 2> /dev/null | shasum -a 256 | cut -d' ' -f1 > "$tmp/payload.sha"; } &
-"$XZ" -dc "$ar" 2> /dev/null | (trap '' PIPE; tee "$tmp/f1" "$tmp/f2" > "$tmp/f3")
-wait
+p2=$!
+{ { tar -xOf - < "$tmp/f3" 2> /dev/null || echo tar > "$tmp/st.3"; } | shasum -a 256 | cut -d' ' -f1 > "$tmp/payload.sha"; } &
+p3=$!
+{ "$XZ" -dc "$ar" 2> /dev/null || echo xz > "$tmp/st.x"; } \
+	| (trap '' PIPE; tee "$tmp/f1" "$tmp/f2" > "$tmp/f3" || echo tee > "$tmp/st.t")
+wait "$p1" || echo reader1 > "$tmp/st.w1"
+wait "$p2" || echo reader2 > "$tmp/st.w2"
+wait "$p3" || echo reader3 > "$tmp/st.w3"
+stages=OK
+for f in "$tmp"/st.*; do [ -e "$f" ] && stages="FAIL($(cat "$tmp"/st.* | tr '\n' ' '))" && break; done
 if [ "$(cat "$tmp/tar.sha")" = "$(cat "$cf")" ]; then c=OK; else c=FAIL; fi
 if sed 's|^benchmarking-files/||' "benchmarking-files/$list.list" | cmp -s - "$tmp/members"; then m=OK; else m=FAIL; fi
 if [ "$(cat "$tmp/payload.sha")" = "$sha" ]; then s=OK; else s=FAIL; fi
 if "$XZ" -t "$ar" 2> /dev/null; then t=OK; else t=FAIL; fi
 sb=$("$XZ" --list --verbose "$ar" | awk '/Streams:/ && st == "" {st=$2} /Blocks:/ && b == "" {b=$2} END{print st "/" b}')
-echo "$ds $(stat -f%z "$ar" 2>/dev/null || stat -c%s "$ar") xz-t=$t tar=$c members=$m sha256=$s streams/blocks=$sb"
-[ "$t" = OK ] && [ "$c" = OK ] && [ "$m" = OK ] && [ "$s" = OK ] && [ "$sb" = 1/1 ]
+echo "$ds $(stat -f%z "$ar" 2>/dev/null || stat -c%s "$ar") xz-t=$t tar=$c members=$m sha256=$s streams/blocks=$sb stages=$stages"
+[ "$t" = OK ] && [ "$c" = OK ] && [ "$m" = OK ] && [ "$s" = OK ] && [ "$sb" = 1/1 ] && [ "$stages" = OK ]
