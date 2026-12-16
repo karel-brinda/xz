@@ -830,7 +830,7 @@ init_lzma_options(lzma_options_lzma *opt, uint32_t preset,
 		opt->dict_size = UINT32_C(64) << 20;
 		opt->mf = LZMA_MF_GXZ_FAST;
 		opt->mode = LZMA_MODE_NORMAL;
-		opt->nice_len = 32;
+		opt->nice_len = 64;
 		opt->reserved_int4 = LZMA_GXZ_MAGIC_TAG | LZMA_GXZ_MODE_FAST;
 	} else if (domain_preset == DOMAIN_PRESET_SMALL) {
 		opt->dict_size = UINT32_C(64) << 20;
@@ -841,7 +841,7 @@ init_lzma_options(lzma_options_lzma *opt, uint32_t preset,
 	} else if (level >= 4) {
 		opt->mf = LZMA_MF_GXZ_SMALL;
 		opt->nice_len = 96;
-		opt->reserved_int4 = LZMA_GXZ_MAGIC_TAG | LZMA_GXZ_MODE_DEFAULT;
+		opt->reserved_int4 = LZMA_GXZ_MAGIC_TAG | LZMA_GXZ_MODE_SMALL;
 	}
 }
 

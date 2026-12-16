@@ -115,6 +115,17 @@ get_rep_price(const lzma_lzma1_encoder *const coder, const uint32_t rep_index,
 
 
 static inline uint32_t
+get_dist_only_price_ge5(const lzma_lzma1_encoder *const coder, const uint32_t dist)
+{
+	if (dist < FULL_DISTANCES)
+		return coder->dist_prices[3][dist];
+	const uint32_t dist_slot = get_dist_slot_2(dist);
+	return coder->dist_slot_prices[3][dist_slot]
+			+ coder->align_prices[dist & ALIGN_MASK];
+}
+
+
+static inline uint32_t
 get_dist_len_price(const lzma_lzma1_encoder *const coder, const uint32_t dist,
 		const uint32_t len, const uint32_t pos_state)
 {
@@ -322,9 +333,8 @@ helper1(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 				return UINT32_MAX;
 			}
 			// GDC2 1-bp SNP fast path in --fast mode before mf_find:
-			// if cur0[0] is a point mutation and cur0[1..1+L] continues on
-			// reps[0] for L >= 24 bp, skip mf_find on cur0[0] by emitting
-			// the literal directly when no short rep exists!
+			// require >= 24 bp exact continuation on reps[0] so recombinant
+			// tracts with dense SNPs still query b24 for a 100%-identical donor!
 			if (coder->gxz_mode == LZMA_GXZ_MODE_FAST
 					&& rep_lens[rep_max_index] < 2
 					&& limit0 >= 25
@@ -332,7 +342,9 @@ helper1(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 				const uint8_t *const back0
 						= cur0 - coder->reps[0] - 1;
 				if (cur0[0] != back0[0]
-						&& memcmp(cur0 + 1, back0 + 1, 24) == 0) {
+						&& read64ne(cur0 + 1) == read64ne(back0 + 1)
+						&& read64ne(cur0 + 9) == read64ne(back0 + 9)
+						&& read64ne(cur0 + 17) == read64ne(back0 + 17)) {
 					mf_skip(mf, 1);
 					*back_res = UINT32_MAX;
 					*len_res = 1;
@@ -489,11 +501,19 @@ helper1(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 		while (len > coder->matches[i].len)
 			++i;
 
-		for(; ; ++len) {
-			const uint32_t dist = coder->matches[i].dist;
-			const uint32_t cur_and_len_price = normal_match_price
-					+ get_dist_len_price(coder,
-						dist, len, pos_state);
+		const uint32_t *const mlen_prices
+				= coder->match_len_encoder.prices[pos_state];
+		uint32_t dist = coder->matches[i].dist;
+		uint32_t m_end = coder->matches[i].len;
+		uint32_t base_ge5 = normal_match_price
+				+ get_dist_only_price_ge5(coder, dist);
+
+		for (; ; ++len) {
+			const uint32_t cur_and_len_price = (len >= 5)
+					? (base_ge5 + mlen_prices[len - MATCH_LEN_MIN])
+					: (normal_match_price
+						+ get_dist_len_price(coder,
+							dist, len, pos_state));
 
 			if (cur_and_len_price < coder->opts[len].price) {
 				coder->opts[len].price = cur_and_len_price;
@@ -502,9 +522,14 @@ helper1(lzma_lzma1_encoder *restrict coder, lzma_mf *restrict mf,
 				coder->opts[len].prev_1_is_literal = false;
 			}
 
-			if (len == coder->matches[i].len)
+			if (len == m_end) {
 				if (++i == matches_count)
 					break;
+				dist = coder->matches[i].dist;
+				m_end = coder->matches[i].len;
+				base_ge5 = normal_match_price
+						+ get_dist_only_price_ge5(coder, dist);
+			}
 		}
 	}
 
@@ -704,6 +729,8 @@ helper2(lzma_lzma1_encoder *coder, uint32_t *reps, const uint8_t *buf,
 		if (rep_index == 0)
 			start_len = len_test + 1;
 
+		if (coder->gxz_mode == LZMA_GXZ_MODE_FAST && rep_index != 0)
+			continue;
 
 		uint32_t len_test_2 = len_test + 1;
 		const uint32_t limit = my_min(buf_avail_full,
@@ -784,11 +811,19 @@ helper2(lzma_lzma1_encoder *coder, uint32_t *reps, const uint8_t *buf,
 		while (start_len > coder->matches[i].len)
 			++i;
 
+		const uint32_t *const mlen_prices
+				= coder->match_len_encoder.prices[pos_state];
+		uint32_t cur_back = coder->matches[i].dist;
+		uint32_t m_end = coder->matches[i].len;
+		uint32_t base_ge5 = normal_match_price
+				+ get_dist_only_price_ge5(coder, cur_back);
+
 		for (uint32_t len_test = start_len; ; ++len_test) {
-			const uint32_t cur_back = coder->matches[i].dist;
-			uint32_t cur_and_len_price = normal_match_price
-					+ get_dist_len_price(coder,
-						cur_back, len_test, pos_state);
+			uint32_t cur_and_len_price = (len_test >= 5)
+					? (base_ge5 + mlen_prices[len_test - MATCH_LEN_MIN])
+					: (normal_match_price
+						+ get_dist_len_price(coder,
+							cur_back, len_test, pos_state));
 
 			if (cur_and_len_price < coder->opts[cur + len_test].price) {
 				coder->opts[cur + len_test].price = cur_and_len_price;
@@ -798,17 +833,17 @@ helper2(lzma_lzma1_encoder *coder, uint32_t *reps, const uint8_t *buf,
 				coder->opts[cur + len_test].prev_1_is_literal = false;
 			}
 
-			if (len_test == coder->matches[i].len) {
+			if (len_test == m_end) {
+				const bool do_mlr = (coder->gxz_mode != LZMA_GXZ_MODE_FAST)
+						|| (i + 1 == matches_count
+							&& (cur < 16 || coder->uncomp_size < (UINT64_C(16) << 20)));
 				// Try Match + Literal + Rep0
 				const uint8_t *const buf_back = buf - cur_back - 1;
 				uint32_t len_test_2 = len_test + 1;
 				const uint32_t limit = my_min(buf_avail_full,
 						len_test_2 + nice_len);
 
-				// NOTE: len_test_2 may be greater than limit
-				// so the call to lzma_memcmplen() must be
-				// done conditionally.
-				if (len_test_2 < limit)
+				if (do_mlr && len_test_2 < limit)
 					len_test_2 = lzma_memcmplen(buf, buf_back,
 							len_test_2, limit);
 
@@ -839,7 +874,6 @@ helper2(lzma_lzma1_encoder *coder, uint32_t *reps, const uint8_t *buf,
 								coder->is_match[state_2][pos_state_next])
 							+ rc_bit_1_price(coder->is_rep[state_2]);
 
-					// for(; len_test_2 >= 2; --len_test_2) {
 					const uint32_t offset = cur + len_test + 1 + len_test_2;
 
 					while (len_end < offset)
@@ -859,16 +893,143 @@ helper2(lzma_lzma1_encoder *coder, uint32_t *reps, const uint8_t *buf,
 						coder->opts[offset].back_prev_2
 								= cur_back + REPS;
 					}
-					//}
 				}
 
 				if (++i == matches_count)
 					break;
+				cur_back = coder->matches[i].dist;
+				m_end = coder->matches[i].len;
+				base_ge5 = normal_match_price
+						+ get_dist_only_price_ge5(coder, cur_back);
 			}
 		}
 	}
 
 	return len_end;
+}
+
+
+// Lightweight non-expanding DP tail relaxation for --fast mode once cur reaches
+// the query horizon: scores literals, short_rep, and reps[0..3] strictly within
+// [cur + 1 .. len_end] with zero mf_find/mf_skip calls per step.
+static inline void
+helper2_fast_tail(lzma_lzma1_encoder *coder, uint32_t *reps, const uint8_t *buf,
+		const uint32_t len_end, const uint32_t position,
+		const uint32_t cur, const uint32_t buf_avail_full)
+{
+	uint32_t pos_prev = coder->opts[cur].pos_prev;
+	lzma_lzma_state state;
+
+	if (coder->opts[cur].prev_1_is_literal) {
+		--pos_prev;
+		if (coder->opts[cur].prev_2) {
+			state = coder->opts[coder->opts[cur].pos_prev_2].state;
+			if (coder->opts[cur].back_prev_2 < REPS)
+				update_long_rep(state);
+			else
+				update_match(state);
+		} else {
+			state = coder->opts[pos_prev].state;
+		}
+		update_literal(state);
+	} else {
+		state = coder->opts[pos_prev].state;
+	}
+
+	if (pos_prev == cur - 1) {
+		if (is_short_rep(coder->opts[cur]))
+			update_short_rep(state);
+		else
+			update_literal(state);
+	} else {
+		uint32_t pos;
+		if (coder->opts[cur].prev_1_is_literal && coder->opts[cur].prev_2) {
+			pos_prev = coder->opts[cur].pos_prev_2;
+			pos = coder->opts[cur].back_prev_2;
+			update_long_rep(state);
+		} else {
+			pos = coder->opts[cur].back_prev;
+			if (pos < REPS)
+				update_long_rep(state);
+			else
+				update_match(state);
+		}
+
+		if (pos < REPS) {
+			reps[0] = coder->opts[pos_prev].backs[pos];
+			uint32_t i;
+			for (i = 1; i <= pos; ++i)
+				reps[i] = coder->opts[pos_prev].backs[i - 1];
+			for (; i < REPS; ++i)
+				reps[i] = coder->opts[pos_prev].backs[i];
+		} else {
+			reps[0] = pos - REPS;
+			for (uint32_t i = 1; i < REPS; ++i)
+				reps[i] = coder->opts[pos_prev].backs[i - 1];
+		}
+	}
+
+	coder->opts[cur].state = state;
+	for (uint32_t i = 0; i < REPS; ++i)
+		coder->opts[cur].backs[i] = reps[i];
+
+	const uint32_t cur_price = coder->opts[cur].price;
+	const uint8_t current_byte = *buf;
+	const uint8_t match_byte = *(buf - reps[0] - 1);
+	const uint32_t pos_state = position & coder->pos_mask;
+
+	const uint32_t cur_and_1_price = cur_price
+			+ rc_bit_0_price(coder->is_match[state][pos_state])
+			+ get_literal_price(coder, position, buf[-1],
+				!is_literal_state(state), match_byte, current_byte);
+
+	if (cur_and_1_price < coder->opts[cur + 1].price) {
+		coder->opts[cur + 1].price = cur_and_1_price;
+		coder->opts[cur + 1].pos_prev = cur;
+		make_literal(&coder->opts[cur + 1]);
+	}
+
+	const uint32_t match_price = cur_price
+			+ rc_bit_1_price(coder->is_match[state][pos_state]);
+	const uint32_t rep_match_price = match_price
+			+ rc_bit_1_price(coder->is_rep[state]);
+
+	if (match_byte == current_byte
+			&& !(coder->opts[cur + 1].pos_prev < cur
+				&& coder->opts[cur + 1].back_prev == 0)) {
+		const uint32_t short_rep_price = rep_match_price
+				+ get_short_rep_price(coder, state, pos_state);
+		if (short_rep_price <= coder->opts[cur + 1].price) {
+			coder->opts[cur + 1].price = short_rep_price;
+			coder->opts[cur + 1].pos_prev = cur;
+			make_short_rep(&coder->opts[cur + 1]);
+		}
+	}
+
+	const uint32_t max_rep_len = my_min(buf_avail_full, len_end - cur);
+	if (max_rep_len < 2)
+		return;
+
+	for (uint32_t rep_index = 0; rep_index < REPS; ++rep_index) {
+		const uint8_t *const buf_back = buf - reps[rep_index] - 1;
+		if (not_equal_16(buf, buf_back))
+			continue;
+
+		uint32_t len_test = lzma_memcmplen(buf, buf_back, 2, max_rep_len);
+		const uint32_t price = rep_match_price + get_pure_rep_price(
+				coder, rep_index, state, pos_state);
+		do {
+			const uint32_t cur_and_len_price = price
+					+ get_len_price(&coder->rep_len_encoder,
+							len_test, pos_state);
+			if (cur_and_len_price < coder->opts[cur + len_test].price) {
+				coder->opts[cur + len_test].price = cur_and_len_price;
+				coder->opts[cur + len_test].pos_prev = cur;
+				coder->opts[cur + len_test].back_prev = rep_index;
+				coder->opts[cur + len_test].prev_1_is_literal = false;
+			}
+		} while (--len_test >= 2);
+	}
 }
 
 
@@ -889,10 +1050,12 @@ lzma_lzma_optimum_normal(lzma_lzma1_encoder *restrict coder,
 		return;
 	}
 
-	// Update the price tables. In LZMA SDK <= 4.60 (and possibly later)
-	// this was done in both initialization function and in the main loop.
-	// In liblzma they were moved into this single place.
 	if (mf->read_ahead == 0) {
+		if (coder->gxz_mode == LZMA_GXZ_MODE_FAST
+				&& mf->nice_len > 40
+				&& coder->uncomp_size >= (UINT64_C(16) << 20))
+			mf->nice_len = 40;
+
 		if (coder->match_price_count >= (1 << 7))
 			fill_dist_prices(coder);
 
@@ -900,27 +1063,37 @@ lzma_lzma_optimum_normal(lzma_lzma1_encoder *restrict coder,
 			fill_align_prices(coder);
 	}
 
-	// TODO: This needs quite a bit of cleaning still. But splitting
-	// the original function into two pieces makes it at least a little
-	// more readable, since those two parts don't share many variables.
-
 	uint32_t len_end = helper1(coder, mf, back_res, len_res, position);
 	if (len_end == UINT32_MAX)
 		return;
+
+	const uint32_t fast_query_cap
+			= (coder->uncomp_size < (UINT64_C(16) << 20))
+				? 48u : (len_end <= 9 ? 10u : 20u);
 
 	uint32_t reps[REPS];
 	memcpy(reps, coder->reps, sizeof(reps));
 
 	uint32_t cur;
+	uint32_t tail_skipped = 0;
+	const uint8_t *tail_base = NULL;
+	uint32_t tail_avail = 0;
+
 	for (cur = 1; cur < len_end; ++cur) {
 		assert(cur < OPTS);
 
-		if (coder->gxz_mode == LZMA_GXZ_MODE_FAST && cur >= 28) {
-			// Cap DP chaining without truncating existing opts[len_end]:
-			// advance mf by 1 byte and finish scoring opts[cur..len_end].
-			mf_skip(mf, 1);
-			coder->longest_match_length = 0;
-			coder->matches_count = 0;
+		if (coder->gxz_mode == LZMA_GXZ_MODE_FAST && cur >= fast_query_cap) {
+			if (tail_skipped == 0) {
+				tail_base = mf_ptr(mf);
+				tail_avail = mf_avail(mf);
+			}
+			const uint8_t *const tbuf = tail_base + tail_skipped;
+			const uint32_t rem_avail = tail_avail > tail_skipped
+					? (tail_avail - tail_skipped) : 0;
+			++tail_skipped;
+			helper2_fast_tail(coder, reps, tbuf, len_end,
+					position + cur, cur,
+					my_min(rem_avail, OPTS - 1 - cur));
 		} else {
 			mf->gxz_rep0_hint = reps[0];
 			coder->longest_match_length = mf_find(
@@ -928,12 +1101,15 @@ lzma_lzma_optimum_normal(lzma_lzma1_encoder *restrict coder,
 
 			if (coder->longest_match_length >= mf->nice_len)
 				break;
-		}
 
-		len_end = helper2(coder, reps, mf_ptr(mf) - 1, len_end,
-				position + cur, cur, mf->nice_len,
-				my_min(mf_avail(mf) + 1, OPTS - 1 - cur));
+			len_end = helper2(coder, reps, mf_ptr(mf) - 1, len_end,
+					position + cur, cur, mf->nice_len,
+					my_min(mf_avail(mf) + 1, OPTS - 1 - cur));
+		}
 	}
+
+	if (tail_skipped != 0)
+		mf_skip(mf, tail_skipped);
 
 	backward(coder, len_res, back_res, cur);
 	return;
