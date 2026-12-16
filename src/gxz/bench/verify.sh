@@ -42,15 +42,21 @@ if [ ! -s "$cf" ]; then
 	fi
 	printf '%s\n' "$c" > "$cf.$$" && mv "$cf.$$" "$cf" || exit 2
 fi
+# One decompression feeds the three stream checks through FIFOs (whole-tar
+# hash, member list, payload hash); `xz -t` is a second pass. A reader
+# that stops early cannot make a check pass: the hashes would differ.
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/gxz_verify.XXXXXX") || exit 2
+trap 'rm -rf "$tmp"' EXIT
+mkfifo "$tmp/f1" "$tmp/f2" "$tmp/f3" || exit 2
+shasum -a 256 < "$tmp/f1" | cut -d' ' -f1 > "$tmp/tar.sha" &
+tar -tf - < "$tmp/f2" > "$tmp/members" 2> /dev/null &
+{ tar -xOf - < "$tmp/f3" 2> /dev/null | shasum -a 256 | cut -d' ' -f1 > "$tmp/payload.sha"; } &
+"$XZ" -dc "$ar" 2> /dev/null | (trap '' PIPE; tee "$tmp/f1" "$tmp/f2" > "$tmp/f3")
+wait
+if [ "$(cat "$tmp/tar.sha")" = "$(cat "$cf")" ]; then c=OK; else c=FAIL; fi
+if sed 's|^benchmarking-files/||' "benchmarking-files/$list.list" | cmp -s - "$tmp/members"; then m=OK; else m=FAIL; fi
+if [ "$(cat "$tmp/payload.sha")" = "$sha" ]; then s=OK; else s=FAIL; fi
 if "$XZ" -t "$ar" 2> /dev/null; then t=OK; else t=FAIL; fi
-got=$("$XZ" -dc "$ar" | shasum -a 256 | cut -d' ' -f1)
-if [ "$got" = "$(cat "$cf")" ]; then c=OK; else c=FAIL; fi
-tmp=$(mktemp "${TMPDIR:-/tmp}/gxz_verify.XXXXXX") || exit 2
-"$XZ" -dc "$ar" | tar -tf - > "$tmp"
-if sed 's|^benchmarking-files/||' "benchmarking-files/$list.list" | cmp -s - "$tmp"; then m=OK; else m=FAIL; fi
-rm -f "$tmp"
-got=$("$XZ" -dc "$ar" | tar -xOf - | shasum -a 256 | cut -d' ' -f1)
-if [ "$got" = "$sha" ]; then s=OK; else s=FAIL; fi
 sb=$("$XZ" --list --verbose "$ar" | awk '/Streams:/ && st == "" {st=$2} /Blocks:/ && b == "" {b=$2} END{print st "/" b}')
 echo "$ds $(stat -f%z "$ar" 2>/dev/null || stat -c%s "$ar") xz-t=$t tar=$c members=$m sha256=$s streams/blocks=$sb"
 [ "$t" = OK ] && [ "$c" = OK ] && [ "$m" = OK ] && [ "$s" = OK ] && [ "$sb" = 1/1 ]
