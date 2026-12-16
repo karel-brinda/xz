@@ -43,7 +43,6 @@ for ds in "$@"; do
 	esac
 	ar=$OUT/gxz_${mode}_t${thr}_$ds.tar.xz
 	exp=gxz.phylo.$mode.t$thr.$ds.c.$commit
-	rm -f "$ar"
 	if [ -n "${S2_UNTIMED:-}" ]; then
 		# Sizes and checks only: no timing wrapper, no lock, times NA.
 		ar=$OUT/gxz_${mode}_t${thr}_$ds.untimed.tar.xz
@@ -52,6 +51,7 @@ for ds in "$@"; do
 		XZ_OPT= XZ_DEFAULTS= "$bin" phylo $flag -T"$thr" -d "$dir" "benchmarking-files/$list.list" "$ar" 2> "$OUT/last_run.$ds.err"
 		rc=$?
 	else
+		rm -f "$ar"
 		XZ_OPT= XZ_DEFAULTS= sh "$here/s2_timed.sh" $A "$exp" "$bin" phylo $flag -T"$thr" -d "$dir" "benchmarking-files/$list.list" "$ar" 2> "$OUT/last_run.err"
 		rc=$?
 		row=$(grep "	$exp	" "$OUT/timings.tsv" | tail -n 1)
@@ -77,6 +77,12 @@ for ds in "$@"; do
 		if [ $((bytes * capd)) -le $((rb * capn)) ]; then cap=pass; else cap=OVER; fi
 	else
 		rb=NA; dref=NA; cap=NA
+	fi
+	# Threads: also within 1.01 x the verified -T1 archive of the same
+	# commit, preset and dataset (unjudged if there is none).
+	if [ "$thr" != 1 ] && [ "$cap" != OVER ]; then
+		t1=$(awk -F'\t' -v c="$commit" -v m="$mode" -v d="$ds" '$3 == c && $4 == m && $5 == 1 && $6 == d && $12 != "NA" && $19 == "OK" { v = $12 } END { print v }' "$res")
+		if [ -z "$t1" ]; then cap=NA; elif [ $((bytes * 100)) -gt $((t1 * 101)) ]; then cap=OVER; fi
 	fi
 	db9=$(awk -v a="$bytes" -v b="$b9" 'BEGIN{printf "%+.3f", (a / b - 1) * 100}')
 	if [ "$real" = NA ]; then gps=NA; else gps=$(awk -v n="$n" -v t="$real" 'BEGIN{printf "%.1f", n / t}'); fi
