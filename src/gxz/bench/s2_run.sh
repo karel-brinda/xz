@@ -81,7 +81,7 @@ for ds in "$@"; do
 	# Threads: also within 1.01 x the verified -T1 archive of the same
 	# commit, preset and dataset (unjudged if there is none).
 	if [ "$thr" != 1 ] && [ "$cap" != OVER ]; then
-		t1=$(awk -F'\t' -v c="$commit" -v m="$mode" -v d="$ds" '$3 == c && $4 == m && $5 == 1 && $6 == d && $12 != "NA" && $19 == "OK" { v = $12 } END { print v }' "$res")
+		t1=$(awk -F'\t' -v c="$commit" -v m="$mode" -v d="$ds" '$3 == c && $4 == m && $5 == 1 && $6 == d && $12 ~ /^[1-9][0-9]*$/ && $19 == "OK" && $20 == 1 { v = $12 } END { print v }' "$res")
 		if [ -z "$t1" ]; then cap=NA; elif [ $((bytes * 100)) -gt $((t1 * 101)) ]; then cap=OVER; fi
 	fi
 	db9=$(awk -v a="$bytes" -v b="$b9" 'BEGIN{printf "%+.3f", (a / b - 1) * 100}')

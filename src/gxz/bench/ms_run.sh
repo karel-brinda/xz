@@ -78,7 +78,7 @@ for ds in "$@"; do
 	fi
 	sb=$(sz "$p.superstr")
 	if [ $rc -ne 0 ] || [ ! -s "$ar" ]; then
-		printf '%s\t%s\t%s\t%s\t%s\t1\t%s\t%s\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\t%s\tNA\tFAIL(rc=%s)\n' "$when" "$(hostname -s)" "$commit" "$policy" "$preset" "$ds" "$sb" "$load1" "$rc" >> "$res"
+		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\t%s\tNA\tFAIL(rc=%s)\n' "$when" "$(hostname -s)" "$commit" "$policy" "$preset" "$thr" "$ds" "$sb" "$load1" "$rc" >> "$res"
 		nfail=$((nfail + 1))
 		continue
 	fi
@@ -90,15 +90,18 @@ for ds in "$@"; do
 	ab=$(sz "$ar")
 	# The size that is judged is that of the member in the archive (tar
 	# header); the -v line must agree with it.
-	tb=$(tar -tvf "$ar" 2> /dev/null | awk '$NF ~ /\.superstr\.xz$|\.xz$/ { print $5; exit }')
+	# (Python's tarfile: the columns of `tar -tv` differ between tars.)
+	tb=$(python3 -I -c 'import sys, tarfile; print(tarfile.open(sys.argv[1]).getmember(sys.argv[2]).size)' "$ar" "$(basename "$p.superstr").xz" 2> /dev/null)
 	if [ -z "$tb" ] || [ "$tb" != "${xb:-none}" ]; then
 		ok="FAIL(member size: tar ${tb:-none}, -v ${xb:-none})"
 	fi
 	xb=${tb:-0}
+	# A reference counts only if it decodes to the uppercase superstring
+	# (ms_refsum.py: digest sidecars written by ms_ref.sh and ms_bmm.sh).
 	b9f=$D/ref/b9_$ds.superstr.xz
-	if [ -s "$b9f" ]; then b9=$(sz "$b9f"); db9=$(pct "$xb" "$b9"); else b9=NA; db9=NA; fi
+	if [ -s "$b9f" ] && python3 -I "$here/ms_refsum.py" check "$b9f" "$p.superstr"; then b9=$(sz "$b9f"); db9=$(pct "$xb" "$b9"); else b9=NA; db9=NA; fi
 	rf=$D/ref/${ref}_$ds.superstr.xz
-	if [ -s "$rf" ]; then
+	if [ -s "$rf" ] && python3 -I "$here/ms_refsum.py" check "$rf" "$p.superstr"; then
 		rb=$(sz "$rf"); dref=$(pct "$xb" "$rb")
 		# exact integer test of bytes <= cap * reference
 		if [ $((xb * 100)) -le $((rb * capn)) ]; then cap=pass; else cap=OVER; fi
@@ -110,10 +113,19 @@ for ds in "$@"; do
 	else
 		mbps=$(awk -v n="$sb" -v t="$xs" 'BEGIN{printf "%.2f", n / 1e6 / t}')
 	fi
-	# Threads: also within 1.01 x the size at -T1 (last such row).
+	# Threads: also within 1.01 x the size at -T1 (the last verified such
+	# row; a failed -T1 run is no reference).
 	if [ "$thr" != 1 ] && [ "$cap" != OVER ]; then
-		t1=$(awk -F'\t' -v c="$commit" -v p="$policy" -v q="$preset" -v d="$ds" '$3 == c && $4 == p && $5 == q && $6 == 1 && $7 == d && $9 != "NA" { v = $9 } END { print v }' "$res")
+		t1=$(awk -F'\t' -v c="$commit" -v p="$policy" -v q="$preset" -v d="$ds" '$3 == c && $4 == p && $5 == q && $6 == 1 && $7 == d && $9 ~ /^[1-9][0-9]*$/ && $25 == "OK" { v = $9 } END { print v }' "$res")
 		if [ -z "$t1" ]; then cap=NA; elif [ $((xb * 100)) -gt $((t1 * 101)) ]; then cap=OVER; fi
+	fi
+	# Memory limit of the fast and default presets at -T1: 1 GB = 10^6 kB
+	# (decimal, as the timing wrapper reports it); 2 GB with threads.
+	# Checked before the row is written, so that the row has the verdict.
+	if [ "$rss" != NA ] && [ "$preset" != small ]; then
+		lim=1000000
+		[ "$thr" = 1 ] || lim=2000000
+		[ "$ok" != OK ] || [ "$rss" -le "$lim" ] || ok="FAIL(memory $rss kB > $lim kB)"
 	fi
 	tin=$sb
 	for c in mask joins abundances; do [ ! -f "$p.$c" ] || tin=$((tin + $(sz "$p.$c"))); done
@@ -121,13 +133,6 @@ for ds in "$@"; do
 	REF=$(printf '%s' "$ref" | tr 'a-z' 'A-Z')
 	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$when" "$(hostname -s)" "$commit" "$policy" "$preset" "$thr" "$ds" "$sb" "$xb" "$REF" "$rb" "$dref" "$b9" "$db9" "$cap" "$xs" "$mbps" "$mb" "$ms" "$ab" "$real" "$tmbps" "$load1" "$rss" "$ok" >> "$res"
 	tail -n 1 "$res"
-	# Memory limit of the fast and default presets at -T1: 1 GB = 10^6 kB
-	# (decimal, as the timing wrapper reports it); 2 GB with threads.
-	if [ "$rss" != NA ] && [ "$preset" != small ]; then
-		lim=1000000
-		[ "$thr" = 1 ] || lim=2000000
-		[ "$rss" -le "$lim" ] || ok="FAIL(memory $rss kB > $lim kB)"
-	fi
 	if [ "$ok" != OK ]; then
 		nfail=$((nfail + 1))
 	elif [ "$policy" != bms ]; then

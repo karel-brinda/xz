@@ -35,7 +35,7 @@ The adapter opens inputs, checks them, and hands bytes to the encoder. `gxz_ms.c
 
 - register every input (`gxz_input_register`) and open the output with `gxz_out_open` / `gxz_out_close`, so
   that an output can never be an input and a failed run leaves nothing behind;
-- do every consistency check before the output is opened (BMS: equal lengths; as many abundances as unitigs);
+- do every consistency check before the output is opened (BMS: 0/1 mask and joins with one digit per position; as many abundances as unitigs);
 - open an encoder with `gxz_archive_open(out, &opts)`; set `opts.raw = true` and feed bytes with `add_raw` for
   a plain stream, or use `add(name, data, len)` for tar members; set `opts.size_hint` if the size is known;
 - apply any normalization here (BMS: `gxz_copy_upper` on the superstring), never in the encoder;
@@ -66,7 +66,10 @@ sh $S/bench/ms_ref.sh <dataset> ...     # B9 = xz -9 -T1 of the superstring; bzi
 sh $S/bench/ms_bmm.sh <dataset> ...     # BMM = xz -e --lzma2=preset=9,dict=1500MiB,nice=250 -T1
 ```
 
-References are made from exactly the bytes the specialized encoder receives.
+References are made from exactly the bytes the specialized encoder stores (BMS: the uppercase superstring). Each
+reference is decoded once and bound to the SHA-256 of that input (`bench/ms_refsum.py`, sidecar `<reference>.sha256`);
+`ms_run.sh` judges a cap only against a reference bound to the current input, so a replaced or differently cased
+input cannot be compared with an old archive of the same name.
 
 ## 6. Correctness checks
 
