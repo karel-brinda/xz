@@ -21,11 +21,12 @@
 //
 // Split case-encoded input before calling gxz. The 0/1 mask records
 // membership. Only the superstring is uppercased, preserving all positions
-// and symbols. The other components are coded byte for byte. Two
-// consistency checks are made before any output is written: superstring,
-// mask and joins have the same length, and, when abundances are given,
-// there are as many of them as the mask and the joins encode unitigs
-// (which needs the mask and the joins to be lines of 0/1 digits).
+// and symbols. The other components are coded byte for byte. Three
+// consistency checks are made before any output is written: mask and
+// joins are one line of digits 0 and 1 each; they have one digit per
+// position of the superstring (final line feeds are optional and not
+// counted); and, when abundances are given, there are as many of them as
+// the mask and the joins encode unitigs.
 
 #include "gxz.h"
 
@@ -109,14 +110,73 @@ gxz_raw_main(const gxz_opts *opts, const char *in_path, const char *out_path)
 }
 
 
-/// Number of unitigs encoded by a mask and a join vector (the rule of
-/// the decoder, `kmercamel bms2unitigs`: BMSToUnitigs in src/bms.h): a
-/// unitig starts at every one of the mask that is the first of its run
-/// or has a one in the joins. Without joins it is the number of runs of
-/// ones. Both are one line over the digits 0 and 1; returns false if they
-/// are not (then nothing can be counted).
+/// Checks that a mask or a join vector is one line over the digits 0 and
+/// 1, with or without a final line feed, and counts its digits (the
+/// positions of the superstring that it describes). Returns false on any
+/// other byte. The bytes themselves are stored as they are.
 static bool
-ms_count_unitigs(FILE *mask, FILE *joins, uint64_t *count)
+ms_check_bits(FILE *f, const char *path, uint64_t *positions)
+{
+	uint8_t *b = malloc(MS_IO_CHUNK);
+	if (b == NULL)
+		gxz_die("out of memory");
+	uint64_t total = 0;
+	unsigned bad = 0;
+	int last = -1; // the last byte read so far: it may be the line feed
+	for (;;) {
+		const size_t r = fread(b, 1, MS_IO_CHUNK, f);
+		if (r == 0)
+			break;
+		if (last >= 0)
+			bad |= (unsigned)last ^ '0';
+		uint8_t acc = 0;
+		for (size_t i = 0; i + 1 < r; ++i)
+			acc |= b[i] ^ '0';
+		bad |= acc;
+		last = b[r - 1];
+		total += r;
+		if (bad > 1)
+			break;
+	}
+	free(b);
+	if (ferror(f))
+		gxz_die("%s: read error", path);
+	rewind(f);
+	if (bad > 1)
+		return false;
+	if (last == '\n')
+		--total;
+	else if (last >= 0 && ((unsigned)last ^ '0') > 1)
+		return false;
+	*positions = total;
+	return true;
+}
+
+
+/// Number of positions of the superstring: its bytes without the final
+/// line feed, if there is one. The content is not interpreted.
+static uint64_t
+ms_superstr_positions(FILE *f, const char *path, uint64_t size)
+{
+	if (size == 0)
+		return 0;
+	if (fseeko(f, -1, SEEK_END) != 0)
+		gxz_die("%s: %s", path, strerror(errno));
+	const int c = fgetc(f);
+	if (c == EOF)
+		gxz_die("%s: read error", path);
+	rewind(f);
+	return size - (c == '\n');
+}
+
+
+/// Number of unitigs encoded by the first `positions` digits of a mask
+/// and a join vector, both checked by ms_check_bits() (the rule of the
+/// decoder, `kmercamel bms2unitigs`: BMSToUnitigs in src/bms.h): a unitig
+/// starts at every one of the mask that is the first of its run or has a
+/// one in the joins. Without joins it is the number of runs of ones.
+static uint64_t
+ms_count_unitigs(FILE *mask, FILE *joins, uint64_t positions)
 {
 	uint8_t *mb = malloc(MS_IO_CHUNK);
 	uint8_t *jb = malloc(MS_IO_CHUNK);
@@ -124,45 +184,26 @@ ms_count_unitigs(FILE *mask, FILE *joins, uint64_t *count)
 		gxz_die("out of memory");
 	uint64_t n = 0;
 	unsigned prev = 0;
-	bool ok = true;
-	bool ended = false; // the line feed has been seen
-	for (;;) {
-		const size_t r = fread(mb, 1, MS_IO_CHUNK, mask);
-		if (r == 0)
-			break;
-		if (joins != NULL && fread(jb, 1, r, joins) != r) {
-			ok = false;
-			break;
-		}
-		for (size_t i = 0; i < r; ++i) {
-			const unsigned m = mb[i];
-			const unsigned j = joins != NULL ? jb[i] : '0';
-			if (ended || ((m ^ '0') | (j ^ '0')) > 1) {
-				// Only a final line feed may follow the digits.
-				if (!ended && m == '\n' && (joins == NULL
-						|| j == '\n')) {
-					ended = true;
-					continue;
-				}
-				ok = false;
-				break;
-			}
-			const unsigned one = m & 1;
-			n += one & ((prev ^ 1) | (j & 1));
+	while (positions > 0) {
+		const size_t want = positions < MS_IO_CHUNK
+				? (size_t)positions : MS_IO_CHUNK;
+		if (fread(mb, 1, want, mask) != want || (joins != NULL
+				&& fread(jb, 1, want, joins) != want))
+			gxz_die("read error while counting the unitigs");
+		for (size_t i = 0; i < want; ++i) {
+			const unsigned one = mb[i] & 1;
+			const unsigned j = joins != NULL ? jb[i] & 1 : 0;
+			n += one & ((prev ^ 1) | j);
 			prev = one;
 		}
-		if (!ok)
-			break;
+		positions -= want;
 	}
 	free(mb);
 	free(jb);
-	if (ferror(mask) || (joins != NULL && ferror(joins)))
-		gxz_die("read error while counting the unitigs");
 	rewind(mask);
 	if (joins != NULL)
 		rewind(joins);
-	*count = n;
-	return ok;
+	return n;
 }
 
 
@@ -279,23 +320,34 @@ gxz_ms_main(const gxz_opts *opts, const char *const paths[4],
 					"member '%s'", paths[d], paths[c],
 					name[c]);
 	}
-	// Superstring, mask and joins describe the same positions.
-	for (size_t c = MS_MASK; c <= MS_JOINS; ++c)
-		if (in[c] != NULL && size[c] != size[MS_SUPERSTR])
-			gxz_die("%s (%llu bytes) and %s (%llu bytes) differ in "
-				"length: not the components of one BMS archive",
-				paths[MS_SUPERSTR],
-				(unsigned long long)size[MS_SUPERSTR], paths[c],
-				(unsigned long long)size[c]);
+	// Superstring, mask and joins describe the same positions: the mask
+	// and the joins are digits 0 and 1, one per position of the
+	// superstring; a final line feed is not a position. (Test hook:
+	// GXZ_TEST_BMS_NOCHECK packs the components as they are, for tests of
+	// the bzip2 path with arbitrary bytes.)
+	const bool nocheck = getenv("GXZ_TEST_BMS_NOCHECK") != NULL;
+	if (nocheck)
+		fprintf(stderr, "gxz: test hook GXZ_TEST_BMS_NOCHECK: the "
+				"components are not checked\n");
+	const uint64_t positions = ms_superstr_positions(in[MS_SUPERSTR],
+			paths[MS_SUPERSTR], size[MS_SUPERSTR]);
+	for (size_t c = MS_MASK; c <= MS_JOINS && !nocheck; ++c) {
+		if (in[c] == NULL)
+			continue;
+		uint64_t bits;
+		if (!ms_check_bits(in[c], paths[c], &bits))
+			gxz_die("%s: not one line of digits 0 and 1 (the %s of "
+				"a BMS archive)", paths[c], ms_components[c].role);
+		if (bits != positions)
+			gxz_die("%s has %llu positions, but %s has %llu digits: "
+				"not the components of one BMS archive",
+				paths[MS_SUPERSTR], (unsigned long long)positions,
+				paths[c], (unsigned long long)bits);
+	}
 	// One abundance per unitig.
-	if (in[MS_ABUND] != NULL) {
-		uint64_t unitigs;
-		if (!ms_count_unitigs(in[MS_MASK], in[MS_JOINS], &unitigs))
-			gxz_die("%s%s%s: not one line of 0/1 digits, the "
-				"unitigs cannot be counted for the check of "
-				"the abundances", paths[MS_MASK],
-				in[MS_JOINS] != NULL ? " or " : "",
-				in[MS_JOINS] != NULL ? paths[MS_JOINS] : "");
+	if (in[MS_ABUND] != NULL && !nocheck) {
+		const uint64_t unitigs = ms_count_unitigs(in[MS_MASK],
+				in[MS_JOINS], positions);
 		uint64_t lines;
 		if (!ms_count_integers(in[MS_ABUND], paths[MS_ABUND], &lines))
 			gxz_die("%s: not a list of integers separated by white "

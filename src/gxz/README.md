@@ -55,7 +55,8 @@ The superstring is coded by the GXZ encoder as `.xz`; mask, joins and abundances
 (written in-process by the unmodified libbz2, in parallel with `-T<N>`). The superstring is stored in upper case
 (with a separate mask, case carries no information); mask, joins and abundances are kept byte for byte. A
 case-encoded masked superstring must be split first (`kmercamel ms2mssep`). Before writing, `gxz bms` checks that
-superstring, mask and joins have the same length and that there are as many abundances as unitigs. `-T<N>` with
+mask and joins are digits `0` and `1`, one per position of the superstring (a final line feed is optional and not
+counted), and that there are as many abundances as unitigs. `-T<N>` with
 N > 1 is available with `--fast`.
 
 ## Guarantees

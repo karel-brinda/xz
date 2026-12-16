@@ -53,7 +53,7 @@ EOF
 ok() { # ok <label> <prefix> [<gxz options>]: must pack and verify
 	lab=$1; p=$2; shift 2
 	total=$((total + 1))
-	j=; a=
+	j=; a=; v=
 	[ ! -f "$p.joins" ] || j=$p.joins
 	[ ! -f "$p.abundances" ] || a=$p.abundances
 	if "$g" bms $preset "$@" ${j:+-j "$j"} ${a:+--abundances="$a"} "$p.superstr" "$p.mask" "$t/out.bms" 2> "$t/err" \
@@ -75,6 +75,17 @@ bad() { # bad <label> <args...>: must fail and leave no output
 	else
 		pass=$((pass + 1)); echo "ok    $lab (rejected: $(head -n 1 "$t/err" | cut -c1-70))"
 	fi
+}
+
+acc() { # acc <label> <gxz args...>: must succeed
+	lab=$1; shift
+	total=$((total + 1))
+	if "$g" "$@" > "$t/stdout" 2> "$t/err"; then
+		pass=$((pass + 1)); echo "ok    $lab"
+	else
+		echo "FAIL  $lab: $(head -n 1 "$t/err")"
+	fi
+	rm -f "$t/out.bms"
 }
 
 # Round trips: sizes around chunk, slice and probe boundaries.
@@ -118,13 +129,29 @@ ok "abundances without joins" "$t/runs"
 # Empty set with empty optional components.
 : > "$t/e.superstr"; : > "$t/e.mask"; : > "$t/e.joins"; : > "$t/e.abundances"
 ok "four empty components" "$t/e"
-# Only ASCII lowercase bytes in the superstring change.
+# Only ASCII lowercase bytes in the superstring change: its content is not
+# interpreted. The mask has one digit per position (the bytes of the
+# superstring without its final line feed, if any).
+maskfor() { # maskfor <prefix> <rand|zeros|ones> <lf|nolf>: writes <prefix>.mask
+	python3 -I - "$1" "$2" "$3" <<'EOF'
+import random, sys
+p, kind, lf = sys.argv[1:4]
+d = open(p + ".superstr", "rb").read()
+n = len(d) - d.endswith(b"\n")
+r = random.Random(n)
+m = {"zeros": b"0" * n, "ones": b"1" * n}.get(kind) or bytes(r.choice(b"01") for _ in range(n))
+open(p + ".mask", "wb").write(m + (b"\n" if lf == "lf" else b""))
+EOF
+}
 for k in bin homo nolf lines; do
-	gen "$t/$k.superstr" "$k" 500000; gen "$t/$k.mask" "$k" 500000
+	gen "$t/$k.superstr" "$k" 500000; maskfor "$t/$k" rand lf
 	ok "content kind $k" "$t/$k"
 done
-gen "$t/mix.superstr" bin 3000000; gen "$t/mix.mask" homo 3000000
+maskfor "$t/homo" rand nolf; ok "superstring with, mask without final LF" "$t/homo"; maskfor "$t/homo" rand lf
+maskfor "$t/nolf" rand nolf; ok "superstring and mask without final LF" "$t/nolf"; maskfor "$t/nolf" rand lf
+gen "$t/mix.superstr" bin 3000000; maskfor "$t/mix" zeros lf
 ok "binary superstring, constant mask" "$t/mix"
+maskfor "$t/mix" ones nolf; ok "binary superstring, mask of ones without LF" "$t/mix"
 # Lower case, IUPAC codes and N in the superstring.
 python3 -I -c 'import random,sys; r=random.Random(7); open(sys.argv[1],"w").write("".join(r.choice("ACGTacgtNRYKMn") for _ in range(400000))+"\n")' "$t/iupac.superstr"
 gen "$t/iupac.mask" bits 400000
@@ -174,7 +201,52 @@ head -n $((n - 1)) "$t/full.abundances" > "$t/few.abundances"
 bad "one abundance too few" bms --fast -j "$t/full.joins" -a "$t/few.abundances" "$t/full.superstr" "$t/full.mask" "$t/out.bms"
 bad "one abundance too many" bms --fast -j "$t/full.joins" -a "$t/many.abundances" "$t/full.superstr" "$t/full.mask" "$t/out.bms"
 bad "abundances of the joined set without the joins" bms --fast -a "$t/full.abundances" "$t/full.superstr" "$t/full.mask" "$t/out.bms"
-bad "abundances with a mask that is not 0/1" bms --fast -a "$t/full.abundances" "$t/bin.superstr" "$t/bin.mask" "$t/out.bms"
+# Mask and joins are digits 0 and 1 with an optional final line feed, with
+# or without abundances; a final line feed is not a position.
+printf 'ACGT\n' > "$t/p.superstr"; printf 'ACGT' > "$t/q.superstr"
+pm() { printf -- "$3" > "$t/p.mask"; "$1" "mask $4 for '$2'" bms --fast "$t/$2.superstr" "$t/p.mask" "$t/out.bms"; }
+pm bad p '11000' "of five digits without LF (same bytes, other positions)"
+pm bad q '110\n' "of three digits with LF (same bytes, other positions)"
+pm bad p '110\n' "one digit short"
+pm bad p '11000\n' "one digit long"
+pm bad p '1100\n\n' "with two final line feeds"
+pm bad p '1100\r\n' "with CR LF"
+pm bad p '11\n00' "with a line feed in the middle"
+pm bad p '1120\n' "with the digit 2"
+pm bad p '11 0\n' "with a space"
+pm bad p 'ACGT\n' "of letters"
+pm bad p '11\00010\n' "with a NUL byte"
+pm bad p '11\2610\n' "with a high-bit byte"
+pm bad p '\n' "that is empty"
+pm acc p '1100\n' "with LF"
+pm acc p '1100' "without LF"
+pm acc q '1100\n' "with LF, superstring without"
+pm acc q '1100' "without LF, superstring without"
+printf '1100\n' > "$t/p.mask"
+pj() { printf -- "$2" > "$t/p.joins"; "$1" "joins $3" bms --fast -j "$t/p.joins" "$t/p.superstr" "$t/p.mask" "$t/out.bms"; }
+pj bad '0a00\n' "with a letter"
+pj bad '000\n' "one digit short"
+pj bad '00000' "of five digits without LF"
+pj acc '0100' "without LF beside a mask with LF"
+pj acc '0100\n' "with LF"
+gen "$t/binm.superstr" bin 500000; gen "$t/binm.mask" bin 500000
+bad "mask of arbitrary bytes" bms --fast "$t/binm.superstr" "$t/binm.mask" "$t/out.bms"
+bad "mask of arbitrary bytes, with abundances" bms --fast -a "$t/full.abundances" "$t/binm.superstr" "$t/binm.mask" "$t/out.bms"
+# The first and the last byte of a 4 MiB read buffer, and the last byte.
+python3 -I - "$t" <<'EOF'
+import sys
+t = sys.argv[1]
+n = 3 * (1 << 22)
+open(t + "/big.superstr", "wb").write(b"A" * n + b"\n")
+for name, pos in (("b0", (1 << 22) - 1), ("b1", 1 << 22), ("b2", n - 1), ("b3", 0)):
+    m = bytearray(b"0" * n + b"\n")
+    m[pos] = ord("x")
+    open(t + "/" + name + ".mask", "wb").write(m)
+open(t + "/big.mask", "wb").write(b"0" * (n - 1) + b"1\n")
+open(t + "/big.abundances", "wb").write(b"5\n")
+EOF
+for b in b0 b1 b2 b3; do bad "mask with a letter at a buffer boundary ($b)" bms --fast "$t/big.superstr" "$t/$b.mask" "$t/out.bms"; done
+ok "mask exactly three read buffers long, with abundances" "$t/big"
 bad "--fast --small" bms --fast --small "$S" "$M" "$t/out.bms"
 bad "-T2 without --fast" bms -T2 "$S" "$M" "$t/out.bms"
 bad "-T2 with --small" bms --small -T2 "$S" "$M" "$t/out.bms"
@@ -195,16 +267,6 @@ fi
 # `kmercamel bms2unitigs`): counted as tokens, not as lines.
 printf 'ACGT\n' > "$t/k.superstr"; printf '1000\n' > "$t/k.mask"; printf '0000\n' > "$t/k.joins"
 ab() { printf -- "$2" > "$t/k.abundances"; "$1" "abundances: $3" bms --fast -j "$t/k.joins" -a "$t/k.abundances" "$t/k.superstr" "$t/k.mask" "$t/out.bms"; }
-acc() { # acc <label> <gxz args...>: must succeed
-	lab=$1; shift
-	total=$((total + 1))
-	if "$g" "$@" > "$t/stdout" 2> "$t/err"; then
-		pass=$((pass + 1)); echo "ok    $lab"
-	else
-		echo "FAIL  $lab: $(head -n 1 "$t/err")"
-	fi
-	rm -f "$t/out.bms"
-}
 ab bad '10 20\n' "two integers on one line for one unitig"
 ab bad '10\n20\n' "two lines for one unitig"
 ab bad '' "none for one unitig"
